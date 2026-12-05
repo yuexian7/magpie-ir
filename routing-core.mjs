@@ -1,0 +1,297 @@
+// magpie 中间件策略核心。moejs 只支持保守 ES6：不使用展开、可选链、Map/Set。
+// DATA 由 host.js 生成；本文件不做 IO，单次决策只遍历当前候选模型。
+var HOUR = 3600000;
+var DAY = 86400000;
+
+function stripKey(k) {
+  if (typeof k !== "string") return "";
+  var i = k.indexOf("#");
+  return i < 0 ? k : k.slice(0, i);
+}
+
+function providerOf(seat) {
+  if (seat && seat.provider) return String(seat.provider);
+  return stripKey(seat && seat.key);
+}
+
+// 上游异常避让：同一进程里 onUsage 写、order 读（两者共用一个运行时）。
+// 只按供应商聚合；供应商级候选共享这份避让状态。
+var AVOID = {};
+// 模型级避让：上游正文命中关键词且整段回复没有任何工具调用时，
+// 只把「这个模型」排到队尾；供应商级避让仍用于 429/5xx。
+var MODEL_AVOID = {};
+export function markAvoid(provider, ms) {
+  var p = String(provider || "");
+  if (!p) return;
+  var until = Date.now() + (ms > 0 ? ms : 120000);
+  if (!(AVOID[p] > until)) AVOID[p] = until;
+}
+export function markModelAvoid(provider, model, ms) {
+  var p = String(provider || ""), m = String(model || "");
+  if (!p || !m) return;
+  var until = Date.now() + (ms > 0 ? ms : 120000);
+  var k = p + "|" + m;
+  if (!(MODEL_AVOID[k] > until)) MODEL_AVOID[k] = until;
+}
+// 上游正文命中且无工具调用：只避让这个模型，不牵连同供应商的其它模型。
+// 供应商级的 429/5xx 由 noteUsage 单独处理。
+export function markGuardHit(provider, model, ms) {
+  markModelAvoid(provider, model, ms);
+}
+export function modelAvoidUntil(provider, model) {
+  var k = String(provider || "") + "|" + String(model || "");
+  return MODEL_AVOID[k] || 0;
+}
+// usage 行里的失败：不只看 429/5xx。供应商用 200 包一条错误、或返回
+// 401/403/404/400 这类「这个模型不能用」时，也不能让它继续挡在队列最前。
+// 先记模型级避让（同供应商的其它模型不受影响），供应商级仍处理网络/限流。
+export function noteUsage(row) {
+  if (!row) return;
+  var st = Number(row.status) || 0;
+  var err = String(row.errType || row.errorType || row.err_type || row.error_type || row.kind || "").toLowerCase();
+  var failed = st === 0 || st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|rate|quota/.test(err);
+  var model = row.served || row.model || "";
+  if (failed && model) markModelAvoid(row.provider, model, 300000);
+  if (st === 429) { markAvoid(row.provider, 300000); return; }
+  if (st === 0 || st >= 500) { markAvoid(row.provider, 120000); return; }
+}
+export function avoidUntil(provider) {
+  var p = String(provider || "");
+  return p && AVOID[p] ? AVOID[p] : 0;
+}
+function has(obj, k) { return obj != null && Object.prototype.hasOwnProperty.call(obj, k); }
+function finite(v) { return typeof v === "number" && isFinite(v); }
+function validStep(st) {
+  st = st || {};
+  // 兼容直接传给 make 的旧测试/旧快照；正常保存前 host 已完成迁移。
+  if (!st.billing && st.main && (st.main === "free" || st.main === "freePlan" || st.main === "plan" || st.main === "paid")) st.billing = st.main;
+  if (!st.sort) {
+    st.sort = "order";
+    if (st.sub === "soonAny") st.sort = "soonest";
+    else if (st.sub === "e7Most" || st.sub === "e5Most") st.sort = "totalEnduranceMost";
+    else if (st.sub === "e7Least" || st.sub === "e5Least") st.sort = "totalEnduranceLeast";
+    else if (st.sub === "speed" || st.sub === "cheap" || st.sub === "pricey") st.sort = st.sub;
+  }
+  if (!st.filter) {
+    st.filter = "any";
+    if (st.sub === "soon24h" || st.sub === "soon3d" || st.sub === "soon7d") {
+      st.filter = st.sub === "soon24h" ? "expiring24h" : st.sub === "soon3d" ? "expiring3d" : "expiring7d";
+      st.sort = "soonest";
+    }
+  }
+  return st;
+}
+
+export function make(DATA) {
+  var pools = (DATA && DATA.pools) || {};
+  var provs = (DATA && DATA.providers) || {};
+  var schemes = (DATA && DATA.schemes) || [];
+  // 宿主算出的「最近一直在报错的供应商」：一段时间内排到最后。
+  var avoidTable = (DATA && DATA.avoid) || {};
+
+  function infoOf(pool, seat) {
+    var raw = seat && seat.key;
+    var key = stripKey(raw);
+    var bag = has(pools, pool) ? pools[pool] : null;
+    if (bag && has(bag, raw)) return bag[raw];
+    if (bag && has(bag, key)) return bag[key];
+    if (has(provs, raw)) return provs[raw];
+    if (has(provs, key)) return provs[key];
+    return null;
+  }
+  function hasExpiry(x) {
+    return !!(x && finite(x.expireAt) && x.expireAt > Date.now() && (!finite(x.expireLeft) || x.expireLeft > 0) && (x.expireLeft == null || x.expireLeft > 0));
+  }
+  function matchBilling(rule, info) {
+    return rule === "any" || !!(info && info.type === rule);
+  }
+  function matchFilter(rule, info) {
+    if (rule === "any") return true;
+    if (!info) return false;
+    if (rule === "contextOver272k") return finite(info.context) && info.context > 272000;
+    if (rule === "contextMax272k") return finite(info.context) && info.context <= 272000;
+    if (!hasExpiry(info)) return false;
+    if (rule === "expiring") return true;
+    var span = rule === "expiring24h" ? DAY : rule === "expiring3d" ? 3 * DAY : rule === "expiring7d" ? 7 * DAY : 0;
+    return span > 0 && info.expireAt - Date.now() <= span;
+  }
+  function metric(rule, seat, x) {
+    if (!x) return null;
+    if (rule === "soonest") return hasExpiry(x) ? x.expireAt : null;
+    if (rule === "expiringEnduranceMost") return hasExpiry(x) && finite(x.expireTokens) && x.expireTokens > 0 ? -x.expireTokens : null;
+    if (rule === "expiringEnduranceLeast") return hasExpiry(x) && finite(x.expireTokens) && x.expireTokens > 0 ? x.expireTokens : null;
+    var total = finite(x.totalTokens) ? x.totalTokens : x.left;
+    if (rule === "totalEnduranceMost") return finite(total) && total > 0 ? -total : null;
+    if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
+    if (rule === "pricey") return finite(x.price) ? -x.price : x.type === "free" ? 0 : null;
+    if (rule === "cheap") return x.type === "free" ? 0 : finite(x.price) ? x.price : null;
+    if (rule === "smartest") return finite(x.intelligence) ? -x.intelligence : null;
+    if (rule === "speed") return finite(x.ttft) && x.ttft > 0 ? x.ttft : null;
+    if (rule === "durable") return finite(x.perUnit) && x.perUnit > 0 ? -x.perUnit : null;
+    return null;
+  }
+  function accountOf(seat, x) {
+    if (x && x.account) return String(x.account);
+    if (seat && seat.account) return String(seat.account);
+    return stripKey(seat && seat.key);
+  }
+  // 规则 2「模型筛选」：按价格档 / 能力档剔除或只留。
+  // 价格取缓存读取价（美元）：≥0.2 贵，≤0.03 便宜，其余中等。
+  // 能力取模型库能力指数：≥75 强，<60 弱，其余中等。缺失值的模型：
+  // 「去掉某档」会保留它（不属于该档），「只留某档」会剔除它。
+  function priceTier(x) {
+    if (!x) return null;
+    if (x.type === "free") return "cheap";
+    var p = x.price;
+    if (!finite(p)) return null;
+    if (p >= 0.2) return "pricey";
+    if (p <= 0.03) return "cheap";
+    return "mid";
+  }
+  function abilityTier(x) {
+    if (!x) return null;
+    var a = x.intelligence;
+    if (!finite(a)) return null;
+    if (a >= 75) return "strong";
+    if (a < 60) return "weak";
+    return "mid";
+  }
+  var MODEL_FILTER_TIER = {
+    Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
+    Strong: ["ability", "strong"], MidAbility: ["ability", "mid"], Weak: ["ability", "weak"],
+  };
+  function modelFilterPass(rule, x) {
+    var m = /^(keep|drop)([A-Za-z]+)$/.exec(String(rule || ""));
+    if (!m || !has(MODEL_FILTER_TIER, m[2])) return true;
+    var spec = MODEL_FILTER_TIER[m[2]];
+    var tier = spec[0] === "price" ? priceTier(x) : abilityTier(x);
+    return m[1] === "keep" ? tier === spec[1] : tier !== spec[1];
+  }
+  function accountFilter(rule, cand, seats, infos) {
+    if (rule === "any") return cand;
+    // 新词汇：按模型筛选，直接保留/剔除候选。
+    if (!/^account/.test(rule)) {
+      var kept = [], i2;
+      for (i2 = 0; i2 < cand.length; i2++) if (modelFilterPass(rule, infos[cand[i2]])) kept.push(cand[i2]);
+      return kept;
+    }
+    // account* 三个键按账户去重：每个账户只保留一个代表——accountPriciest 取
+    // 最贵（pricey）、accountSmartest 取最强（smartest）、accountCheapest 取最便宜
+    // （cheap，旧词汇仍兼容）。被去掉的模型不在本规则出现，但不会被丢弃，
+    // 仍会进入后面的优先级和最终兜底。
+    var byAccount = {}, order = [], i, idx, key, x, v;
+    var sort = rule === "accountSmartest" ? "smartest" : rule === "accountPriciest" ? "pricey" : "cheap";
+    for (i = 0; i < cand.length; i++) {
+      idx = cand[i]; x = infos[idx]; key = accountOf(seats[idx], x);
+      if (!has(byAccount, key)) { byAccount[key] = { idx: idx, value: metric(sort, seats[idx], x) }; order.push(key); continue; }
+      var cur = byAccount[key];
+      v = metric(sort, seats[idx], x);
+      // 有可靠指标的优先；指标相同保留路由组原顺序。
+      if (v != null && (cur.value == null || v < cur.value)) { cur.idx = idx; cur.value = v; }
+    }
+    var out = [];
+    for (i = 0; i < order.length; i++) out.push(byAccount[order[i]].idx);
+    return out;
+  }
+  // 预览规则需要展示全部候选：已知指标升序，缺指标的原候选顺序垫底。
+  // 不在这里淘汰缺指标模型；它们仍会进入规则候选和最终完整排列。
+  function sortedCandidates(rule, cand, seats, infos) {
+    if (rule === "order" || rule === "random") return cand.slice();
+    var known = [], missing = [], i, idx, v;
+    for (i = 0; i < cand.length; i++) {
+      idx = cand[i]; v = metric(rule, seats[idx], infos[idx]);
+      if (v == null || !isFinite(v)) missing.push(idx);
+      else known.push({ idx: idx, value: v, pos: i });
+    }
+    known.sort(function (a, b) {
+      if (a.value < b.value) return -1;
+      if (a.value > b.value) return 1;
+      return a.pos - b.pos;
+    });
+    var out = [];
+    for (i = 0; i < known.length; i++) out.push(known[i].idx);
+    for (i = 0; i < missing.length; i++) out.push(missing[i]);
+    return out;
+  }
+  // why 非空时顺便记下每个模型被第几条规则选中（预览页要用）。
+  // 规则 4 只排序、不淘汰：前三列过滤后留下的全部候选都按该列的指标
+  // 排进这条优先级，指标相同保持路由组原顺序，缺指标的按原顺序垫底。
+  // 仍未被任何规则选中的模型才进入后面的优先级，最后统一兜底。
+  function order(scheme, pool, seats, why, preview, ruleReports) {
+    var n = seats.length, all = [], infos = [], used = [], unknown = [], out = [], i, j;
+    for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i])); used.push(false); }
+    if (!n) return [];
+    var steps = scheme && scheme.steps && scheme.steps.length ? scheme.steps : [{ billing: "any", account: "any", filter: "any", sort: "order" }];
+    for (j = 0; j < steps.length; j++) {
+      var st = validStep(steps[j]), cand = [], matching = [];
+      var billing = st.billing || "any", filter = st.filter || "any", account = st.account || "any", sort = st.sort || "order";
+      if (preview) {
+        // 规则展示列出全部适用模型，即使它已被更早的规则选中；
+        // 真正的运行时候选仍只从未选模型中取，保证优先级语义不变。
+        for (i = 0; i < n; i++) if (matchBilling(billing, infos[i]) && matchFilter(filter, infos[i])) matching.push(i);
+        for (i = 0; i < matching.length; i++) if (!used[matching[i]]) cand.push(matching[i]);
+      } else {
+        for (i = 0; i < n; i++) if (!used[i] && matchBilling(billing, infos[i]) && matchFilter(filter, infos[i])) cand.push(i);
+      }
+      var allShown = preview ? sortedCandidates(sort, accountFilter(account, matching, seats, infos), seats, infos) : [];
+      if (!cand.length) { if (preview && ruleReports) ruleReports.push({ index: j, candidates: allShown, remaining: [], selected: [] }); continue; }
+      cand = accountFilter(account, cand, seats, infos);
+      var shown = sortedCandidates(sort, cand, seats, infos);
+      // 随机只在真实运行时打乱；预览保持稳定，便于和规则逐条对照。
+      // 交换下标用独立变量 r，不能复用外层规则序号 j，否则会打乱后续规则。
+      if (sort === "random" && !preview) {
+        shown = cand.slice();
+        var r, tmp;
+        for (i = shown.length - 1; i > 0; i--) { r = Math.floor(Math.random() * (i + 1)); tmp = shown[i]; shown[i] = shown[r]; shown[r] = tmp; }
+      }
+      var selected = shown.slice();
+      for (i = 0; i < shown.length; i++) {
+        if (used[shown[i]]) continue;
+        out.push(shown[i]); used[shown[i]] = true; if (why) why[shown[i]] = j;
+      }
+      if (preview && ruleReports) ruleReports.push({ index: j, candidates: allShown, remaining: shown.slice(), selected: selected });
+    }
+    // 前三列没有命中的模型按路由组原顺序兜底；缺排序指标不等于
+    // 可以跳过这条优先级，它已经在对应规则里按原顺序排在已知指标之后。
+    for (i = 0; i < n; i++) if (!used[i]) out.push(i);
+    // 上游异常 / magpie 自己标记休息的模型排到最后：能换就换，换不了仍保留在顺序里。
+    var now = Date.now(), kept = [], deferred = [];
+    for (i = 0; i < out.length; i++) {
+      var seat = seats[out[i]];
+      var pid = providerOf(seat);
+      // magpie 传给策略的是供应商级 seat，seat 本身常常没有模型名；
+      // 池子里带了模型信息，回退用它，模型级避让才不会失效。
+      var seatModel = String((seat && seat.model) || (infos[out[i]] && infos[out[i]].model) || "");
+      var skip = !!(seat && seat.resting) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
+        !!(seatModel && avoidTable[pid + "|" + seatModel] > now) ||
+        !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);
+      if (skip) deferred.push(out[i]); else kept.push(out[i]);
+    }
+    return kept.concat(deferred);
+  }
+
+  var strategies = {};
+  for (var s = 0; s < schemes.length; s++) {
+    var sc = schemes[s];
+    if (!sc || !sc.enabled || !sc.slug) continue;
+    strategies[sc.slug] = (function (scheme) {
+      var fn = function (pool, seats) { return order(scheme, pool, seats, null, false, null); };
+      fn.displayName = scheme.name;
+      fn.strategyName = scheme.name;
+      fn.label = scheme.name;
+      fn.title = scheme.name;
+      // 预览用：seq/steps 是稳定完整排列；rules 列出每条规则的全部候选。
+      // rules[i] = { index, candidates:[modelIndex...], remaining:[...], selected:[...] }。
+      // candidates 是全部适用模型；remaining 是尚未被更早规则选中的模型。
+      fn.explain = function (pool, seats) {
+        var why = {}, ruleReports = [], i;
+        var seq = order(scheme, pool, seats, why, true, ruleReports);
+        var steps = [];
+        for (i = 0; i < seq.length; i++) steps.push(why[seq[i]] == null ? -1 : why[seq[i]]);
+        return { seq: seq, steps: steps, rules: ruleReports };
+      };
+      return fn;
+    })(sc);
+  }
+  return strategies;
+}

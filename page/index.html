@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智能路由</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="_magpie/bridge.js"></script>
+</head>
+<body data-slot="page">
+  <div class="shell">
+    <div class="main">
+      <header class="topbar" id="topbar">
+        <div class="logo" title="Intelligent Routing" aria-label="智能路由">IR</div>
+        <div class="tabs" id="tabs" role="tablist" aria-label="页面">
+          <button class="tab on" data-go="endurance" role="tab" type="button">续航估算</button>
+          <button class="tab" data-go="rules" role="tab" type="button">路由规则</button>
+          <button class="tab" data-go="groups" role="tab" type="button">路由组</button>
+          <button class="tab" data-go="fingerprint" role="tab" type="button">模型指纹</button>
+          <button class="tab" data-go="settings" role="tab" type="button">设置</button>
+          <span class="tab-ink" id="ink"></span>
+        </div>
+        <h1 class="page-title" id="pageTitle" hidden></h1>
+        <div class="spacer"></div>
+        <span class="meta" id="meta"></span>
+        <button id="reload" type="button" aria-label="刷新数据" title="重新读取 magpie 的请求与额度数据">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.6 11A6.7 6.7 0 1 1 15 6.2M16.2 2.5v4h-4"/></svg>
+        </button>
+      </header>
+
+      <div class="content">
+        <section class="page on" id="page-endurance" role="tabpanel">
+          <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="续航估算，可横向滚动查看全部列">
+            <div class="endurance-grid" role="table" aria-label="账号额度与模型续航">
+              <div class="row thead" role="row">
+                <span class="h h-name" role="columnheader" aria-label="供应商(账号/模型)">供应商<span class="h-sub">(账号/模型)</span></span>
+                <span class="h h-balance h-num" role="columnheader" aria-label="账号剩余" title="供应商行显示账号剩余额度，模型行显示估算可用的 token">账号剩余<span class="h-sub">模型续航 · token</span></span>
+                <span class="h-group group-billing" aria-hidden="true">计费与额度</span>
+                <span class="h-group group-sample" aria-hidden="true">样本用量</span>
+                <span class="h h-expiry group-start" role="columnheader" title="最快过期或重置的额度及时间。账号行是额度，模型行是估算 token">最快过期</span>
+                <span class="h" role="columnheader">计费方式</span>
+                <span class="h" role="columnheader" title="模型按通用、限时或专属额度估算续航">适用额度</span>
+                <span class="h h-num" role="columnheader">模型倍率</span>
+                <span class="h h-num group-start" role="columnheader" title="1 额度约耗多少 token，按缓存读 99%、输入输出 1:1 归一化后便于横向比较。带 * 的是手动指定或折算的估算值">1额度约耗Tokens</span>
+                <span class="h h-num" role="columnheader" title="取样窗口内消耗的 token；下方是缓存命中率">消耗 token</span>
+                <span class="h h-num" role="columnheader" title="取样窗口内消耗的额度">消耗额度</span>
+              </div>
+              <div class="tbody" id="tbody" role="rowgroup"></div>
+            </div>
+          </div>
+          <div id="empty" class="empty" hidden></div>
+        </section>
+
+        <section class="page" id="page-rules" role="tabpanel">
+          <div class="bar">
+            <h2>路由方案</h2>
+            <span class="hint">保存后会出现在 magpie 路由组的路由方式中，建议每个供应商只启用 3 个模型，按强 中 弱或贵 正常 便宜 来选择</span>
+            <span class="spacer"></span>
+            <button class="btn" id="addScheme" type="button">新建方案</button>
+          </div>
+          <div class="cards" id="cards"></div>
+        </section>
+
+        <section class="page" id="page-groups" role="tabpanel">
+          <div class="bar">
+            <h2 id="groupTitle">路由组批量创建方案</h2>
+            <span class="spacer"></span>
+            <button class="btn" id="toggleGroups" type="button">当前 magpie 路由组</button>
+            <button class="btn primary" id="addGroupPlan" type="button">新建路由组方案</button>
+          </div>
+          <div id="groupPlans" class="cards"></div>
+        </section>
+
+        <section class="page" id="page-fingerprint" role="tabpanel">
+          <div class="fp" id="fingerprint"></div>
+        </section>
+
+        <section class="page" id="page-settings" role="tabpanel">
+          <div class="settings" id="settings"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <div id="menu" class="menu" hidden role="menu"></div>
+  <div id="ruleMenu" class="menu rule-menu" hidden role="menu"></div>
+  <div id="routePreview" class="dialog" hidden role="dialog" aria-modal="true" aria-labelledby="rpTitle">
+    <div class="dialog-card">
+      <div class="dialog-head">
+        <h2 id="rpTitle">预览路由顺序</h2>
+        <span class="dim" id="rpScheme"></span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="rpClose" type="button" aria-label="关闭">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg>
+        </button>
+      </div>
+      <div class="dialog-body">
+        <div class="rp-list" id="rpList"></div>
+        <div class="rp-detail" id="rpDetail"></div>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="confirm" class="confirm" hidden role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="confirm-card">
+      <h2 id="confirmTitle">确认删除</h2>
+      <p id="confirmBody"></p>
+      <div class="confirm-actions">
+        <button class="btn" id="confirmCancel" type="button">取消</button>
+        <button class="btn danger" id="confirmOk" type="button">删除</button>
+      </div>
+    </div>
+  </div>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

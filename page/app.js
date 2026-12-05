@@ -1,0 +1,3119 @@
+// 智能路由插件的页面逻辑。
+// 页面的世界是沙箱：没有网络、没有文件，数据只有 window.__IR_DATA__，
+// 配置经 magpie.options 读写。所有动作都以「不崩」为先。
+(() => {
+  "use strict";
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+
+  // ── 崩溃留痕 ────────────────────────────────────────
+  const ERR_KEY = "ir.errors";
+  function note(err) {
+    try {
+      const cur = JSON.parse(localStorage.getItem(ERR_KEY) || "[]");
+      cur.unshift({ at: Date.now(), msg: String(err && err.message || err), stack: String(err && err.stack || "").slice(0, 600) });
+      localStorage.setItem(ERR_KEY, JSON.stringify(cur.slice(0, 8)));
+    } catch {}
+  }
+  addEventListener("error", (e) => note(e.error || e.message));
+  addEventListener("unhandledrejection", (e) => note(e.reason));
+
+  // ── 小工具 ──────────────────────────────────────────
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("ir." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem("ir." + k, JSON.stringify(v)); } catch {} },
+  };
+
+  function fmtTok(n, cn) {
+    if (n == null || !isFinite(n)) return null;
+    const a = Math.abs(n);
+    if (n === 0) return "0";
+    if (a < 1) return n.toFixed(4).replace(/\.?0+$/, "");
+    if (cn) {
+      if (a >= 1e8) return (n / 1e8).toFixed(2).replace(/\.?0+$/, "") + " 亿";
+      if (a >= 1e4) return (n / 1e4).toFixed(1).replace(/\.0$/, "") + " 万";
+      return Math.round(n).toLocaleString("zh-CN");
+    }
+    if (a >= 1e9) return (n / 1e9).toFixed(2).replace(/\.?0+$/, "") + "B";
+    if (a >= 1e6) return (n / 1e6).toFixed(2).replace(/\.?0+$/, "") + "M";
+    if (a >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+    return String(Math.round(n));
+  }
+
+  // 货币数量：小额要留小数，大额按万/亿压缩
+  function fmtNum(n, cn) {
+    if (n == null || !isFinite(n)) return null;
+    const a = Math.abs(n);
+    if (cn && a >= 1e8) return (n / 1e8).toFixed(2).replace(/\.?0+$/, "") + " 亿";
+    if (cn && a >= 1e4) return (n / 1e4).toFixed(2).replace(/\.?0+$/, "") + " 万";
+    if (a >= 1000) return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+    if (a >= 10) return n.toFixed(2).replace(/\.?0+$/, "");
+    if (a >= 1) return n.toFixed(2).replace(/\.?0+$/, "");
+    if (a <= 0) return "0";
+    return n.toFixed(4).replace(/\.?0+$/, "");
+  }
+
+  function fmtTime(ms, nowMs = Date.now()) {
+    if (!ms) return null;
+    const d = new Date(ms);
+    if (!isFinite(d.getTime())) return null;
+    const p = (n) => String(n).padStart(2, "0");
+    const now = new Date(nowMs);
+    const same = d.getFullYear() === now.getFullYear();
+    const head = (same ? "" : d.getFullYear() + "-") + p(d.getMonth() + 1) + "-" + p(d.getDate());
+    return head + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  // 最快过期：今天 / 明天用自然日名称，仍保留具体时分；其余日期保持原格式。
+  function fmtExpiry(ms, nowMs = Date.now()) {
+    let text = fmtTime(ms, nowMs);
+    if (!text) return null;
+    const d = new Date(ms), now = new Date(nowMs);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const days = Math.round((day(d) - day(now)) / 86400000);
+    if (days === 0 || days === 1) text = (days === 0 ? "今天 " : "明天 ") + text.slice(-5);
+    const left = ms - nowMs;
+    const tone = left <= 86400000 ? "expiry-danger" : left <= 259200000 ? "expiry-warning" : "";
+    return { text, tone };
+  }
+
+  function fmtPct(v) {
+    if (v == null || !isFinite(v)) return null;
+    return Math.round(v * 100) + "%";
+  }
+
+  // ── 全局状态 ────────────────────────────────────────
+  const state = {
+    data: null,
+    // ?tab=fingerprint 这类地址可以直达某一页（宿主与离线预览都靠它）。
+    tab: (() => {
+      const allowed = ["endurance", "rules", "groups", "fingerprint", "settings"];
+      if (allowed.includes(window.__IR_TAB__)) return window.__IR_TAB__;
+      try {
+        const q = new URLSearchParams(location.search).get("tab");
+        if (allowed.includes(q)) return q;
+      } catch {}
+      return store.get("tab", "endurance");
+    })(),
+    open: new Set(store.get("open", [])),
+    // 每个模型选的额度类型（R15）
+    scopes: store.get("scopes", {}),
+    // 每个账号选作「总剩余额度」的窗口（R12）
+    quotaPicks: store.get("quotaPicks", {}),
+    // 每个账号「最快过期」显示哪一份额度（页面本地选择，无需写回宿主）
+    expirePicks: store.get("expirePicks", {}),
+    // 账号级「每单位 token」近似值；宿主用它派生各模型当前值与倍率值。
+    perUnitDefaults: store.get("perUnitDefaults", {}),
+    typeOverrides: {},
+    schemes: [],
+    schemePending: new Set(),
+    deletedSchemes: new Set(),
+    openSchemes: new Set(),
+    unsavedSchemes: new Set(),
+    groupPlans: [],
+    dirtyPlans: new Set(),
+    deletedPlans: new Set(),
+    groupView: "plans",
+    openPlans: new Set(),
+    // 「当前 magpie 路由组」的多选与批量编辑草稿（页面本地，不写进配置）
+    groupSelected: new Set(),
+    batchEdit: { routing: "", affinity: "", context: "", unlists: "" },
+    // 指纹测试：实际模型映射写进配置，历史记录由宿主下发
+    actualModels: {},
+    fingerprints: [],
+    fpBusy: false,
+    settings: {},
+    options: {},
+    dirtyKeys: {
+      typeOverrides: new Set(),
+      scopes: new Set(),
+      quotaPicks: new Set(),
+      perUnitDefaults: new Set(),
+      actualModels: new Set(),
+    },
+    editRevision: 0,
+    savedRevision: -1,
+    irConfigChangedAt: 0,
+    loading: false,
+    refreshAt: 0,
+    version: null,
+    at: null,
+    checked: 0,
+    ok: true,
+    error: "",
+    reason: "",
+    logFile: "",
+    // 只保留模型库和路由组保存任务；模型探测已从页面移除。
+    jobs: {},
+    jobNotice: "",
+    dirty: false,
+    optsLoaded: false,
+    loaded: false,
+  };
+
+  const PAGES = ["endurance", "rules", "groups", "fingerprint", "settings"];
+  const cnUnits = () => !!(state.data && state.data.units && state.data.units.chinese);
+
+  // ── 方案归一（与 lib/schemes.mjs 对齐） ──────────────────
+  // options 里可能还留着 0.4 的 main/sub 老格式。宿主会在 data.js 里给出
+  // 归一后的 schemes，页面优先用它；这里只是「还没拿到 data.js」时的兜底。
+  const BUILTIN_SCHEME_ID = "builtin-smart";
+  const OLD_BUILTIN_SCHEME_ID = "builtin-endurance";
+  // 与 lib/schemes.mjs 同一条规则：方案名就是 magpie 的策略键。
+  const SCHEME_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  const RESERVED_KEYS = ["Smart", "smart", "endurance"];
+  const COLS4 = ["billing", "account", "filter", "sort"];
+  const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
+  const BUILTIN_STEPS = [
+    ["free", "any", "any", "smartest"],
+    ["freePlan", "any", "expiring24h", "soonest"],
+    ["plan", "any", "expiring24h", "soonest"],
+    ["freePlan", "any", "expiring7d", "soonest"],
+    ["plan", "any", "expiring3d", "expiringEnduranceMost"],
+    ["freePlan", "any", "any", "totalEnduranceMost"],
+    ["plan", "any", "any", "totalEnduranceMost"],
+    ["paid", "any", "any", "durable"],
+  ].map((row) => ({ billing: row[0], account: row[1], filter: row[2], sort: row[3] }));
+
+  function columnKeys(key) {
+    const cols = (state.data && state.data.ruleColumns) || [];
+    const col = cols.find((c) => c.key === key);
+    return col && col.options ? Object.keys(col.options) : null;
+  }
+  function pickVal(key, v) {
+    const keys = columnKeys(key);
+    if (keys) return keys.indexOf(v) >= 0 ? v : COL_DEFAULTS[key];
+    return typeof v === "string" && v ? v : COL_DEFAULTS[key];
+  }
+  function migrateStep4(st) {
+    if (st && ("billing" in st || "account" in st || "filter" in st || "sort" in st)) {
+      return { billing: pickVal("billing", st.billing), account: pickVal("account", st.account), filter: pickVal("filter", st.filter), sort: pickVal("sort", st.sort) };
+    }
+    const oldMain = (st && st.main) || "any";
+    const oldSub = (st && st.sub) || null;
+    let filter = "any";
+    let sort = "order";
+    if (oldSub === "soon24h" || oldSub === "soon3d" || oldSub === "soon7d") {
+      filter = oldSub === "soon24h" ? "expiring24h" : oldSub === "soon3d" ? "expiring3d" : "expiring7d";
+      sort = "soonest";
+    } else if (oldSub === "soonAny") sort = "soonest";
+    else if (oldSub === "e5Most" || oldSub === "e7Most") sort = "totalEnduranceMost";
+    else if (oldSub === "e5Least" || oldSub === "e7Least") sort = "totalEnduranceLeast";
+    else if (oldSub) sort = pickVal("sort", oldSub);
+    return { billing: pickVal("billing", oldMain), account: "any", filter, sort };
+  }
+  function slugUsable(v) { return SCHEME_KEY.test(v) && RESERVED_KEYS.indexOf(v) < 0; }
+  function schemeSlug(raw, id) {
+    const name = String((raw && raw.name) || "").trim();
+    if (slugUsable(name)) return name;
+    const s = String((raw && raw.slug) || "").trim().replace(/^ir-/, "");
+    if (SCHEME_KEY.test(s)) return s;
+    const base = String(id || "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "");
+    return slugUsable(base) ? base : "scheme";
+  }
+  // 方案名必须能直接当 magpie 的策略键，否则保存后在 magpie 里选不到它。
+  function schemeNameError(name, selfId) {
+    const s = String(name == null ? "" : name).trim();
+    if (!s) return "方案名不能为空";
+    if (!SCHEME_KEY.test(s)) return "方案名只能用字母、数字和 . _ -，并且要以字母或数字开头（例如 new1、kimi-fast）";
+    if (RESERVED_KEYS.indexOf(s) >= 0) return "「" + s + "」是内置方案占用的名字，换一个";
+    if (state.schemes.some((x) => x.id !== selfId && x.name === s)) return "方案名不能重复";
+    return "";
+  }
+  function nextSchemeName() {
+    const used = new Set(state.schemes.map((x) => String(x.name || "")));
+    let n = 1;
+    while (used.has("new" + n) || RESERVED_KEYS.indexOf("new" + n) >= 0) n++;
+    return "new" + n;
+  }
+  function normalizeSchemesLocal(raw) {
+    const arr = Array.isArray(raw) ? raw : [];
+    const isBuiltin = (s) => !!(s && (s.id === BUILTIN_SCHEME_ID || s.id === OLD_BUILTIN_SCHEME_ID || s.builtin === true));
+    const hasBuiltin = arr.some(isBuiltin);
+    const list = hasBuiltin ? arr.slice() : [{ id: BUILTIN_SCHEME_ID, builtin: true, enabled: true }].concat(arr);
+    const seen = new Set();
+    const slugs = new Set();
+    return list.map((s, i) => {
+      const builtin = isBuiltin(s);
+      let id = String((s && s.id) || "s-" + i);
+      if (id === OLD_BUILTIN_SCHEME_ID) id = BUILTIN_SCHEME_ID;
+      if (seen.has(id)) id = id + "-" + i;
+      seen.add(id);
+      const rawSteps = Array.isArray(s && s.steps) ? s.steps : [];
+      const steps = rawSteps.map(migrateStep4);
+      let slug = builtin ? "Smart" : schemeSlug(s, id);
+      if (slugs.has(slug)) { let k = 2; while (slugs.has(slug + "-" + k)) k++; slug = slug + "-" + k; }
+      slugs.add(slug);
+      return {
+        id,
+        name: builtin ? "Smart" : String((s && s.name) || "new" + (i + 1)).trim().slice(0, 40) || "new" + (i + 1),
+        builtin,
+        enabled: !(s && s.enabled === false),
+        slug,
+        steps: steps.length ? steps : (builtin ? BUILTIN_STEPS.map((x) => ({ ...x })) : [{ ...COL_DEFAULTS }]),
+      };
+    });
+  }
+  // data.js 里的方案是宿主归一过的，比 options 里的老格式可靠。
+  function reconcileSchemes() {
+    const fromData = state.data && Array.isArray(state.data.schemes) && state.data.schemes.length
+      ? JSON.parse(JSON.stringify(state.data.schemes)) : null;
+    if (!fromData) { state.schemes = normalizeSchemesLocal(state.schemes); return; }
+    const out = [];
+    for (const s of fromData) {
+      const local = state.schemes.find((x) => x.id === s.id);
+      out.push(local && (state.unsavedSchemes.has(s.id) || state.schemePending.has(s.id)) ? local : s);
+    }
+    // 本地新建、还没被宿主写进 data.js 的方案也要留着。
+    for (const s of state.schemes) {
+      if (!s.builtin && !out.some((x) => x.id === s.id) && !state.deletedSchemes.has(s.id)) out.push(s);
+    }
+    // 宿主已经反映的删除，不必一直挡着之后的刷新。
+    for (const id of state.deletedSchemes) {
+      if (!fromData.some((s) => s.id === id)) state.deletedSchemes.delete(id);
+    }
+    state.schemes = out;
+  }
+
+  // ── toast ───────────────────────────────────────────
+  // 任何修改操作都给一个悬浮反馈，3 秒后自动消失。
+  let toastTimer = 0;
+  function toast(msg, tone) {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove("show", "bad", "good");
+    if (tone === "bad" || tone === "good") el.classList.add(tone);
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 3000);
+  }
+
+  // ── 二次确认（R7）────────────────────────────────────
+  // 所有删除按钮都要再点一次确认才真正执行。
+  let confirmResolve = null;
+  function closeConfirm(result) {
+    const el = $("#confirm");
+    if (!el || el.hidden) return;
+    el.hidden = true;
+    const done = confirmResolve;
+    confirmResolve = null;
+    if (done) done(result === true);
+  }
+  function confirmAction(opts) {
+    const o = opts || {};
+    return new Promise((resolve) => {
+      const el = $("#confirm");
+      if (!el) { resolve(true); return; }
+      closeMenu();
+      $("#confirmTitle").textContent = o.title || "确认删除";
+      $("#confirmBody").textContent = o.body || "";
+      const ok = $("#confirmOk");
+      ok.textContent = o.confirmLabel || "删除";
+      confirmResolve = resolve;
+      el.hidden = false;
+      requestAnimationFrame(() => { (o.focus === "cancel" ? $("#confirmCancel") : ok).focus(); });
+    });
+  }
+  $("#confirmCancel").addEventListener("click", () => closeConfirm(false));
+  $("#confirmOk").addEventListener("click", () => closeConfirm(true));
+  $("#confirm").addEventListener("click", (e) => { if (e.target.id === "confirm") closeConfirm(false); });
+  addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#confirm") && !$("#confirm").hidden) closeConfirm(false); });
+
+  // ── 菜单（点外面收回）──────────────────────────────
+  const menu = { el: null, owner: null };
+  function closeMenu() {
+    if (!menu.el) return;
+    menu.el.hidden = true;
+    if (menu.owner) menu.owner.classList.remove("on");
+    menu.el = null;
+    menu.owner = null;
+  }
+  function openMenu(anchor, items) {
+    closeMenu();
+    const el = $("#menu");
+    el.innerHTML = "";
+    for (const it of items) {
+      if (it.sep) { const d = document.createElement("div"); d.className = "sep"; el.appendChild(d); continue; }
+      if (it.custom) {
+        const wrap = document.createElement("div");
+        wrap.className = "menu-custom";
+        const input = document.createElement("input");
+        input.type = "number"; input.min = "1"; input.step = "any";
+        input.placeholder = it.placeholder || "自定义数值";
+        const ok = document.createElement("button");
+        ok.type = "button"; ok.className = "btn"; ok.textContent = "使用";
+        ok.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeMenu();
+          try { it.pick(input.value); } catch (err) { note(err); toast("操作失败"); }
+        });
+        input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ok.click(); });
+        wrap.appendChild(input); wrap.appendChild(ok); el.appendChild(wrap);
+        continue;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "it" + (it.on ? " on" : "") + (it.disabled ? " disabled" : "");
+      b.innerHTML = esc(it.label) + (it.on ? '<span class="tick">✓</span>' : "");
+      b.disabled = !!it.disabled;
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (it.disabled) return;
+        closeMenu();
+        try { it.pick(); } catch (err) { note(err); toast("操作失败"); }
+      });
+      el.appendChild(b);
+    }
+    el.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    el.style.left = "0px"; el.style.top = "0px";
+    const w = el.offsetWidth, h = el.offsetHeight;
+    let left = r.left;
+    if (left + w > innerWidth - 8) left = Math.max(8, innerWidth - w - 8);
+    let top = r.bottom + 4;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 4);
+    el.style.left = left + "px";
+    el.style.top = top + "px";
+    menu.el = el;
+    menu.owner = anchor;
+    anchor.classList.add("on");
+  }
+  addEventListener("click", (e) => { if (menu.el && !menu.el.contains(e.target)) closeMenu(); }, true);
+  addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+  addEventListener("resize", closeMenu);
+  addEventListener("scroll", closeMenu, true);
+
+  // ── 配置持久化 ──────────────────────────────────────
+  // magpie.options.set 会整份替换 options 并重启宿主。写入必须串行，
+  // 每次真正调用 set 前都重新克隆一份快照，确保排队的保存也写最新草稿。
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "perUnitDefaults", "actualModels"];
+  let saveTimer = 0;
+  let saveChain = Promise.resolve();
+
+  function markEdited() {
+    state.editRevision = (state.editRevision || 0) + 1;
+    state.dirty = true;
+  }
+
+  // 宿主监听这个轻量时间戳，配置一生效就重算路由数据。
+  function touchConfig() {
+    state.irConfigChangedAt = Math.max(Date.now(), (Number(state.irConfigChangedAt) || 0) + 1);
+    state.options = { ...state.options, irConfigChangedAt: state.irConfigChangedAt };
+    scheduleSave();
+  }
+
+  // 自动保存是后台行为，不弹提示；只有明确点「保存」才报结果。
+  function scheduleSave() {
+    markEdited();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = 0;
+      flushSave(false);
+    }, 450);
+  }
+
+  function sameValue(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function clearReflectedDirtyKeys(options) {
+    for (const name of CONFIG_MAPS) {
+      const host = options && typeof options[name] === "object" ? options[name] : {};
+      for (const key of Array.from(state.dirtyKeys[name])) {
+        const localHas = Object.prototype.hasOwnProperty.call(state[name], key);
+        const hostHas = Object.prototype.hasOwnProperty.call(host, key);
+        if (localHas === hostHas && (!localHas || sameValue(state[name][key], host[key]))) {
+          state.dirtyKeys[name].delete(key);
+        }
+      }
+    }
+  }
+
+  function optionsSnapshot() {
+    return clone({
+      ...state.options,
+      irRefreshAt: state.refreshAt,
+      irConfigChangedAt: state.irConfigChangedAt || state.options.irConfigChangedAt || 0,
+      schemes: state.schemes,
+      groupPlans: cleanGroupPlans(),
+      typeOverrides: state.typeOverrides || {},
+      scopes: state.scopes || {},
+      quotaPicks: state.quotaPicks || {},
+      perUnitDefaults: state.perUnitDefaults || {},
+      actualModels: state.actualModels || {},
+      settings: state.settings || {},
+    });
+  }
+
+  function flushSave(loud) {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+    // 任何一次写入都先给「正在保存」，写完再说结果；3 秒后自动消失。
+    toast("正在保存…");
+    const run = saveChain.catch(() => {}).then(async () => {
+      // 快照必须发生在这一次 set 调用前，而不是第一次排队时；否则旧排队
+      // 会把后来新增的方案、默认值或设置覆盖掉。
+      const next = optionsSnapshot();
+      const revision = state.editRevision;
+      try {
+        const got = await window.magpie.options.set(next);
+        // 保存返回时如果又有编辑，这份响应已经过期：不能把 state.options
+        // 换回旧快照，也不能把新编辑标成干净。
+        if (state.editRevision === revision) {
+          state.options = { ...(got && typeof got === "object" ? got : {}), ...next };
+          state.savedRevision = revision;
+          state.dirty = false;
+          clearReflectedDirtyKeys(state.options);
+        } else {
+          state.dirty = true;
+        }
+        toast(state.dirty ? "已保存，更新仍在同步" : "已保存", "good");
+        return true;
+      } catch (err) {
+        note(err);
+        state.dirty = true;
+        toast("保存失败", "bad");
+        return false;
+      }
+    });
+    saveChain = run;
+    return run;
+  }
+
+  // ── 数据加载 ────────────────────────────────────────
+  function inject(src, id) {
+    return new Promise((resolve, reject) => {
+      const old = document.getElementById(id);
+      if (old) old.remove();
+      const s = document.createElement("script");
+      s.id = id;
+      s.src = src;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error("load " + src));
+      document.body.appendChild(s);
+    });
+  }
+
+  async function loadData(bust) {
+    const q = bust ? "?_=" + Date.now() : "";
+    await inject("data.js" + q, "ir-data");
+  }
+
+  // 读版本/状态文件（很小）：hash 变了才需要重新载入 data.js。
+  async function loadVersion() {
+    await inject("data-version.js?_=" + Date.now(), "ir-ver");
+    return {
+      hash: window.__IR_DATA_V__ || "",
+      at: window.__IR_DATA_AT__ || "",
+      checked: window.__IR_DATA_CHECKED__ || 0,
+      ok: window.__IR_DATA_OK__ !== false,
+      reason: window.__IR_DATA_REASON__ || "",
+      ms: window.__IR_DATA_MS__ || 0,
+      error: window.__IR_DATA_ERR__ || "",
+      logFile: window.__IR_LOG_FILE__ || "",
+    };
+  }
+
+  // 把版本文件里的元信息并进页面状态（不动 data.js）
+  function applyVersion(v) {
+    if (!v) return;
+    if (v.at) state.at = v.at;
+    if (v.checked) state.checked = v.checked;
+    state.ok = v.ok !== false;
+    state.reason = v.reason || state.reason;
+    state.error = v.error || "";
+    if (v.logFile) state.logFile = v.logFile;
+  }
+
+  function asMap(v) {
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  }
+
+  function reconcileOverrideMap(name, incoming, initial) {
+    const local = asMap(state[name]);
+    const host = asMap(incoming);
+    const dirty = state.dirtyKeys[name];
+    if (initial) {
+      state[name] = clone(host);
+      for (const key of dirty) {
+        if (Object.prototype.hasOwnProperty.call(local, key)) state[name][key] = clone(local[key]);
+      }
+      return;
+    }
+    const next = {};
+    // 宿主反映过的干净条目以宿主为准，包括删除本地已经过期的键。
+    for (const [key, value] of Object.entries(host)) next[key] = clone(value);
+    // 尚未落盘的本地编辑不会被后续快照擦掉。
+    for (const key of dirty) {
+      if (Object.prototype.hasOwnProperty.call(local, key)) next[key] = clone(local[key]);
+      else delete next[key];
+    }
+    state[name] = next;
+  }
+
+  // 把新数据并进来。本地脏编辑优先，干净条目由宿主快照 authoritative 覆盖。
+  function applyData() {
+    const d = window.__IR_DATA__;
+    if (!d || !Array.isArray(d.rows)) return false;
+    state.data = d;
+    if (d.logFile) state.logFile = d.logFile;
+    // 离线预览用：一次性展开所有账号，方便逐行核对渲染。
+    if (window.__IR_OPEN_ALL__) for (const r of d.rows) state.open.add(r.key);
+
+    if (Array.isArray(d.groupPlans)) {
+      if (!state.optsLoaded && !state.loaded) {
+        state.groupPlans = clone(d.groupPlans);
+      } else {
+        const local = state.groupPlans;
+        const host = d.groupPlans;
+        const merged = host.map((fresh) => {
+          const old = local.find((x) => x.id === fresh.id);
+          return old && state.dirtyPlans.has(old.id) ? old : clone(fresh);
+        });
+        for (const old of local) {
+          if (state.dirtyPlans.has(old.id) && !merged.some((x) => x.id === old.id)) merged.push(old);
+        }
+        state.groupPlans = merged;
+        for (const id of state.dirtyPlans) {
+          if (host.some((x) => x.id === id)) state.dirtyPlans.delete(id);
+        }
+      }
+    }
+
+    // options.get 是页面能拿到的最新真值；没读到 options 时才用 data.js 补。
+    const initial = !state.loaded;
+    if (initial && !state.optsLoaded) {
+      reconcileOverrideMap("typeOverrides", d.typeOverrides, true);
+      reconcileOverrideMap("scopes", d.scopes, true);
+      reconcileOverrideMap("quotaPicks", d.quotaPicks, true);
+      reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults, true);
+      reconcileOverrideMap("actualModels", d.actualModels, true);
+      state.settings = asMap(d.settings);
+      state.irConfigChangedAt = Number(d.irConfigChangedAt) || 0;
+      state.refreshAt = Number(d.irRefreshAt) || state.refreshAt;
+      if (!state.schemes.length && Array.isArray(d.schemes)) state.schemes = clone(d.schemes);
+    } else if (state.optsLoaded) {
+      // 宿主刚写完配置后的 data.js 可以清掉本地已经同步的旧键。
+      // 若本地仍有脏键，reconcileOverrideMap 会把它们覆盖回去。
+      reconcileOverrideMap("typeOverrides", d.typeOverrides ?? state.options.typeOverrides, false);
+      reconcileOverrideMap("scopes", d.scopes ?? state.options.scopes, false);
+      reconcileOverrideMap("quotaPicks", d.quotaPicks ?? state.options.quotaPicks, false);
+      reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults ?? state.options.perUnitDefaults, false);
+      reconcileOverrideMap("actualModels", d.actualModels ?? state.options.actualModels, false);
+      if (d.settings && typeof d.settings === "object") state.settings = clone(d.settings);
+      const stamp = Number(d.irConfigChangedAt ?? state.options.irConfigChangedAt) || 0;
+      if (stamp > state.irConfigChangedAt) state.irConfigChangedAt = stamp;
+    }
+    state.loaded = true;
+    applyOverridesToRows();
+    return true;
+  }
+
+  // ── 导航 ────────────────────────────────────────────
+  function go(page) {
+    if (!PAGES.includes(page)) page = "endurance";
+    if (state.tab !== page) closeRuleMenu();
+    // 记住上一页阅读位置
+    const cur = $("#page-" + state.tab);
+    if (cur) store.set("scroll." + state.tab, cur.scrollTop);
+    state.tab = page;
+    store.set("tab", page);
+    for (const p of PAGES) {
+      const el = $("#page-" + p);
+      if (el) el.classList.toggle("on", p === page);
+    }
+    for (const b of $$("[data-go]")) b.classList.toggle("on", b.dataset.go === page);
+    // 指纹历史在宿主那边，进这个标签页时才去读一次。
+    if (page === "fingerprint" && !state.fingerprintsLoaded) {
+      state.fingerprintsLoaded = true;
+      loadFingerprints().then(() => renderFingerprint());
+    }
+    // 设置页没有菜单栏，只留一个页标题（R10）
+    $("#tabs").style.display = "";
+    const t = $("#pageTitle");
+    if (t) t.hidden = true;
+    requestAnimationFrame(() => {
+      const el = $("#page-" + page);
+      if (!el) return;
+      el.scrollTop = store.get("scroll." + page, 0) || 0;
+      moveInk();
+    });
+  }
+
+  function moveInk() {
+    const on = $(".tab.on");
+    const ink = $("#ink");
+    if (!on || !ink) return;
+    ink.style.width = on.offsetWidth + "px";
+    ink.style.transform = "translateX(" + on.offsetLeft + "px)";
+    ink.style.opacity = state.tab === "settings" ? "0" : "1";
+  }
+
+  addEventListener("click", (e) => {
+    const b = e.target.closest("[data-go]");
+    if (!b) return;
+    e.preventDefault();
+    go(b.dataset.go);
+  });
+
+  // ── 续航估算 ────────────────────────────────────────
+  // 一行 = 一个供应商的一个账号（R15：不再按货币拆成多行）
+  const ROW_KEY = (r) => r.providerId + "|" + r.account;
+
+  const TYPE_ORDER = ["free", "freePlan", "plan", "paid"];
+  function typeName(t) {
+    return (state.data && state.data.typeNames && state.data.typeNames[t]) || t || "未设置";
+  }
+
+  // 适用额度类型（R15）
+  const SCOPES = [
+    { id: "general", name: "通用额度", cls: "general" },
+    { id: "timed", name: "限时额度", cls: "timed" },
+    { id: "limited", name: "专属额度", cls: "limited" },
+  ];
+  const scopeOf = (r, m) => state.scopes[r.providerId + "|" + r.account + "|" + m.id] || null;
+
+  // num：数值格。未知值一律使用业务文案，绝不画占位横线。
+  function cellNum(html, sub, subClass, align, extra = "", metric = "") {
+    const cls = "sub" + (subClass ? " " + subClass : "");
+    return '<div role="cell" class="num' + (align === "r" ? " n" : "") + extra + '"' + (metric ? ' data-metric="' + metric + '"' : "") + '>' + (html == null ? "" : html) + (sub ? '<span class="' + cls + '">' + sub + "</span>" : "") + "</div>";
+  }
+
+  // 长账户名中间省略：首尾各留至少 4 个字符，中间用 … 代替。
+  // 形如 0a1b2c3d4e5f60718293a4b5c6d7e8f9 → 0a1b…e8f9
+  function midEllipsis(s, keep) {
+    const str = String(s || "");
+    const n = keep || 4;
+    if (str.length <= n * 2 + 1) return str;
+    return str.slice(0, n) + "…" + str.slice(-n);
+  }
+
+  // ∞ 只用于免费模型或供应商根本没有额度数据；有额度但换算率未知时写「未知」。
+  const INFINITE_ENDURANCE = '<span class="unknown-endurance">∞（无限多）</span>';
+  const UNESTIMABLE_ENDURANCE = '<span class="dim">未知</span>';
+  // 样本、缓存都没有时后台按这一档继续算；页面上仍写「请选择近似值」。
+  const DEFAULT_PER_UNIT = 30000;
+  // 内置近似值：按额度类型分档，档位名直接说清它适合什么额度。
+  const PER_UNIT_CHOICES = [
+    { label: "1", value: 1, hint: "token 类额度" },
+    { label: "3 万", value: 30000, hint: "积分类额度" },
+    { label: "50 万", value: 500000, hint: "请求次数类额度" },
+    { label: "200 万", value: 2000000, hint: "$ 类额度" },
+  ];
+  const finite = (v) => typeof v === "number" && Number.isFinite(v);
+  const rowKeyOf = (r, m) => r.key || (r.providerId + "|" + r.account);
+  const modelKeyOf = (r, m) => r.providerId + "|" + r.account + "|" + m.id;
+  const usablePerUnit = (m) => !!m && m.type !== "free" && finite(m.perUnit) && m.perUnit > 0;
+  const tokenUnit = (r) => /^tokens?$/i.test(String(r?.unit || "").trim());
+  // 样本来源：实测、共享分摊，以及沿用上一次刷新存下来的估算。
+  const SAMPLE_SOURCES = ["measured", "shared", "cached"];
+  const samplePerUnit = (m) => usablePerUnit(m) && SAMPLE_SOURCES.includes(m.perUnitSource);
+  const rowHasSample = (r) => (r?.models || []).some((m) => samplePerUnit(m));
+  const hasQuotaData = (r) => !!r && (finite(r.totalLeft) || (Array.isArray(r.quotas) && r.quotas.length > 0));
+  // 硬性口径：按量付费和 token 计价的供应商固定按 1 额度 = 1 token，
+  // 样本/手动近似值都不能覆盖；其余情况才按「样本 → 手选近似值 → 默认 10000」。
+  function fixedPerUnit(r, m) {
+    if (!m || m.type === "free") return null;
+    if (m.type === "paid") return 1;
+    if (tokenUnit(r)) return 1;
+    return null;
+  }
+  function modelEndurance(r, m) {
+    if (!m || m.type === "free") return INFINITE_ENDURANCE;
+    const quota = finite(m.quotaLeft) ? m.quotaLeft : finite(r?.totalLeft) ? r.totalLeft : null;
+    if (quota == null && !hasQuotaData(r)) return INFINITE_ENDURANCE;
+    // 余额真的是 0 时续航就是 0；模型自己的专属额度不为 0 时按专属额度算，
+    // 这条已经在 m.quotaLeft 里（recomputeScope 按适用额度重算过）。
+    const per = shownPerUnit(r, m);
+    let tokens = finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
+    if (tokens == null && quota != null && quota > 0 && per > 0) tokens = quota * per;
+    if (quota === 0) return '<span class="mono">0 token</span>';
+    if (tokens == null) return UNESTIMABLE_ENDURANCE;
+    return '<span class="mono">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>";
+  }
+
+  function manualStar(title) {
+    return '<span class="manual-star" role="note" aria-label="' + esc(title) + '" title="' + esc(title) + '">*</span>';
+  }
+
+  function timeValue(v) {
+    if (finite(v) && v > 0) return v > 1e12 ? v : v * 1000;
+    if (typeof v === "string" && v.trim()) {
+      const t = Date.parse(v);
+      if (Number.isFinite(t)) return t;
+    }
+    return null;
+  }
+
+  function eventAmount(event) {
+    const raw = String(event?.amountRaw || event?.expiryAmountRaw || event?.expiringAmountRaw || "").trim();
+    if (raw) return raw;
+    if (finite(event?.amount)) return fmtNum(event.amount, cnUnits());
+    if (finite(event?.expiryAmount)) return fmtNum(event.expiryAmount, cnUnits());
+    if (finite(event?.expiringLeft)) return fmtNum(event.expiringLeft, cnUnits());
+    if (finite(event?.expiringRaw)) return fmtNum(event.expiringRaw, cnUnits());
+    return null;
+  }
+
+  function eventTimeRaw(event) {
+    return String(event?.timeRaw || event?.expiryTimeRaw || event?.expiringTimeRaw || "").trim();
+  }
+
+  function eventTime(event) {
+    const at = timeValue(event?.at);
+    if (at != null) return fmtExpiry(at)?.text || fmtTime(at) || "无";
+    return eventTimeRaw(event) || "无";
+  }
+
+  function normalizeExpiryEvent(event, fallback) {
+    if (!event || typeof event !== "object") return null;
+    const at = timeValue(event.at ?? event.expiringAt ?? event.expiryAt);
+    // 必须能落到具体时间点。只有「近期」「长期」这类说明的额度不进最快过期；
+    // 页面对应格显示「无」，而不是挂一条不可执行的事件。
+    if (at == null) return null;
+    const amountRaw = String(event.amountRaw || event.expiryAmountRaw || event.expiringAmountRaw || "").trim();
+    const amountValue = finite(event.amount) ? event.amount
+      : finite(event.expiryAmount) ? event.expiryAmount
+        : finite(event.expiringLeft) ? event.expiringLeft
+          : finite(event.expiringRaw) ? event.expiringRaw : null;
+    const labelRaw = String(event.labelRaw || event.raw || event.expiryLabel || event.expiringLabel || fallback?.labelRaw || fallback?.expiryLabel || fallback?.name || fallback?.display || "").trim();
+    const kind = String(event.kind || fallback?.kind || "expiry");
+    return { ...event, ...(fallback || {}), at, amount: eventAmount(event), amountValue, amountRaw, labelRaw, kind };
+  }
+
+  function concreteExpiryEvents(source) {
+    if (!source || typeof source !== "object") return [];
+    let list = source.expiringEvents ?? source.expiryEvents ?? source.events;
+    if (!Array.isArray(list) || !list.length) {
+      if (Array.isArray(source.quotas)) {
+        list = source.quotas.flatMap((quota) => {
+          if (!quota || typeof quota !== "object") return [];
+          const events = Array.isArray(quota.events) ? quota.events : [];
+          if (events.length) return events.map((event) => normalizeExpiryEvent(event, quota));
+          return [normalizeExpiryEvent(quota, quota)];
+        });
+      }
+    }
+    if (!Array.isArray(list) || !list.length) list = [normalizeExpiryEvent(source, source)];
+    return list.map((event) => normalizeExpiryEvent(event, source)).filter(Boolean).sort((a, b) => {
+      if (a.at != null && b.at != null) return a.at - b.at;
+      if (a.at != null) return -1;
+      if (b.at != null) return 1;
+      return 0;
+    });
+  }
+
+  function mergeExpiryEvents(...lists) {
+    const out = [], seen = new Set();
+    for (const list of lists) for (const event of (Array.isArray(list) ? list : [])) {
+      const key = [event.kind, event.at ?? "", event.amountRaw || event.amountValue || "", event.labelRaw].join("|");
+      if (seen.has(key)) continue;
+      seen.add(key); out.push(event);
+    }
+    return out.sort((a, b) => {
+      if (a.at != null && b.at != null) return a.at - b.at;
+      if (a.at != null) return -1;
+      if (b.at != null) return 1;
+      return 0;
+    });
+  }
+
+  function fmtExpiryEvent(event, nowMs = Date.now()) {
+    const amountText = event.amount != null
+      ? String(event.amount) + (event.unit ? " " + String(event.unit).trim() : "")
+      : "";
+    const fe = event.at != null ? fmtExpiry(event.at, nowMs) : null;
+    return { amountText, timeText: fe ? fe.text : (eventTimeRaw(event) || "无"), tone: fe ? fe.tone : "" };
+  }
+
+  function expiryMarkup(source) {
+    const events = concreteExpiryEvents(source);
+    if (!events.length) return '<span class="expiry-empty">无</span>';
+    return events.map((event) => {
+      const f = fmtExpiryEvent(event);
+      return '<span class="expiry-event">' +
+        (f.amountText ? '<span class="expiry-amount">' + esc(f.amountText) + "</span>" : "") +
+        '<span class="expiry-time ' + f.tone + '">' + esc(f.timeText) + "</span>" +
+        "</span>";
+    }).join("");
+  }
+
+  // 供应商行的最快过期：可像「账号剩余」一样选择用哪份额度。
+  // 不展开时直接显示自动识别或用户手动选中的那一份，不再重复供应商原文。
+  function expiryCandidates(r) {
+    const amountOf = (q) => (q.expiringLeft == null ? q.left : q.expiringLeft);
+    const seen = new Set();
+    const out = [];
+    for (const q of r.quotas || []) {
+      if (q.scope === "limited" || q.at == null || !(amountOf(q) > 0)) continue;
+      // 同一份额度常常同时被写成「今日发放」和「合计」两条窗口，
+      // 金额和到期时间都一样时只保留第一条，避免下拉里出现两个相同选项。
+      const key = q.at + "|" + amountOf(q) + "|" + (q.unit || r.unit || "");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(q);
+    }
+    return out.sort((a, b) => a.at - b.at);
+  }
+  function providerExpiryCell(r) {
+    const cands = expiryCandidates(r);
+    if (!cands.length) return '<span class="expiry-empty">无</span>';
+    const picked = state.expirePicks[r.key];
+    const chosen = cands.find((q) => q.id === picked) || cands[0];
+    const fe = fmtExpiry(chosen.at);
+    const amount = chosen.expiringLeft == null ? chosen.left : chosen.expiringLeft;
+    const unit = chosen.unit || r.unit || "";
+    const text = (fmtNum(amount, cnUnits()) || "") + (unit ? " " + unit : "");
+    const inner = '<span class="expiry-amount">' + esc(text) + "</span>" +
+      '<span class="expiry-time ' + (fe ? fe.tone : "") + '">' + esc(fe ? fe.text : "") + "</span>";
+    if (cands.length < 2) return '<span class="expiry-chip static">' + inner + "</span>";
+    return '<button class="expiry-chip' + (picked ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="选择最快过期使用哪一份额度" title="点击选择用哪一份额度的最快过期">' +
+      inner + '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
+  }
+
+  // 模型行的最快过期：按 1 额度约耗 token 估算这份最快过期额度还能跑多少 token。
+  function modelExpiryCell(r, m) {
+    if (m.type === "free") return '<span class="expiry-empty">无</span>';
+    // 供应商改了「1 额度约耗 Tokens」后，续航 token 要跟着一起折算，
+    // 不能还亮着宿主上一次按旧基线算出来的数。
+    const per = shownPerUnit(r, m);
+    const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : m.expiringTokens;
+    if (!finite(tokens) || tokens <= 0) return '<span class="expiry-empty">无</span>';
+    const fe = m.expiringAt ? fmtExpiry(m.expiringAt) : null;
+    return '<span class="expiry-event"><span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
+      (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
+  }
+
+  // 「账号剩余」下方的额度选择器：上方大字已经是总额，这里只写窗口名，
+  // 避免同一串数字出现两遍；这一份额度的明细放进 title / aria。
+  function quotaChip(r) {
+    const cn = cnUnits();
+    const q = (r.quotas || []).find((x) => x.id === r.quotaPick) || null;
+    const unit = r.unit ? "（单位 " + r.unit + "）" : "";
+    const manual = state.quotaPicks[r.key] ? " manual" : "";
+    if (!q) {
+      if (r.totalLeft == null) return "";
+      const text = "余额 " + fmtNum(r.totalLeft, cn) + (r.unit ? " " + r.unit : "");
+      return '<span class="qchip' + manual + '" title="' + esc("没有更细的额度明细，这里就是总剩余额度" + unit) + '">' + esc(text) + "</span>";
+    }
+    const left = fmtNum(q.left, cn) + (q.unit || r.unit ? " " + (q.unit || r.unit) : "");
+    const detail = q.used != null && q.total != null
+      ? "已消耗 " + fmtNum(q.used, cn) + " / " + fmtNum(q.total, cn) + (q.unit || r.unit ? " " + (q.unit || r.unit) : "")
+      : "剩余 " + left;
+    const name = String(q.name || "额度");
+    // 芯片上只写货币单位，窗口名放进说明；「合计」「剩余」不是单位。
+    const chipUnit = String(q.unit || r.unit || "额度").trim() || "额度";
+    return '<button class="qchip on' + manual + '" type="button" data-quota="' + esc(r.key) + '" aria-label="' + esc("总剩余额度取自「" + name + "」，" + detail + "；点击可以换一份额度") + '" title="' +
+      esc("总剩余额度取自「" + name + "」：" + detail + unit + "。点击可以换一份额度") + '">' + esc(chipUnit) + "</button>";
+  }
+
+  // 「请选择近似值」：样本算不出换算率时的选择框。点开是四档内置近似值。
+  function perUnitChooser(r, label) {
+    return '<button class="perunit-choice ask" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="为 ' + esc(r.providerName || r.providerId) + ' 选择 1 额度约耗 Tokens" title="样本不足，选一个近似值继续估算">' + esc(label || "请选择近似值") + "</button>";
+  }
+
+  // 供应商行的「1 额度约耗 Tokens」：只在只有一个模型时给一个能读通的数，
+  // 其余情况整格留空——多个模型各有各的换算率，凑一个平均数没有意义（R5）。
+  function perUnitControl(r) {
+    const models = r.models || [];
+    if (models.length !== 1) return "";
+    const m = models[0];
+    const fixed = fixedPerUnit(r, m);
+    if (fixed != null) {
+      return '<span class="perunit-choice subtle" title="计费方式或额度单位决定：1 额度固定按 1 token 计算">≈ 1<span class="pu-unit"> token</span></span>';
+    }
+    const chosen = Number(state.perUnitDefaults[r.key]);
+    if (finite(chosen) && chosen > 0) {
+      return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约耗 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改或恢复自动估算">' +
+        "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token</span></button>';
+    }
+    // 样本估出来的那一档直接报数；估不出来的留给模型行的选择框去问。
+    if (samplePerUnit(m)) {
+      return '<span class="perunit-choice subtle" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shownPerUnit(r, m), cnUnits())) + '<span class="pu-unit"> token</span></span>';
+    }
+    return "";
+  }
+
+  function provRow(r) {
+    const open = state.open.has(r.key);
+    const cn = cnUnits();
+    // 数字和单位各自不可分割，只有换行点落在两者之间，不会把「墨点」拆开。
+    const total = finite(r.totalLeft)
+      ? '<span class="mono amount"><b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (r.unit ? '<span class="amt-unit">' + esc(r.unit) + "</span>" : "") + "</span>"
+      : hasQuotaData(r) ? UNESTIMABLE_ENDURANCE : INFINITE_ENDURANCE;
+    const quota = quotaChip(r);
+    const perUnit = perUnitControl(r);
+    return (
+      '<div class="row prow' + (open ? " open" : "") + '" data-row="' + esc(r.key) + '" role="row">' +
+        '<div class="pname" role="rowheader"><button class="p-toggle" type="button" aria-expanded="' + open + '" aria-label="展开或收起 ' + esc(r.providerName || r.providerId) + ' 的模型">' +
+          '<svg class="caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 5 4.5-5 4.5"/></svg>' +
+          '<span class="txt"><span class="nm" title="' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '">' + esc(r.providerName) + "</span>" +
+          (r.account ? '<span class="acct" title="' + esc(r.account) + '">' + esc(midEllipsis(r.account)) + "</span>" : "") + "</span>" +
+        "</button></div>" +
+        cellNum(total, quota, "", "r", " balance", "total") +
+        cellNum(providerExpiryCell(r), null, null, "l", " group-start", "expiry") +
+        '<div class="num" role="cell"></div>' +
+        '<div class="num" role="cell"></div>' +
+        '<div class="num" role="cell"></div>' +
+        cellNum(perUnit || null, null, null, "l", " group-start", "perUnit") +
+        '<div class="num" role="cell"></div>' +
+        '<div class="num" role="cell"></div>' +
+      "</div>"
+    );
+  }
+
+  function scopeChip(r, m) {
+    const sc = scopeOf(r, m);
+    const pool = (id) => (id === "timed" ? (r.timedChoices || []) : id === "limited" ? (r.limitedChoices || []) : []);
+    let s = SCOPES.find((x) => x.id === (sc && sc.scope)) || SCOPES[0];
+    // 之前选的限时/专属窗口已经不存在（额度刷新后消失）：显示回落到通用额度，
+    // 按钮始终可点，用户不会再卡在改不动的状态里。
+    const stale = s.id !== "general" && !pool(s.id).length;
+    if (stale) s = SCOPES[0];
+    const manual = sc && sc.scope === s.id && s.id !== "general" ? manualStar("手动指定的适用额度") : "";
+    const note = stale ? "（原选额度已失效）" : "";
+    return '<button class="scope ' + s.cls + (sc && sc.scope === s.id ? " manual" : "") + (stale ? " stale-scope" : "") + '" type="button" data-scope="' + esc(modelDomValue(r, m)) + '"' +
+      ' aria-label="适用额度：' + esc(s.name + note) + '，点击修改" title="' + esc("点击修改这个模型按哪一份额度估算" + note) + '">' +
+      '<span class="dot" aria-hidden="true"></span>' + esc(s.name) + manual + "</button>";
+  }
+
+  // 「每单位 token」使用宿主归一化后的值；原始换算率仍用于续航。
+  function perMix(m) { return m.perUnitMix != null ? m.perUnitMix : m.perUnit; }
+  function modelDomKey(r, m) { return rowKeyOf(r, m) + "\u0001" + m.id; }
+  function modelDomValue(r, m) {
+    const key = modelDomKey(r, m);
+    return String(key).split("\u0001").map(encodeURIComponent).join("|");
+  }
+  function parseModelDomKey(value) {
+    return String(value).split("|").map((part) => {
+      try { return decodeURIComponent(part); } catch { return part; }
+    });
+  }
+  function findModelDom(r, key) {
+    const [rowKey, mid] = parseModelDomKey(key);
+    return rowKeyOf(r, null) === rowKey ? (r.models || []).find((m) => String(m.id) === mid) : null;
+  }
+
+  // 供应商这排填的是「倍率 1 的每单位 token」。它一填，整排都按 基线 / 倍率
+  // 折算，和宿主 lib/endurance.mjs 的口径一致；宿主算完之前页面也能立刻显示。
+  function basePerUnit(r) {
+    if (!r || rowHasSample(r)) return null;
+    const chosen = Number(state.perUnitDefaults[r.key]);
+    if (finite(chosen) && chosen > 0) return chosen;
+    // 样本算不出来时的默认近似值；不写回配置，刷新后按新的样本重新判断。
+    return DEFAULT_PER_UNIT;
+  }
+  function shownPerUnit(r, m) {
+    if (!m || m.type === "free") return null;
+    const fixed = fixedPerUnit(r, m);
+    if (fixed != null) return fixed;
+    const base = basePerUnit(r);
+    if (base != null) return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
+    return usablePerUnit(m) ? perMix(m) : null;
+  }
+  function shownPerUnitTitle(r, m) {
+    const fixed = fixedPerUnit(r, m);
+    if (fixed != null) return m.type === "paid" ? "按量付费固定按 1 额度 ≈ 1 token 计算" : "额度单位就是 token，固定按 1 额度 ≈ 1 token 计算";
+    const base = basePerUnit(r);
+    if (base == null || m.type === "free") return perMixTitle(m);
+    const rate = finite(m.rate) && m.rate > 0 ? "×" + (+m.rate.toFixed(3)) : "×1（没有倍率）";
+    const kind = state.perUnitDefaults[r.key] > 0 ? "当前近似值" : "默认近似值";
+    return "按供应商基线 " + fmtTok(base, cnUnits()) + " token / 额度（" + kind + "）× 倍率 " + rate + " 折算" +
+      (samplePerUnit(m) ? "；该模型另有实测值 " + fmtTok(m.perUnit, cnUnits()) + " token" : "；没有可用样本");
+  }
+
+  function perMixTitle(m) {
+    const raw = finite(m.perUnit) ? fmtTok(m.perUnit, cnUnits()) : "无";
+    const f = m.perUnitMixFactor;
+    return "按缓存读 99%、输入输出 1:1 归一化后的每单位 token；归一化前为 " + raw +
+      (finite(f) && Math.abs(f - 1) > 0.005 ? "（系数 " + (+f.toFixed(3)) + "×）" : "") + "。" +
+      "归一化只用于横向比较，续航仍按实际换算率计算。";
+  }
+  function manualSourceTitle(source) {
+    if (source === "manual") return "手动指定的近似数值，带 * 标识";
+    if (source === "approx") return "样本不足时后台按默认近似档（3 万 token / 额度）计算；页面上仍是「请选择近似值」";
+    if (source === "cached") return "沿用上一次刷新保存的样本估算值，带 * 标识";
+    if (source === "shared") return "多个模型共用一份额度，按成本加权占比分摊，带 * 标识";
+    if (source === "inferred") return "按同行模型的倍率折算，不是实测值，带 * 标识";
+    return "根据请求与额度样本实测";
+  }
+  // 模型这一格：固定口径 → 样本（含沿用的估算）→ 手动近似值 → 请选择近似值。
+  function perCell(r, m) {
+    if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
+    const fixed = fixedPerUnit(r, m) != null;
+    const chosen = Number(state.perUnitDefaults[r.key]);
+    const hasChoice = finite(chosen) && chosen > 0;
+    if (!fixed && !samplePerUnit(m) && !hasChoice) return perUnitChooser(r, "请选择近似值");
+    const shown = shownPerUnit(r, m);
+    if (!(shown > 0)) return perUnitChooser(r, "请选择近似值");
+    const num = '<span class="mono" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shown, cnUnits())) + "</span>";
+    if (fixed) return num;
+    if (samplePerUnit(m) && m.perUnitSource !== "cached") return num;
+    // 折算值要带上基准模型，说明才说得清这个数字是从谁折出来的。
+    const source = m.perUnitSource === "cached" ? "cached" : hasChoice ? "manual" : "approx";
+    return '<span class="perv">' + num + manualStar(manualSourceTitle(source)) + "</span>";
+  }
+  function perColumn(r, m) {
+    return cellNum(perCell(r, m), null, null, "l", " group-start", "perUnit");
+  }
+
+  function typeChip(r, m) {
+    const manual = !!m.typeOverride;
+    const cls = m.type === "free" ? " free" : "";
+    return '<button class="chip' + cls + (manual ? " manual" : "") + '" type="button" data-type="' +
+      esc(modelDomValue(r, m)) + '" aria-label="计费方式：' + esc(typeName(m.type)) + '，点击修改" title="' +
+      esc("消耗类型：" + typeName(m.type) + (manual ? "（手动指定）" : "（自动判断）")) + '，点击修改">' +
+      esc(typeName(m.type)) + (manual ? '<span class="auto">手动</span>' : "") + "</button>";
+  }
+
+  // 模型倍率：供应商给的倍率直接用；供应商没给时由模型库缓存读取价推出
+  // （同供应商里价格最低的记 1 倍），鼠标悬停说明它是怎么来的。
+  function rateCell(m) {
+    if (!(finite(m.rate) && m.rate > 0)) return '<span class="mono dim">无</span>';
+    const text = "×" + (+m.rate.toFixed(3));
+    const title = m.rateSource === "library"
+      ? "供应商没提供倍率，按模型库的缓存读取价推算：同一供应商里价格最低的模型记 1 倍，其余按价格比例放大"
+      : "供应商提供的模型倍率";
+    return '<span class="mono dim" title="' + esc(title) + '">' + esc(text) + "</span>";
+  }
+
+  function modelRow(r, m) {
+    const cn = cnUnits();
+    const stale = m.stale ? '<span class="stale" title="近 30 天数据不足，用了更早的数据">可能过时</span>' : "";
+    const poor = m.type !== "free" && !!(m.confidence && m.confidence.level === "poor") && (m.confidence.reqs || 0) > 0;
+    const poorFlag = poor ? '<span class="warnflag" title="' + esc(confTitle(m)) + '">样本不足</span>' : "";
+    const spend = finite(m.spend) && m.spend !== 0 ? '<span class="mono">' + esc(fmtNum(m.spend, cn)) + "</span>" : "";
+    const tok = finite(m.tokens) && m.tokens > 0 ? '<span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span>" : "";
+    const tokSub = m.tokens > 0 && m.cacheHit != null ? esc("命中 " + fmtPct(m.cacheHit)) : "";
+    const { total } = modelWindows(r, m, cn);
+    const freeTag = m.type === "free" ? '<span class="free-tag" title="免费模型，不消耗额度">免费</span>' : "";
+    // 指纹页指定过实际模型的，模型行上留个记号，免得看到能力/价格对不上时莫名其妙。
+    const actualTag = m.actual
+      ? '<span class="actual-tag" title="' + esc("指纹测试指定的实际模型：" + (m.actual.name || m.actual.id) + "；能力与价格按它比对") + '">实际模型</span>'
+      : "";
+    return (
+      '<div class="row mrow" data-mrow="' + esc(modelDomValue(r, m)) + '" role="row">' +
+        '<div class="mname" role="rowheader"><div class="txt"><div class="nmrow">' +
+          '<span class="nm" title="' + esc(m.name) + '">' + esc(m.name) + "</span>" + freeTag + poorFlag + stale + actualTag +
+        '</div><div class="id">' + esc(m.apiId || m.id) + "</div></div></div>" +
+        total + cellNum(modelExpiryCell(r, m), null, null, "l", " group-start", "expiry") +
+        '<div class="num" role="cell">' + typeChip(r, m) + "</div>" +
+        '<div class="num" role="cell">' + scopeChip(r, m) + "</div>" +
+        cellNum(rateCell(m), null, null, "r") +
+        perColumn(r, m) + cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
+      "</div>"
+    );
+  }
+
+  // 模型行的「账号剩余」= 该模型按适用额度还能跑多少 token。
+  function modelWindows(r, m, cn) {
+    return { total: cellNum(modelEndurance(r, m), null, null, "r", " balance", "total") };
+  }
+
+  function confTitle(m) {
+    const c = m.confidence;
+    if (!c) return "样本不足";
+    if (c.level === "good") return "数据充足（" + c.reqs + " 次请求）";
+    return "目前只有 " + c.reqs + " 次请求，少于 " + c.min + " 次，估算误差较大";
+  }
+  function inferredTitle(m) {
+    const f = m.perUnitFrom;
+    const head = "按同行模型的倍率折算：同一份额度里「每单位 token × 倍率」接近常数。";
+    if (!f || !(f.rate > 0)) return head + "这条模型没有实测数据，数字是估算值。";
+    return head + "这里参照 " + f.id + "（×" + (+f.rate.toFixed(3)) + "，每单位 " + fmtTok(f.perUnit, cnUnits()) + " token）折算，不是实测值。";
+  }
+
+  // 把本地覆盖映射回行数据，供表格与预览共用。
+  function applyOverridesToRows() {
+    for (const r of (state.data?.rows || [])) {
+      // 存着的限时/专属选择已经没有对应窗口了：这条配置是死的，清掉它，
+      // 模型才不会停在「显示成专属、又改不动」的状态（百智云反馈）。
+      for (const m of r.models || []) {
+        const key = modelKeyOf(r, m);
+        const cfg = state.scopes[key];
+        const scope = cfg && cfg.scope;
+        if (scope !== "timed" && scope !== "limited") continue;
+        const pool = scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
+        if (pool.length) continue;
+        delete state.scopes[key];
+        state.dirtyKeys.scopes.add(key);
+        touchConfig();
+      }
+      for (const m of r.models || []) {
+        const key = modelKeyOf(r, m);
+        const type = state.typeOverrides[key]?.type;
+        if (type) { m.type = type; m.typeOverride = type; }
+        else { m.type = m.typeAuto || m.type; m.typeOverride = null; }
+        const cfg = state.scopes[key];
+        m.scope = cfg?.scope || "general";
+        m.scopeWindows = Array.isArray(cfg?.windows) ? cfg.windows.slice() : null;
+      }
+      const qid = state.quotaPicks[r.key] || r.quotaAuto || r.quotaPick;
+      const q = (r.quotas || []).find((x) => x.id === qid) || null;
+      r.quotaPick = q?.id || null;
+      r.totalLeft = q ? q.left : null;
+      r.totalQuota = q ? q.total : null;
+      r.totalUsed = q ? q.used : null;
+      const soon = (r.quotas || []).filter((x) => x.scope !== "limited" && x.at != null && (x.expiringLeft == null ? x.left : x.expiringLeft) > 0)
+        .sort((a, b) => (a.at - b.at) || ((a.id === qid ? 1 : 0) - (b.id === qid ? 1 : 0)))[0] || null;
+      r.expiringAt = soon?.at || null;
+      r.expiringLeft = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : null;
+      r.expiringEvents = concreteExpiryEvents(soon || r);
+      applyManualPerUnit(r, Number(state.perUnitDefaults[r.key]));
+      for (const m of r.models || []) recomputeScope(r, m);
+    }
+  }
+
+  function renderEndurance() {
+    const d = state.data;
+    const tbody = $("#tbody");
+    const empty = $("#empty");
+    if (!d) {
+      tbody.innerHTML = "";
+      empty.hidden = false;
+      empty.innerHTML = state.loading
+        ? '<div class="empty-card"><span class="t">正在读取 magpie 的数据…</span></div>'
+        : '<div class="empty-card"><span class="t">还没有数据</span><span class="d">插件正在读取 magpie 的请求记录，稍等片刻。</span></div>';
+      return;
+    }
+    const hideEmpty = state.settings.hideEmpty === true;
+    let html = "";
+    let shown = 0;
+    for (const r of d.rows) {
+      let models = r.models;
+      if (hideEmpty) models = models.filter((m) => m.perUnit != null || m.tokens > 0);
+      if (!models.length) continue;
+      shown++;
+      html += provRow(r);
+      // 模型行按需生成：展开时再填，避免一次铺开几千个节点
+      html += '<div class="mwrap" role="presentation" data-wrap="' + esc(r.key) + '"' + (state.open.has(r.key) ? "" : " hidden") + "></div>";
+    }
+    withScrollAnchor(() => {
+      tbody.innerHTML = html;
+      for (const key of state.open) fillWrap(key);
+    });
+    empty.hidden = shown > 0;
+    if (!shown) {
+      empty.innerHTML = '<div class="empty-card"><span class="t">还没有可估算的供应商</span>' +
+        '<span class="d">在 magpie 的「用量 · 请求」里打开「请求存档」，并让请求正常经过 magpie。攒够几次请求后这里会自动出现。</span></div>';
+    }
+    const n = d.rows.reduce((s2, r) => s2 + r.models.length, 0);
+    const at = state.at ? Date.parse(state.at) : NaN;
+    let meta = "检查于 " + (fmtTime(state.checked || at) || "尚未获取");
+    if (!state.ok) meta += " · 上次刷新失败";
+    meta += " · " + d.rows.length + " 个账号 · " + n + " 个模型";
+    const el = $("#meta");
+    el.textContent = meta;
+    el.title = state.error ? ("刷新失败：" + state.error) : (state.logFile ? ("日志：" + state.logFile) : "");
+  }
+
+  // 重新铺表格时保持视口位置：以当前第一行可见的供应商为锚点。
+  // 否则展开/收起、20 秒轮询重绘都会把读者正在看的那一段顶走。
+  function withScrollAnchor(mutate) {
+    const tbody = $("#tbody");
+    const scroller = tbody ? tbody.closest(".tbl") : null;
+    if (!scroller) { mutate(); return; }
+    const top = scroller.getBoundingClientRect().top;
+    let anchorKey = null, anchorDy = 0;
+    for (const row of $$("#tbody .prow")) {
+      const box = row.getBoundingClientRect();
+      if (box.bottom > top + 1) { anchorKey = row.dataset.row; anchorDy = box.top - top; break; }
+    }
+    const keep = scroller.scrollTop;
+    mutate();
+    if (anchorKey) {
+      const again = document.querySelector('#tbody .prow[data-row="' + CSS.escape(anchorKey) + '"]');
+      if (again) {
+        const delta = (again.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - anchorDy;
+        if (Math.abs(delta) >= 0.5) scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+        return;
+      }
+    }
+    if (scroller.scrollTop !== keep) scroller.scrollTop = keep;
+  }
+
+  function findRow(key) {
+    return (state.data ? state.data.rows : []).find((r) => r.key === key) || null;
+  }
+  function findRowByDomKey(value) {
+    const key = parseModelDomKey(value)[0];
+    return findRow(key) || null;
+  }
+  function findModel(row, mid) {
+    return row ? row.models.find((m) => m.id === mid) || null : null;
+  }
+
+  // 填一个供应商的模型区（只在第一次展开时做）
+  function fillWrap(key) {
+    const wrap = document.querySelector('[data-wrap="' + CSS.escape(key) + '"]');
+    const r = findRow(key);
+    if (!wrap || !r || wrap.dataset.filled === "1") return wrap;
+    let html = "";
+    for (const m of r.models) html += modelRow(r, m);
+    wrap.innerHTML = html;
+    wrap.dataset.filled = "1";
+    return wrap;
+  }
+
+  // 行点击：展开 / 收起。R7：展开一个就收起其他所有
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (t.closest("[data-type],[data-scope],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
+    const pr = t.closest(".prow");
+    if (!pr) return;
+    const key = pr.dataset.row;
+    const open = !state.open.has(key);
+    // 记下这一行在视口里的位置：展开/收起后补回同样的偏移，
+    // 读者正在看的那一行就不会因为「别的行长了/缩了」而上下跳。
+    const scroller = pr.closest(".tbl");
+    const beforeTop = pr.getBoundingClientRect().top;
+    // 收起别的行会让整张表变矮，浏览器在布局时就先把 scrollTop 夹回范围内；
+    // 所以要提前记下滚动位置，否则补偿量会按夹紧后的 0 计算，行就跳了。
+    const beforeScroll = scroller ? scroller.scrollTop : 0;
+    if (open) {
+      state.open.clear();
+      state.open.add(key);
+      store.set("open", Array.from(state.open));
+      // 收起其他供应商的模型区
+      for (const el of document.querySelectorAll(".mwrap")) {
+        if (el.dataset.wrap !== key) el.hidden = true;
+      }
+      for (const other of document.querySelectorAll(".prow")) {
+        if (other.dataset.row !== key && other.classList.contains("open")) {
+          other.classList.remove("open");
+          $(".p-toggle", other).setAttribute("aria-expanded", "false");
+        }
+      }
+    } else {
+      state.open.delete(key);
+      store.set("open", Array.from(state.open));
+    }
+    pr.classList.toggle("open", open);
+    $(".p-toggle", pr).setAttribute("aria-expanded", String(open));
+    const w = open ? fillWrap(key) : document.querySelector('[data-wrap="' + CSS.escape(key) + '"]');
+    if (w) w.hidden = !open;
+    if (scroller) {
+      const delta = pr.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(delta) >= 0.5) {
+        const next = beforeScroll + delta;
+        // 最前面几条已经没有上方空间可借，按用户要求可以不迁就。
+        if (next >= 0 && next <= scroller.scrollHeight - scroller.clientHeight) scroller.scrollTop = next;
+      }
+    }
+  });
+
+  // 换一份额度 → 账号余额、最快过期和每个模型的续航全部重算。
+  function applyQuota(r, qid) {
+    const pick = qid ? (r.quotas || []).find((x) => x.id === qid) || null : null;
+    r.quotaPick = pick ? pick.id : null;
+    r.totalLeft = pick ? pick.left : null;
+    r.totalQuota = pick ? pick.total : null;
+    r.totalUsed = pick ? pick.used : null;
+    // 账号行只报非专属额度；模型专属窗口留在对应模型行。
+    const soon = (r.quotas || [])
+      .filter((q) => q.scope !== "limited" && q.at != null && (q.expiringLeft == null ? q.left : q.expiringLeft) > 0)
+      .sort((a, b) => (a.at - b.at) || ((a.id === pick?.id ? 1 : 0) - (b.id === pick?.id ? 1 : 0)))[0] || null;
+    r.expiringRaw = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : null;
+    r.expiringAt = soon ? soon.at : null;
+    // 换额度后若当前候选没有任何事件，保留宿主给的事件，避免「最快过期」被清空。
+    const soonEvents = concreteExpiryEvents(soon || {});
+    r.expiringEvents = soonEvents.length ? soonEvents : concreteExpiryEvents(r);
+    r.expiringLeft = r.expiringRaw;
+    for (const m of r.models || []) recomputeScope(r, m);
+  }
+
+  function setQuota(r, qid) {
+    if (qid) state.quotaPicks[r.key] = qid;
+    else delete state.quotaPicks[r.key];
+    state.dirtyKeys.quotaPicks.add(r.key);
+    touchConfig();
+    applyQuota(r, qid);
+    renderEndurance();
+    toast("额度已切换");
+  }
+
+    // 局部重算只更新当前列；列移动时不再依赖 DOM 下标。
+  function updateModelWindows(rowEl, r, model) {
+    const previous = $('[data-metric="total"]', rowEl);
+    if (previous) previous.outerHTML = modelWindows(r, model, cnUnits()).total;
+  }
+
+  document.addEventListener("click", (e) => {
+    const c = e.target.closest("[data-quota]");
+    if (!c) return;
+    e.stopPropagation();
+    const r = findRow(c.dataset.quota);
+    if (!r || !(r.quotas || []).length) return;
+    const cn = cnUnits();
+    const items = r.quotas.map((q) => ({
+      label: esc(q.name || "未命名额度") + "  " +
+        (q.used != null && q.total != null ? fmtNum(q.used, cn) + " / " + fmtNum(q.total, cn) : fmtNum(q.left, cn)) +
+        " " + esc(q.unit || r.unit),
+      on: q.id === r.quotaPick,
+      pick: () => setQuota(r, q.id),
+    }));
+    items.push({ sep: true });
+    items.push({ label: "恢复自动判断", on: !state.quotaPicks[r.key], pick: () => setQuota(r, r.quotaAuto || null) });
+    openMenu(c, items);
+  });
+
+  // ── 适用额度类型（R15）
+  function setScope(r, m, scope, wins) {
+    const key = modelKeyOf(r, m);
+    if (scope === "general") delete state.scopes[key];
+    else state.scopes[key] = { scope, windows: wins == null ? null : wins.slice() };
+    state.dirtyKeys.scopes.add(key);
+    touchConfig();
+    m.scope = scope;
+    m.scopeWindows = wins == null ? null : wins.slice();
+    recomputeScope(r, m);
+    const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
+    if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+  }
+
+  // 按所选额度重算 quotaLeft 与剩余 token。
+  // 模型自己的到期事件以宿主下发为准（宿主已按 scope 选好窗口）；
+  // 只有用户改成限时 / 专属额度时才按所选窗口重算，选不中时回退宿主值。
+  function recomputeScope(r, m) {
+    if (!m.expiryBase) m.expiryBase = {
+      left: m.expiringLeft ?? null,
+      at: m.expiringAt ?? null,
+      events: concreteExpiryEvents(m),
+    };
+    const pick = (r.quotas || []).find((x) => x.id === r.quotaPick) || null;
+    let left = pick ? pick.left : null;
+    let expLeft = m.expiryBase.left, expAt = m.expiryBase.at;
+    let expEvents = m.expiryBase.events.slice();
+    if (m.scope === "timed" || m.scope === "limited") {
+      const pool = m.scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
+      const ids = m.scopeWindows;
+      const use = Array.isArray(ids) ? pool.filter((c) => ids.includes(c.id)) : pool;
+      left = use.length ? use.reduce((s, c) => s + (c.left || 0), 0) : null;
+      const soon = use.filter((c) => c.at != null && (c.expiringLeft == null ? c.left : c.expiringLeft) > 0).sort((a, b) => a.at - b.at)[0] || null;
+      const chosen = concreteExpiryEvents(soon || {});
+      if (chosen.length) {
+        expLeft = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : m.expiryBase.left;
+        expAt = soon ? soon.at : m.expiryBase.at;
+        expEvents = chosen;
+      } else {
+        expLeft = m.expiryBase.left;
+        expAt = m.expiryBase.at;
+        expEvents = m.expiryBase.events.slice();
+      }
+    }
+    m.quotaLeft = left != null ? left : null;
+    m.expiringLeft = expLeft;
+    m.expiringAt = expAt;
+    m.expiringEvents = expEvents;
+    m.expiringLabel = expEvents[0]?.labelRaw || null;
+    // 显示用的每单位 token 与表格一致：固定值 → 样本 → 用户近似值 → 默认近似值。
+    const per = shownPerUnit(r, m);
+    // 极小余额乘每单位 token 可能不足 1，四舍五入会把可用续航抹成 0。
+    // 余额正好是 0 时续航就是 0，不能和「算不出来」共用 null。
+    const tk = (v) => {
+      if (per == null || v == null || !Number.isFinite(v) || !(per > 0)) return null;
+      if (v === 0) return 0;
+      if (!(v > 0)) return null;
+      const value = v * per;
+      return Number.isFinite(value) ? Number(value.toPrecision(6)) : null;
+    };
+    m.totalTokens = tk(left);
+    m.expiringTokens = tk(expLeft);
+  }
+
+  function scopeMenu(anchor, r, m) {
+    openMenu(anchor, scopeItems(r, m));
+  }
+
+  // 限时 / 专属额度的多选清单：完全照供应商给的原文显示
+  function liveAnchor(r, m) {
+    return document.querySelector('[data-scope="' + CSS.escape(modelDomValue(r, m)) + '"]');
+  }
+
+  function windowMenu(anchor, r, m, pool) {
+    const cfg = scopeOf(r, m);
+    const picked = new Set(cfg && Array.isArray(cfg.windows) ? cfg.windows : pool.map((c) => c.id));
+    const items = pool.map((c) => ({
+      label: esc(c.name || "未命名额度") + "  " + esc(c.display || (fmtNum(c.left, cnUnits()) + " " + esc(c.unit || r.unit))) + (c.at ? "  ·  " + esc(fmtTime(c.at) || "") : ""),
+      on: picked.has(c.id),
+      pick: () => {
+        if (picked.has(c.id)) picked.delete(c.id); else picked.add(c.id);
+        setScope(r, m, cfg && cfg.scope || "timed", Array.from(picked));
+        const live = liveAnchor(r, m) || anchor;
+        if (live && live.isConnected) windowMenu(live, r, m, pool);
+      },
+    }));
+    items.push({ sep: true });
+    items.push({ label: "确认", on: false, pick: () => { const a2 = liveAnchor(r, m) || anchor; if (a2) openMenu(a2, scopeItems(r, m)); } });
+    if (anchor && anchor.isConnected) openMenu(anchor, items);
+  }
+  function scopeItems(r, m) {
+    const cfg = scopeOf(r, m);
+    const items = SCOPES.map((x) => ({
+      label: x.name,
+      on: (!cfg && x.id === "general") || (cfg && cfg.scope) === x.id,
+      disabled: (x.id === "timed" && !(r.timedChoices || []).length) || (x.id === "limited" && !(r.limitedChoices || []).length),
+      pick: () => setScope(r, m, x.id, null),
+    }));
+    items.push({ sep: true });
+    if (cfg && cfg.scope !== "general") {
+      const pool = cfg.scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
+      if (pool.length) items.push({ label: "选择额度…", on: false, pick: () => windowMenu(liveAnchor(r, m), r, m, pool) });
+    }
+    items.push({ label: "恢复默认（通用额度）", on: !cfg || cfg.scope === "general", pick: () => setScope(r, m, "general", null) });
+    return items;
+  }
+
+  document.addEventListener("click", (e) => {
+    const sc = e.target.closest("[data-scope]");
+    if (!sc) return;
+    e.stopPropagation();
+    const r = findRowByDomKey(sc.dataset.scope);
+    const m = r && findModelDom(r, sc.dataset.scope);
+    if (!r || !m) return;
+    scopeMenu(sc, r, m);
+  });
+
+  // 计费方式：修改立即作用于数据、免费标和整个展开区。
+  document.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-type]");
+    if (!chip) return;
+    e.stopPropagation();
+    const r = findRowByDomKey(chip.dataset.type);
+    const m = r && findModelDom(r, chip.dataset.type);
+    if (!r || !m) return;
+    const pick = (t) => {
+      const k = modelKeyOf(r, m);
+      state.typeOverrides = asMap(state.typeOverrides);
+      if (!t || t === m.typeAuto) delete state.typeOverrides[k];
+      else state.typeOverrides[k] = { type: t };
+      state.dirtyKeys.typeOverrides.add(k);
+      m.type = t || m.typeAuto;
+      m.typeOverride = t && t !== m.typeAuto ? t : null;
+      touchConfig();
+      // 计费方式同时影响免费标、每单位 token 和续航，必须整块重画。
+      const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
+      if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+      toast("配置成功");
+    };
+    const items = TYPE_ORDER.map((t) => ({ label: typeName(t) + (t === m.typeAuto ? "（自动）" : ""), on: m.type === t, pick: () => pick(t) }));
+    items.push({ sep: true });
+    items.push({ label: "恢复自动判断", on: !m.typeOverride, pick: () => pick(null) });
+    openMenu(chip, items);
+  });
+
+  // 账号级近似换算率：UI 立即派生 default/rate，不等宿主刷新。
+  // 优先级：固定口径（paid / token 单位）＞ 样本 ＞ 手选近似值。
+  function applyManualPerUnit(r, baseline) {
+    if (!finite(baseline) || baseline <= 0) return;
+    for (const m of r.models || []) {
+      if (m.type === "free" || fixedPerUnit(r, m) != null) continue;
+      if (samplePerUnit(m)) continue;
+      const per = finite(m.rate) && m.rate > 0 ? baseline / m.rate : baseline;
+      if (!finite(per) || per <= 0) continue;
+      m.perUnit = per;
+      m.perUnitMix = per;
+      m.perUnitMixFactor = 1;
+      m.perUnitSource = "manual";
+      m.perUnitManual = baseline;
+      m.perUnitFrom = null;
+      recomputeScope(r, m);
+    }
+  }
+
+  function choosePerUnit(key, value) {
+    const n = Number(value);
+    const r = findRow(key);
+    if (!r || !finite(n) || n <= 0) { toast("请输入大于 0 的近似值"); return false; }
+    state.perUnitDefaults = asMap(state.perUnitDefaults);
+    state.perUnitDefaults[r.key] = n;
+    state.dirtyKeys.perUnitDefaults.add(r.key);
+    store.set("perUnitDefaults", state.perUnitDefaults);
+    applyManualPerUnit(r, n);
+    touchConfig();
+    renderEndurance();
+    toast("≈ " + fmtTok(n, cnUnits()) + " token / 额度已更新");
+    return true;
+  }
+  function clearPerUnit(key) {
+    const r = findRow(key);
+    if (!r) return;
+    state.perUnitDefaults = asMap(state.perUnitDefaults);
+    delete state.perUnitDefaults[r.key];
+    state.dirtyKeys.perUnitDefaults.add(r.key);
+    store.set("perUnitDefaults", state.perUnitDefaults);
+    touchConfig();
+    // 自动换算要按宿主重算后的样本重新估计：等配置落盘后只拉一次新版本。
+    void flushSave(false).then(() => pullData()).then((ok) => {
+      if (applyData()) renderEndurance();
+      if (!ok) toast("重新估算失败，仍显示当前数据");
+    }).catch(() => { renderEndurance(); toast("重新估算失败"); });
+    toast("已恢复自动换算，等待重新估算");
+  }
+
+  document.addEventListener("click", (e) => {
+    const picker = e.target.closest("[data-perunit-pick]");
+    if (!picker) return;
+    e.stopPropagation();
+    const r = findRow(picker.dataset.perunitPick);
+    if (!r) return;
+    const cur = Number(state.perUnitDefaults[r.key]);
+    const items = PER_UNIT_CHOICES.map((choice) => ({
+      label: "≈ " + choice.label + " token / 额度（" + choice.hint + "）",
+      on: finite(cur) && cur === choice.value,
+      pick: () => choosePerUnit(r.key, choice.value),
+    }));
+    items.push({ sep: true });
+    items.push({ custom: true, placeholder: "自定义 token 数", pick: (v) => choosePerUnit(r.key, v) });
+    items.push({ sep: true });
+    items.push({ label: "恢复自动估算（重新按样本计算）", pick: () => clearPerUnit(r.key) });
+    openMenu(picker, items);
+  });
+
+  // 最快过期：选择用哪一份额度显示。
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expiry]");
+    if (!btn) return;
+    e.stopPropagation();
+    const r = findRow(btn.dataset.expiry);
+    if (!r) return;
+    const cands = expiryCandidates(r);
+    if (cands.length < 2) return;
+    const picked = state.expirePicks[r.key];
+    const items = cands.map((q) => {
+      const fe = fmtExpiry(q.at);
+      const amount = q.expiringLeft == null ? q.left : q.expiringLeft;
+      const unit = q.unit || r.unit || "";
+      return {
+        label: (q.name || "未命名额度") + "  " + fmtNum(amount, cnUnits()) + (unit ? " " + unit : "") + "  ·  " + (fe ? fe.text : ""),
+        on: q.id === (picked || cands[0].id),
+        pick: () => {
+          state.expirePicks = asMap(state.expirePicks);
+          state.expirePicks[r.key] = q.id;
+          store.set("expirePicks", state.expirePicks);
+          renderEndurance();
+          toast("最快过期已切换");
+        },
+      };
+    });
+    items.push({ sep: true });
+    items.push({
+      label: "恢复自动判断", pick: () => {
+        state.expirePicks = asMap(state.expirePicks);
+        delete state.expirePicks[r.key];
+        store.set("expirePicks", state.expirePicks);
+        renderEndurance();
+      },
+    });
+    openMenu(btn, items);
+  });
+
+  async function loadJobs() {
+    try {
+      await inject("jobs.js?_=" + Date.now(), "ir-jobs");
+      state.jobs = window.__IR_JOBS__ || {};
+      delete state.jobs.probe;
+    } catch {}
+    return state.jobs;
+  }
+  // 主动拉一次最新数据（版本号变了才真的重载）。
+  async function pullData() {
+    for (let i = 0; i < 6; i++) {
+      try {
+        const v = await loadVersion();
+        applyVersion(v);
+        if (v.hash && v.hash !== state.version) {
+          state.version = v.hash;
+          await loadData(true);
+          if (applyData()) renderAll();
+          return true;
+        }
+      } catch { /* 拉不到就再试；这是一次显式拉取，不启动后台轮询 */ }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    return false;
+  }
+  let jobPollTimer = 0;
+  async function pollJobs() {
+    clearTimeout(jobPollTimer);
+    const before = JSON.stringify(state.jobs || {});
+    await loadJobs();
+    const after = JSON.stringify(state.jobs || {});
+    if (before !== after) {
+      if (state.tab === "settings") renderSettings();
+      const g = state.jobs?.groups;
+      if (g && g.phase === "done" && state.jobNotice !== "g" + g.token) { state.jobNotice = "g" + g.token; toast("路由组已保存"); }
+      if (g && g.phase === "error" && state.jobNotice !== "g" + g.token) { state.jobNotice = "g" + g.token; toast(g.error || "路由组保存失败"); }
+      const l = state.jobs?.library, lt = "l" + (l?.fetchedAt || l?.count || l?.phase);
+      if (l && l.phase === "done" && state.jobNotice !== lt) {
+        state.jobNotice = lt;
+        toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型）" : ""));
+      }
+      if (l && l.phase === "error" && state.jobNotice !== lt) {
+        state.jobNotice = lt;
+        toast("模型库更新失败：" + (l.error || "未知错误"), "bad");
+      }
+      const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
+      if (ge && ge.phase === "done" && state.jobNotice !== get) {
+        state.jobNotice = get;
+        toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
+        state.batchEdit = { routing: "", affinity: "", context: "", unlists: "" };
+        state.groupSelected = new Set();
+        if (state.tab === "groups") renderGroups();
+      }
+      if (ge && ge.phase === "error" && state.jobNotice !== get) {
+        state.jobNotice = get;
+        toast(ge.error || "批量修改失败", "bad");
+      }
+      // 指纹测试：跑的时候更新进度，结束就读回历史记录。
+      const f = state.jobs?.fingerprint, ft = "f" + (f?.token || 0) + (f?.phase || "");
+      if (f && f.phase === "done" && state.jobNotice !== ft) {
+        state.jobNotice = ft;
+        state.fpBusy = false;
+        toast(f.decision === "scored" || f.decision === "partial" ? "指纹测试完成" : "指纹测试完成，但没有可比的模型", f.decision === "unscorable" || f.decision === "not_model" ? "bad" : "good");
+        state.fpOpen = null;
+        void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
+      }
+      if (f && f.phase === "error" && state.jobNotice !== ft) {
+        state.jobNotice = ft;
+        state.fpBusy = false;
+        toast("指纹测试失败：" + (f.error || "未知错误"), "bad");
+        if (state.tab === "fingerprint") renderFingerprint();
+      }
+      if (f && f.phase === "running" && state.tab === "fingerprint") renderFingerprint();
+      const fa = state.jobs?.fingerprints, fat = "fa" + (fa?.updatedAt || 0);
+      if (fa && fa.phase === "done" && state.jobNotice !== fat) {
+        state.jobNotice = fat;
+        void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
+      }
+    }
+    const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint;
+    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running";
+    // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
+    if (active) jobPollTimer = setTimeout(pollJobs, 700);
+  }
+
+  // ── 路由规则 ────────────────────────────────────────
+  const newStep = () => ({ billing: "any", account: "any", filter: "any", sort: "order" });
+  function schemeOf(id) { return state.schemes.find((s) => s.id === id) || null; }
+  function schemeErrors(s) {
+    const errors = [];
+    const nameError = s && s.builtin ? "" : schemeNameError(s && s.name, s && s.id);
+    if (nameError) errors.push(nameError);
+    for (let i = 0; i < (s?.steps || []).length; i++) {
+      const st = s.steps[i], expiry = ["expiring", "expiring24h", "expiring3d", "expiring7d"].includes(st.filter);
+      const expirySort = ["soonest", "expiringEnduranceMost", "expiringEnduranceLeast"].includes(st.sort);
+      const endurance = ["expiringEnduranceMost", "expiringEnduranceLeast", "totalEnduranceMost", "totalEnduranceLeast"].includes(st.sort);
+      if (st.billing === "free" && (expiry || expirySort || endurance)) errors.push("第 " + (i + 1) + " 条：免费模型没有套餐额度，不能组合到期或续航规则");
+    }
+    return errors;
+  }
+  function markScheme(s) { state.unsavedSchemes.add(s.id); touchConfig(); }
+  const ruleMenu = $("#ruleMenu");
+  let ruleAnchor = null;
+  function closeRuleMenu(restoreFocus = false) {
+    if (!ruleAnchor) return;
+    const anchor = ruleAnchor;
+    ruleAnchor = null;
+    anchor.setAttribute("aria-expanded", "false");
+    ruleMenu.hidden = true;
+    ruleMenu.replaceChildren();
+    if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
+  }
+  function ruleTarget(anchor) {
+    const index = Number(anchor.closest("[data-step]").dataset.step);
+    const scheme = schemeOf(anchor.closest("[data-card]").dataset.card);
+    const column = state.data?.ruleColumns?.find((col) => col.key === anchor.dataset.column);
+    return { scheme, index, column };
+  }
+  function ruleCell(col, value, readOnly) {
+    const label = col.options?.[value]?.name || "未设置";
+    const attrs = ' data-column="' + esc(col.key) + '" data-value="' + esc(value) + '" title="' + esc(label) + '"';
+    // 内置方案也可以改四列规则：插件本地配置是权威输入，不改 magpie 原始供应商数据。
+    return '<div class="rule-cell"><span class="rule-mobile-label" aria-hidden="true">' + esc(col.label) + '</span>' +
+      '<button class="rule-select" type="button"' + attrs + ' aria-label="' + esc(col.label + "：" + label) + '"' +
+      ' aria-haspopup="menu" aria-expanded="false" aria-controls="ruleMenu"><span>' + esc(label) + '</span>' +
+      '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button></div>';
+  }
+  function openRuleMenu(anchor, fromEnd = false) {
+    const { scheme, index, column } = ruleTarget(anchor);
+    if (!scheme || !scheme.steps[index] || !column) return;
+    const choices = Object.entries(column.options || {});
+    if (!choices.length) return;
+    closeRuleMenu();
+    ruleMenu.setAttribute("aria-label", column.label);
+    for (const [value, choice] of choices) {
+      const option = document.createElement("button");
+      const selected = value === scheme.steps[index][column.key];
+      option.type = "button";
+      option.tabIndex = -1;
+      option.className = "it";
+      option.dataset.value = value;
+      option.setAttribute("role", "menuitemradio");
+      option.setAttribute("aria-checked", String(selected));
+      option.textContent = choice.name;
+      ruleMenu.append(option);
+    }
+    ruleAnchor = anchor;
+    anchor.setAttribute("aria-expanded", "true");
+    const rect = anchor.getBoundingClientRect();
+    const gutter = 8, gap = 4;
+    const width = Math.min(Math.max(rect.width, 224), innerWidth - gutter * 2);
+    const below = innerHeight - rect.bottom - gap - gutter;
+    const above = rect.top - gap - gutter;
+    ruleMenu.style.width = width + "px";
+    ruleMenu.style.maxHeight = "";
+    ruleMenu.style.left = Math.max(gutter, Math.min(rect.left, innerWidth - width - gutter)) + "px";
+    ruleMenu.style.top = "0px";
+    ruleMenu.hidden = false;
+    const opensUp = ruleMenu.offsetHeight > below && above > below;
+    ruleMenu.style.maxHeight = Math.max(0, Math.min(innerHeight * .6, opensUp ? above : below)) + "px";
+    ruleMenu.style.top = Math.max(gutter, opensUp ? rect.top - gap - ruleMenu.offsetHeight : rect.bottom + gap) + "px";
+    const selected = $('[aria-checked="true"]', ruleMenu);
+    focusRuleOption(fromEnd ? ruleMenu.lastElementChild : (selected || ruleMenu.firstElementChild));
+  }
+  function focusRuleOption(option) {
+    option.focus({ preventScroll: true });
+    const rect = option.getBoundingClientRect(), viewport = ruleMenu.getBoundingClientRect();
+    if (rect.top < viewport.top) ruleMenu.scrollTop += rect.top - viewport.top;
+    else if (rect.bottom > viewport.bottom) ruleMenu.scrollTop += rect.bottom - viewport.bottom;
+  }
+  function findRuleButton(schemeId, index, column) {
+    const card = $('[data-card="' + CSS.escape(schemeId) + '"]', $("#cards"));
+    return card && $('[data-step="' + index + '"] button[data-column="' + CSS.escape(column) + '"]', card);
+  }
+  ruleMenu.addEventListener("click", (e) => {
+    const option = e.target.closest('[role="menuitemradio"]');
+    if (!ruleAnchor || !option) return;
+    const { scheme, index, column } = ruleTarget(ruleAnchor);
+    const value = option.dataset.value;
+    if (!scheme || !scheme.steps[index] || !column || !Object.hasOwn(column.options, value)) return;
+    if (scheme.steps[index][column.key] === value) { closeRuleMenu(true); return; }
+    scheme.steps[index][column.key] = value;
+    markScheme(scheme);
+    closeRuleMenu();
+    renderRules();
+    findRuleButton(scheme.id, index, column.key)?.focus({ preventScroll: true });
+  });
+  ruleMenu.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") { closeRuleMenu(true); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeRuleMenu(true); return; }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const first = ruleMenu.firstElementChild, last = ruleMenu.lastElementChild;
+    const current = document.activeElement;
+    focusRuleOption(e.key === "Home" ? first : e.key === "End" ? last :
+      e.key === "ArrowDown" ? (current.nextElementSibling || first) : (current.previousElementSibling || last));
+  });
+  function dismissRuleMenuOutside(e) {
+    if (ruleAnchor && !ruleMenu.contains(e.target) && !ruleAnchor.contains(e.target)) closeRuleMenu();
+  }
+  addEventListener("pointerdown", dismissRuleMenuOutside, true);
+  addEventListener("focusin", dismissRuleMenuOutside);
+  addEventListener("resize", () => closeRuleMenu(ruleMenu.contains(document.activeElement)));
+  addEventListener("scroll", (e) => {
+    if (!(e.target instanceof Node && ruleMenu.contains(e.target))) closeRuleMenu(ruleMenu.contains(document.activeElement));
+  }, true);
+  $("#cards").addEventListener("keydown", (e) => {
+    const anchor = e.target.closest("button[data-column]");
+    if (!anchor || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+    e.preventDefault();
+    openRuleMenu(anchor, e.key === "ArrowUp");
+  });
+  function renderRules() {
+    const reopenFocus = ruleAnchor && ruleMenu.contains(document.activeElement) ? ruleTarget(ruleAnchor) : null;
+    closeRuleMenu();
+    const cards = $("#cards"), columns = state.data?.ruleColumns || [];
+    cards.innerHTML = state.schemes.map((s) => {
+      const open = state.openSchemes.has(s.id), errors = schemeErrors(s), unsaved = state.unsavedSchemes.has(s.id);
+      const head = '<div class="step head"><span></span><span></span>' +
+        columns.map((col) => '<span class="rule-head">' + esc(col.label) + "</span>").join("") +
+        "<span></span><span></span></div>";
+      const steps = (s.steps || []).map((st, j) => {
+        const selects = columns.map((col) => ruleCell(col, st[col.key], false)).join("");
+        return '<div class="step" data-step="' + j + '">' +
+          '<span class="drag-handle" draggable="true" title="拖动调整优先级" aria-hidden="true"><svg viewBox="0 0 12 20"><g fill="currentColor" stroke="none"><circle cx="3" cy="5" r="1.2"/><circle cx="9" cy="5" r="1.2"/><circle cx="3" cy="10" r="1.2"/><circle cx="9" cy="10" r="1.2"/><circle cx="3" cy="15" r="1.2"/><circle cx="9" cy="15" r="1.2"/></g></svg></span>' +
+          '<span class="idx">' + (j + 1) + '</span>' + selects +
+          '<button class="icon-btn" type="button" data-act="copystep" title="复制这条优先级" aria-label="复制优先级"><svg viewBox="0 0 20 20"><rect x="7" y="7" width="9" height="9" rx="1"/><path d="M13 7V4H4v9h3"/></svg></button><button class="icon-btn danger" type="button" data-act="delstep" title="删除这条优先级" aria-label="删除优先级"><svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2m-7 0 1 10h8l1-10M9 9v4m2-4v4"/></svg></button>' +
+          '</div>';
+      }).join("");
+      return '<section class="card scheme-card' + (s.builtin ? " builtin" : "") + (s.enabled === false ? " off" : "") + '" data-card="' + esc(s.id) + '">' +
+        '<div class="card-head">' +
+          '<button class="disclosure" type="button" data-act="collapse" aria-expanded="' + open + '"><svg class="caret" viewBox="0 0 16 16"><path d="m6 3.5 5 4.5-5 4.5"/></svg></button>' +
+          (s.builtin ? '<span class="scheme-name">' + esc(s.name) + ' <span class="builtin-label">内置</span></span>' : '<input class="nm" data-act="rename" value="' + esc(s.name) + '" maxlength="40" aria-label="方案名称">') +
+          (unsaved ? '<span class="unsaved">未保存</span>' : "") +
+          '<span class="spacer"></span>' +
+          (s.builtin ? "" : '<button class="switch' + (s.enabled !== false ? " on" : "") + '" type="button" data-act="toggle" title="启用方案" aria-label="启用方案"></button>') +
+          '<button class="btn" type="button" data-act="preview" title="看清楚这个方案在 magpie 现有路由组里会怎么排">预览路由顺序</button>' +
+          '<button class="btn" type="button" data-act="copy">复制</button>' +
+          (unsaved ? '<button class="btn primary" type="button" data-act="save"' + (errors.length ? " disabled" : "") + '>保存</button>' : "") +
+          (s.builtin ? "" : '<button class="btn danger-text" type="button" data-act="del">删除</button>') +
+        '</div>' +
+        (open ? '<div class="steps">' + head + steps + '<div class="addstep"><button class="mini" type="button" data-act="addstep">+ 优先级</button></div></div>' : "") +
+        (errors.length ? '<div class="rule-errors">' + errors.map(esc).join("<br>") + '</div>' : "") +
+        '</section>';
+    }).join("");
+    if (reopenFocus?.scheme && reopenFocus.column) {
+      findRuleButton(reopenFocus.scheme.id, reopenFocus.index, reopenFocus.column.key)?.focus({ preventScroll: true });
+    }
+  }
+  async function saveScheme(s) {
+    const errors = schemeErrors(s);
+    if (errors.length) {
+      const nameBad = s && s.builtin ? "" : schemeNameError(s && s.name, s && s.id);
+      renderRules();
+      toast(nameBad || "请先修正规则冲突");
+      return;
+    }
+    state.schemes = state.schemes.map((x) => x.id === s.id ? clone(s) : x);
+    state.unsavedSchemes.delete(s.id);
+    state.schemePending.add(s.id);
+    touchConfig();
+    const revision = state.editRevision;
+    await flushSave(false);
+    if (state.editRevision === revision) state.schemePending.delete(s.id);
+    renderRules(); toast(state.dirty ? "方案已保存，更新仍在同步" : "方案已保存");
+  }
+  $("#cards").addEventListener("click", async (e) => {
+    const anchor = e.target.closest("button[data-column]");
+    if (anchor) {
+      if (anchor === ruleAnchor) closeRuleMenu(true); else openRuleMenu(anchor);
+      return;
+    }
+    const card = e.target.closest("[data-card]"), act = e.target.closest("[data-act]");
+    if (!card || !act) return;
+    const s = schemeOf(card.dataset.card); if (!s) return;
+    const a = act.dataset.act;
+    try {
+      if (a === "collapse") {
+        if (state.openSchemes.has(s.id)) state.openSchemes.delete(s.id); else state.openSchemes.add(s.id);
+        renderRules();
+      } else if (a === "copy") {
+        const cp = clone(s); cp.id = "s-" + Math.random().toString(36).slice(2, 10); cp.builtin = false; cp.slug = "";
+        let n = 1; do { cp.name = s.name + " 副本" + (n > 1 ? " " + n : ""); n++; } while (state.schemes.some((x) => x.name === cp.name));
+        cp.enabled = true; state.schemes.push(cp); state.unsavedSchemes.add(cp.id); state.openSchemes.add(cp.id); touchConfig(); renderRules();
+      } else if (a === "del" && !s.builtin) {
+        const ok = await confirmAction({ title: "删除路由方案", body: "确定删除方案「" + s.name + "」吗？magpie 里正在使用这个方案的路由组会回到默认方式。", confirmLabel: "删除方案" });
+        if (!ok) return;
+        state.schemes = state.schemes.filter((x) => x.id !== s.id);
+        state.deletedSchemes.add(s.id);
+        state.unsavedSchemes.delete(s.id);
+        state.schemePending.delete(s.id);
+        touchConfig();
+        await flushSave(false); renderRules();
+      } else if (a === "preview") openRoutePreview(s);
+      else if (a === "save") await saveScheme(s);
+      else if (a === "toggle") { s.enabled = s.enabled === false; markScheme(s); renderRules(); }
+      else if (a === "addstep") { s.steps.push(newStep()); markScheme(s); state.openSchemes.add(s.id); renderRules(); }
+      else if (a === "delstep" || a === "copystep") {
+        const j = Number(act.closest("[data-step]").dataset.step);
+        if (a === "copystep") s.steps.splice(j + 1, 0, clone(s.steps[j]));
+        else {
+          const ok = await confirmAction({ title: "删除优先级", body: "确定删除第 " + (j + 1) + " 条优先级吗？", confirmLabel: "删除" });
+          if (!ok) return;
+          s.steps.splice(j, 1); if (!s.steps.length) s.steps.push(newStep());
+        }
+        markScheme(s); renderRules();
+      }
+    } catch (err) { note(err); toast("操作失败"); }
+  });
+  // ── 预览路由顺序 ─────────────────────────────────────
+  // 打开时只列组，不预选、不排序；点击后才在浏览器内按当前方案与本地覆盖计算。
+  const previewState = { scheme: null, group: null };
+  const hasOwn = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+
+  function visiblePreviewGroups() {
+    const groups = Array.isArray(state.data?.previewGroups) ? state.data.previewGroups : [];
+    // 所有已启用、未隐藏的路由组都要列出；空组显示「无模型」，
+    // 否则用户会以为组没有被方案覆盖。
+    return groups.filter((g) => g && g.hidden !== true && g.enabled !== false);
+  }
+
+  function samePreviewModel(info, mid) {
+    if (!info) return false;
+    if (!mid) return true;
+    if (info.model === mid || info.apiId === mid) return true;
+    return String(info.model || "").endsWith("/" + mid) || String(info.apiId || "").endsWith("/" + mid);
+  }
+
+  function previewModelInfo(entry, group, routingData) {
+    const modelInfo = routingData.modelInfo || {};
+    if (hasOwn(modelInfo, entry.placed)) return modelInfo[entry.placed];
+    if (hasOwn(modelInfo, entry.provider + "|" + entry.model)) return modelInfo[entry.provider + "|" + entry.model];
+    let providerHasModelInfo = false;
+    for (const key of Object.keys(modelInfo)) {
+      const sep = key.indexOf("|");
+      if (sep < 0 || key.slice(0, sep) !== entry.provider) continue;
+      providerHasModelInfo = true;
+      const info = modelInfo[key];
+      if (info && (info.model === entry.model || info.apiId === entry.model || info.id === entry.model)) return info;
+    }
+    // 宿主已有该供应商的逐模型信息，但这个模型没有：保留未知指标，
+    // 不能借同供应商另一个模型的额度或续航冒充它。
+    if (providerHasModelInfo) return null;
+    const pools = routingData.pools || {};
+    const keys = [];
+    if (hasOwn(pools, "group/" + group.id)) keys.push("group/" + group.id);
+    for (const key of Object.keys(pools)) if (!keys.includes(key)) keys.push(key);
+    for (const key of keys) {
+      const info = pools[key]?.[entry.provider];
+      if (samePreviewModel(info, entry.model)) return info;
+    }
+    const provider = routingData.providers?.[entry.provider];
+    if (samePreviewModel(provider, entry.model) || provider) return provider;
+    return pools["group/" + group.id]?.[entry.provider] || null;
+  }
+
+  function previewRowFor(entry, info, rows) {
+    let candidates = rows.filter((r) => r.providerId === entry.provider || r.providerName === entry.provider);
+    if (info?.account) {
+      const exact = candidates.filter((r) => r.account === info.account);
+      if (exact.length) candidates = exact;
+    }
+    return candidates.find((r) => (r.models || []).some((m) => m.id === entry.model || m.apiId === entry.model || m.name === entry.model)) || candidates[0] || null;
+  }
+
+  function previewModelFor(row, entry) {
+    return row?.models?.find((m) => m.id === entry.model || m.apiId === entry.model || m.name === entry.model) || null;
+  }
+
+  // 纯函数：group 由调用方附上 routingData / rows / overrides / nowMs / ruleColumns。
+  // 不读写 DOM，不调用宿主，也不修改任何输入。
+  function computeGroupPreview(group, scheme) {
+    const routingData = group.routingData || {};
+    const rows = Array.isArray(group.rows) ? group.rows : [];
+    const overrides = group.overrides || {};
+    const nowMs = finite(group.nowMs) ? group.nowMs : Date.now();
+    const models = (group.models || []).map((entry) => {
+      const original = previewModelInfo(entry, group, routingData);
+      const row = previewRowFor(entry, original, rows);
+      const model = previewModelFor(row, entry);
+      const info = { ...(original || {}) };
+      if (row && model) {
+        const key = modelKeyOf(row, model);
+        const typeOverride = overrides.typeOverrides?.[key]?.type;
+        const scopeOverride = overrides.scopes?.[key];
+        const type = typeOverride || model.type || info.type;
+        let perUnit = usablePerUnit(model) ? model.perUnit : null;
+        let perSource = model.perUnitSource || info.perUnitSource || "none";
+        let perUnitMix = model.perUnitMix ?? perUnit;
+        let perUnitFrom = info.perUnitFrom || model.perUnitFrom || null;
+        const fixed = type === "paid" || tokenUnit(row) ? 1 : null;
+        const chosen = Number(overrides.perUnitDefaults?.[row.key]);
+        const sample = usablePerUnit(model) ? model.perUnit : null;
+        const sampleSource = model.perUnitSource || info.perUnitSource || "none";
+        const keepSample = fixed == null && sample != null && ["measured", "shared"].includes(sampleSource);
+        const baseline = fixed != null ? fixed
+          : keepSample ? null
+            : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
+        if (type !== "free" && fixed != null) {
+          perUnit = fixed; perUnitMix = fixed;
+          perSource = "fixed"; perUnitFrom = null;
+        } else if (type !== "free" && !keepSample && finite(baseline) && baseline > 0) {
+          perUnit = finite(model.rate) && model.rate > 0 ? baseline / model.rate : baseline;
+          perUnitMix = perUnit;
+          perSource = finite(chosen) && chosen > 0 ? "manual" : "approx";
+          perUnitFrom = null;
+        } else if (keepSample) {
+          perUnit = sample; perSource = sampleSource;
+        }
+        const scope = scopeOverride?.scope || model.scope || "general";
+        let quotaLeft = model.quotaLeft ?? model.totalLeft ?? info.totalLeft ?? row.totalLeft ?? row.totalQuota;
+        let expireAt = model.expiringAt ?? row.expiringAt;
+        let expireLeft = model.expiringLeft ?? row.expiringLeft;
+        if (scope === "timed" || scope === "limited") {
+          const pool = scope === "timed" ? (row.timedChoices || []) : (row.limitedChoices || []);
+          const ids = scopeOverride?.windows || model.scopeWindows;
+          const use = Array.isArray(ids) ? pool.filter((q) => ids.includes(q.id)) : pool;
+          quotaLeft = use.length ? use.reduce((sum, q) => sum + (q.left || 0), 0) : null;
+          const soon = use.filter((q) => q.at != null && (q.expiringLeft == null ? q.left : q.expiringLeft) > 0).sort((a, b) => a.at - b.at)[0] || null;
+          expireAt = soon?.at ?? null;
+          expireLeft = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : null;
+        }
+        // 极小额度 × 极小换算率可能不足 1，整数四舍五入会把可用续航抹成 0。
+        const product = (a, b) => {
+          if (a == null || b == null || !(a > 0) || !(b > 0)) return null;
+          const value = a * b;
+          return Number.isFinite(value) ? Number(value.toPrecision(6)) : null;
+        };
+        const totalTokens = product(quotaLeft, perUnit);
+        const expireTokens = product(expireLeft, perUnit);
+        Object.assign(info, {
+          type,
+          account: row.account || info.account || entry.provider,
+          model: entry.model || model.apiId || model.id,
+          rate: finite(model.rate) ? model.rate : info.rate,
+          perUnit,
+          perUnitMix,
+          perUnitSource: perSource,
+          perUnitFrom,
+          totalTokens,
+          expireAt,
+          expireLeft,
+          expireTokens,
+          quotaLeft,
+          left: totalTokens,
+          context: model.context ?? info.context,
+          price: model.price ?? info.price,
+          intelligence: model.intelligence ?? info.intelligence,
+          ttft: model.ttft ?? info.ttft,
+        });
+      }
+      return { ...entry, info, row, model };
+    });
+
+    const hasExpiry = (info) => !!(info && finite(info.expireAt) && info.expireAt > nowMs && (!finite(info.expireLeft) || info.expireLeft > 0));
+    const matchBilling = (rule, info) => rule === "any" || !!(info && info.type === rule);
+    const matchFilter = (rule, info) => {
+      if (rule === "any") return true;
+      if (!info) return false;
+      if (rule === "contextOver272k") return finite(info.context) && info.context > 272000;
+      if (rule === "contextMax272k") return finite(info.context) && info.context <= 272000;
+      if (!hasExpiry(info)) return false;
+      if (rule === "expiring") return true;
+      const span = rule === "expiring24h" ? 86400000 : rule === "expiring3d" ? 3 * 86400000 : rule === "expiring7d" ? 7 * 86400000 : 0;
+      return span > 0 && info.expireAt - nowMs <= span;
+    };
+    const priceTierOf = (info) => {
+      if (!info) return null;
+      if (info.type === "free") return "cheap";
+      if (!finite(info.price)) return null;
+      if (info.price >= 0.2) return "pricey";
+      if (info.price <= 0.03) return "cheap";
+      return "mid";
+    };
+    const abilityTierOf = (info) => {
+      if (!info || !finite(info.intelligence)) return null;
+      if (info.intelligence >= 75) return "strong";
+      if (info.intelligence < 60) return "weak";
+      return "mid";
+    };
+    const MODEL_FILTER_TIER = {
+      Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
+      Strong: ["ability", "strong"], MidAbility: ["ability", "mid"], Weak: ["ability", "weak"],
+    };
+    const matchModelFilter = (rule, info) => {
+      if (rule === "any") return true;
+      const m = /^(keep|drop)([A-Za-z]+)$/.exec(String(rule || ""));
+      if (!m || !hasOwn(MODEL_FILTER_TIER, m[2])) return true;
+      const spec = MODEL_FILTER_TIER[m[2]];
+      const tier = spec[0] === "price" ? priceTierOf(info) : abilityTierOf(info);
+      return m[1] === "keep" ? tier === spec[1] : tier !== spec[1];
+    };
+    const metric = (rule, info) => {
+      if (!info) return null;
+      if (rule === "soonest") return hasExpiry(info) ? info.expireAt : null;
+      if (rule === "expiringEnduranceMost") return hasExpiry(info) && finite(info.expireTokens) && info.expireTokens > 0 ? -info.expireTokens : null;
+      if (rule === "expiringEnduranceLeast") return hasExpiry(info) && finite(info.expireTokens) && info.expireTokens > 0 ? info.expireTokens : null;
+      const total = finite(info.totalTokens) ? info.totalTokens : info.left;
+      if (rule === "totalEnduranceMost") return finite(total) && total > 0 ? -total : null;
+      if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
+      if (rule === "pricey") return finite(info.price) ? -info.price : info.type === "free" ? 0 : null;
+      if (rule === "cheap") return info.type === "free" ? 0 : finite(info.price) ? info.price : null;
+      if (rule === "smartest") return finite(info.intelligence) ? -info.intelligence : null;
+      if (rule === "speed") return finite(info.ttft) && info.ttft > 0 ? info.ttft : null;
+      if (rule === "durable") return finite(info.perUnit) && info.perUnit > 0 ? -info.perUnit : null;
+      return null;
+    };
+    const accountOf = (model) => model.info?.account || model.row?.account || model.provider;
+    const accountFilter = (rule, candidates) => {
+      if (rule === "any" || !/^account/.test(String(rule || ""))) return candidates.slice();
+      const sort = rule === "accountSmartest" ? "smartest" : rule === "accountPriciest" ? "pricey" : "cheap";
+      const byAccount = new Map();
+      for (const idx of candidates) {
+        const key = accountOf(models[idx]);
+        if (!byAccount.has(key)) byAccount.set(key, { idx, value: metric(sort, models[idx].info) });
+        else {
+          const cur = byAccount.get(key), value = metric(sort, models[idx].info);
+          if (value != null && (cur.value == null || value < cur.value)) byAccount.set(key, { idx, value });
+        }
+      }
+      return Array.from(byAccount.values()).map((x) => x.idx);
+    };
+    const sortedCandidates = (rule, candidates) => {
+      if (rule === "order" || rule === "random") return candidates.slice();
+      const known = [], missing = [];
+      candidates.forEach((idx, pos) => {
+        const value = metric(rule, models[idx].info);
+        if (value == null || !Number.isFinite(value)) missing.push(idx);
+        else known.push({ idx, value, pos });
+      });
+      known.sort((a, b) => a.value - b.value || a.pos - b.pos);
+      return known.map((x) => x.idx).concat(missing);
+    };
+    const ruleColumns = Array.isArray(group.ruleColumns) ? group.ruleColumns : [];
+    const ruleLabel = (step) => ruleColumns.map((col) => {
+      const value = step?.[col.key];
+      return { key: col.key, label: col.label || col.key, value: col.options?.[value]?.name || value || "不限制" };
+    });
+    const steps = Array.isArray(scheme?.steps) && scheme.steps.length ? scheme.steps : [{ billing: "any", account: "any", filter: "any", sort: "order" }];
+    const used = new Set(), order = [], stepAt = [], rules = [];
+    steps.forEach((rawStep, index) => {
+      const step = { billing: "any", account: "any", filter: "any", sort: "order", ...rawStep };
+      const applicable = models.map((_, idx) => idx).filter((idx) => matchBilling(step.billing, models[idx].info) && matchFilter(step.filter, models[idx].info) && matchModelFilter(step.account, models[idx].info));
+      const allShown = sortedCandidates(step.sort, accountFilter(step.account, applicable));
+      const remaining = applicable.filter((idx) => !used.has(idx));
+      const candidates = sortedCandidates(step.sort, accountFilter(step.account, remaining));
+      // 规则 4 只排序：这条优先级把过滤后的所有候选按指标排进来，
+      // 不是只挑第一个。后面的规则只能拿尚未被前面选中的模型。
+      const selected = candidates.slice();
+      for (const idx of selected) if (!used.has(idx)) { used.add(idx); order.push(idx); stepAt[idx] = index; }
+      rules.push({ index, step, label: ruleLabel(step), applicable: allShown, remaining, candidates, selected, runtimeSelected: candidates[0] ?? null, runtimeRandom: step.sort === "random" });
+    });
+    const fallback = [];
+    // 前三列都没命中的模型按组内原顺序兜底，不因缺排序指标被丢掉。
+    for (let idx = 0; idx < models.length; idx++) if (!used.has(idx)) fallback.push(idx);
+    for (const idx of fallback) { order.push(idx); stepAt[idx] = -1; }
+    // 与运行时一致：正在避让的供应商排到最后，但不会丢失模型。
+    const avoid = routingData.avoid || {};
+    const kept = [], deferred = [];
+    for (const idx of order) {
+      const pid = models[idx].provider;
+      const mm = models[idx].model;
+      const mid = typeof mm === "string" ? mm : (mm?.apiId || mm?.id || models[idx].info?.model || "");
+      if ((finite(avoid[pid]) && avoid[pid] > nowMs) || (mid && finite(avoid[pid + "|" + mid]) && avoid[pid + "|" + mid] > nowMs) || models[idx].resting) deferred.push(idx);
+      else kept.push(idx);
+    }
+    const finalOrder = kept.concat(deferred);
+    return { ...group, models, rules, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback };
+  }
+
+  function previewGroupContext(group) {
+    return {
+      ...group,
+      routingData: state.data?.routingData || {},
+      rows: state.data?.rows || [],
+      overrides: {
+        typeOverrides: state.typeOverrides,
+        scopes: state.scopes,
+        quotaPicks: state.quotaPicks,
+        perUnitDefaults: state.perUnitDefaults,
+      },
+      ruleColumns: state.data?.ruleColumns || [],
+      nowMs: Date.now(),
+    };
+  }
+
+  function previewModelLabel(model) {
+    const row = model?.row;
+    const info = model?.info || {};
+    // entry.model 是字符串；entry.modelInfo 才是对象。两者都要能安全取名字。
+    const entryModel = typeof model?.model === "string" ? model.model : model?.model?.name;
+    const provider = row?.providerName || model?.provider || "未知供应商";
+    const account = row?.account || info.account || "";
+    const name = model?.model?.name || entryModel || info.model || info.apiId || "未知模型";
+    return { provider, account, name: String(name) };
+  }
+
+  function previewModelCell(model) {
+    const label = previewModelLabel(model);
+    return '<span class="rp-pn">' + esc(label.provider) + "</span>" +
+      (label.account ? '<span class="rp-acct" title="' + esc(label.account) + '">' + esc(label.account) + "</span>" : "") +
+      '<span class="rp-model">' + esc(label.name) + "</span>" +
+      (model.via ? '<span class="rp-via">子路由组 ' + esc(model.via) + "</span>" : "");
+  }
+
+  function previewQuotaCell(model) {
+    const row = model.row, m = model.model, info = model.info || {};
+    const left = info.quotaLeft ?? m?.quotaLeft ?? m?.totalLeft ?? row?.totalLeft;
+    if (!finite(left)) return UNESTIMABLE_ENDURANCE;
+    const total = m?.totalQuota ?? row?.totalQuota;
+    const unit = row?.unit || m?.unit || "";
+    return '<span class="mono">' + esc(fmtNum(left, cnUnits())) + "</span>" +
+      (finite(total) ? ' <span class="dim">/ ' + esc(fmtNum(total, cnUnits())) + "</span>" : "") + (unit ? " " + esc(unit) : "");
+  }
+
+  const previewRuleChips = (items) => (items || []).map((it) => '<span class="rp-chip"><i>' + esc(it.label) + "</i>" + esc(it.value) + "</span>").join("");
+
+  function previewPerUnitCell(model) {
+    const m = model.model, info = model.info || {};
+    if (info.type === "free" || m?.type === "free") return "免费";
+    const value = info.perUnitMix ?? info.perUnit ?? (usablePerUnit(m) ? perMix(m) : null);
+    if (!finite(value) || value <= 0) return '<span class="dim">未选定</span>';
+    const source = info.perUnitSource || m?.perUnitSource;
+    const why = source === "inferred" ? inferredTitle({ ...m, perUnitFrom: info.perUnitFrom || m?.perUnitFrom }) : manualSourceTitle(source);
+    const star = ["manual", "shared", "inferred"].includes(source) ? manualStar(why) : "";
+    return '<span class="perv"><span class="mono">' + esc(fmtTok(value, cnUnits())) + "</span>" + star + "</span>";
+  }
+
+  function previewMetric(rule, model) {
+    if (rule === "order") return "组内原顺序";
+    if (rule === "random") return "组内原顺序（运行时随机）";
+    const info = model.info || {};
+    if (rule === "soonest") return hasOwn(info, "expireAt") && finite(info.expireAt) ? (fmtExpiry(info.expireAt)?.text || "无") : "无";
+    if (rule === "expiringEnduranceMost" || rule === "expiringEnduranceLeast") return finite(info.expireTokens) ? "≈ " + fmtTok(info.expireTokens, cnUnits()) + " token" : "无";
+    if (rule === "totalEnduranceMost" || rule === "totalEnduranceLeast") return finite(info.totalTokens) ? "≈ " + fmtTok(info.totalTokens, cnUnits()) + " token" : "无";
+    if (rule === "pricey" || rule === "cheap") {
+      if (!finite(info.price)) return "无";
+      return info.price > 0 ? "$" + fmtNum(info.price, false) + " /M" : "免费";
+    }
+    if (rule === "smartest") return finite(info.intelligence) ? "能力 " + (+info.intelligence.toFixed(1)) : "无";
+    if (rule === "speed") return finite(info.ttft) ? fmtTok(info.ttft, cnUnits()) + " ms" : "无";
+    if (rule === "durable") return finite(info.perUnit) ? fmtTok(info.perUnit, cnUnits()) + " token" : "无";
+    return "无";
+  }
+
+  function previewExpirySource(model) {
+    if (model.model) return model.model;
+    if (model.row) return model.row;
+    if (concreteExpiryEvents(model.info).length || finite(model.info?.expireAt)) {
+      return { ...model.info, at: model.info.expireAt, amount: model.info.expireLeft };
+    }
+    return model.info || {};
+  }
+
+  // 预览的「最快过期」与模型行一致：先给这份额度按 1 额度约耗 token 折算的续航，
+  // 再给到期时间；没有可用换算率时退回额度数量。
+  function previewExpiryCell(model) {
+    const info = model.info || {};
+    if (info.type === "free") return '<span class="expiry-empty">无</span>';
+    const fe = finite(info.expireAt) ? fmtExpiry(info.expireAt) : null;
+    if (finite(info.expireTokens) && info.expireTokens > 0) {
+      return '<span class="expiry-event"><span class="expiry-tokens">≈ ' + esc(fmtTok(info.expireTokens, cnUnits())) + " token</span>" +
+        (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
+    }
+    const source = previewExpirySource(model);
+    if (!concreteExpiryEvents(source).length) return '<span class="expiry-empty">无</span>';
+    return expiryMarkup(source);
+  }
+
+  function renderRoutePreviewBody() {
+    const s = previewState.scheme, list = $("#rpList"), det = $("#rpDetail");
+    if (!s) return;
+    const groups = visiblePreviewGroups();
+    $("#rpScheme").textContent = s.name;
+    list.innerHTML = groups.map((g) => {
+      const n = (g.models || []).length;
+      return '<button class="rp-item' + (previewState.group === g.id ? " on" : "") + '" type="button" data-rp="' + esc(g.id) + '" aria-pressed="' + (previewState.group === g.id) + '">' +
+        '<span class="rp-nm">' + esc(g.name || g.id) + "</span>" +
+        '<span class="rp-meta">' + (n ? n + " 个模型" : "无模型") + " · " + esc(routeDisplay(g.routing)) + "</span></button>";
+    }).join("");
+    if (!groups.length) {
+      det.innerHTML = '<div class="empty-card"><span class="t">还没有可预览的路由组</span><span class="d">在 magpie 里启用并显示路由组后，这里会列出它们。</span></div>';
+      return;
+    }
+    const raw = groups.find((x) => x.id === previewState.group);
+    if (!raw) {
+      det.innerHTML = '<div class="rp-instruction"><h3>选择一个路由组</h3><p>点击左侧的路由组，按当前方案、额度选择和手动覆盖计算完整模型顺序。</p>' +
+        '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p></div>';
+      return;
+    }
+    const preview = computeGroupPreview(previewGroupContext(raw), s);
+    if (!preview.models.length) {
+      det.innerHTML = '<div class="empty-card"><span class="t">' + esc(raw.name || raw.id) + ' 里还没有模型</span><span class="d">把模型放进这个路由组后即可预览。</span></div>';
+      return;
+    }
+    const mkRow = (idx, k, metricText) => {
+      const model = preview.models[idx];
+      return "<tr>" +
+        '<td class="rp-i">' + (k + 1) + "</td>" +
+        '<td class="rp-p">' + previewModelCell(model) + "</td>" +
+        '<td class="rp-q">' + previewQuotaCell(model) + "</td>" +
+        '<td class="rp-u">' + previewPerUnitCell(model) + "</td>" +
+        '<td class="rp-e">' + previewExpiryCell(model) + "</td>" +
+        (metricText != null ? '<td class="rp-metric">' + esc(metricText) + "</td>" : "") +
+        "</tr>";
+    };
+    const headFor = (withMetric) => "<tr><th>#</th><th>供应商 / 模型</th><th>账号额度</th><th>1额度约耗</th><th>最快过期</th>" + (withMetric ? "<th>规则指标</th>" : "") + "</tr>";
+    // 按规则分组：每条规则只显示它新选中的模型，后面的规则绝不重复前面的模型。
+    const byStep = new Map();
+    preview.order.forEach((idx, k) => {
+      const st = preview.steps[k];
+      const key = st == null || st < 0 ? -1 : st;
+      if (!byStep.has(key)) byStep.set(key, []);
+      byStep.get(key).push(idx);
+    });
+    const ruleSections = (preview.rules || []).map((rule) => {
+      const picked = byStep.get(rule.index) || [];
+      let runtime = "";
+      if (picked.length && rule.runtimeSelected != null && rule.step.sort !== "order") {
+        const chosen = previewModelLabel(preview.models[rule.runtimeSelected]);
+        runtime = rule.runtimeRandom ? "运行时随机选择；下面按组内原顺序展示" : "运行时优先选择：" + chosen.provider + " · " + chosen.name;
+      }
+      const body = picked.length
+        ? '<table class="rp-table"><thead>' + headFor(true) + "</thead><tbody>" +
+          picked.map((idx, k) => mkRow(idx, k, previewMetric(rule.step.sort, preview.models[idx]))).join("") + "</tbody></table>"
+        : '<p class="rp-note">该规则没有新增模型' + (rule.applicable.length ? "（适用模型已被前序规则选走）" : "（没有适用模型）") + "</p>";
+      return '<section class="rp-rule"><h4>第 ' + (rule.index + 1) + " 条规则</h4>" +
+        '<div class="rp-ruleset">' + previewRuleChips(rule.label) + "</div>" +
+        (runtime ? '<p class="rp-runtime">' + esc(runtime) + "</p>" : "") + body + "</section>";
+    }).join("");
+    const fallbackPicked = byStep.get(-1) || [];
+    const fallbackSection = fallbackPicked.length
+      ? '<section class="rp-rule rp-fallback"><h4>兜底顺序</h4><p class="rp-runtime">没有被任何规则选中的模型，按组内原顺序排在最后</p>' +
+        '<table class="rp-table"><thead>' + headFor(false) + "</thead><tbody>" +
+        fallbackPicked.map((idx, k) => mkRow(idx, k, null)).join("") + "</tbody></table></section>"
+      : "";
+    const now = routeDisplay(raw.routing);
+    const same = now === s.name;
+    const note = same
+      ? '<p class="rp-note">这个组现在就在用「' + esc(s.name) + '」。下面是按每条规则排列的完整模型顺序。</p>'
+      : '<p class="rp-note">这个组现在用的是「' + esc(now) + '」。下面是换成「' + esc(s.name) + '」之后按规则排列的完整模型顺序。</p>';
+    det.innerHTML = '<div class="rp-head"><h3>' + esc(raw.name || raw.id) + "</h3>" +
+      '<span class="dim">' + esc(now) + " · 会话保持 " + esc(raw.affinity || "自动") + " · 上下文 " + esc(raw.context || "自动") + " · 共 " + preview.order.length + " 个模型</span></div>" +
+      note +
+      ruleSections + fallbackSection +
+      '<p class="rp-note">每条规则按该规则的排序列出所有尚未被更早规则选中的模型；同一指标相同的模型保持路由组原顺序。所有规则都没选中的模型进入「兜底顺序」。</p>' +
+      '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>';
+  }
+
+  function openRoutePreview(scheme) {
+    previewState.scheme = scheme;
+    previewState.group = null;
+    $("#routePreview").hidden = false;
+    renderRoutePreviewBody();
+    $("#rpClose").focus({ preventScroll: true });
+  }
+  function closeRoutePreview() { $("#routePreview").hidden = true; previewState.scheme = null; previewState.group = null; }
+  $("#routePreview").addEventListener("click", (e) => {
+    if (e.target === $("#routePreview") || e.target.closest("#rpClose")) { closeRoutePreview(); return; }
+    const item = e.target.closest("[data-rp]");
+    if (!item) return;
+    previewState.group = item.dataset.rp;
+    renderRoutePreviewBody();
+  });
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#routePreview").hidden) { e.preventDefault(); closeRoutePreview(); }
+  });
+
+  $("#cards").addEventListener("input", (e) => {
+    const nm = e.target.closest('input[data-act="rename"]'); if (!nm) return;
+    const card0 = nm.closest("[data-card]");
+    const s = schemeOf(card0.dataset.card); if (!s || s.builtin) return;
+    s.name = nm.value.slice(0, 40); markScheme(s);
+    const card = card0;
+    const errors = schemeErrors(s);
+    // 名字本身不合规时先说清楚，别等点保存才报错。
+    const nameBad = schemeNameError(s.name, s.id);
+    nm.classList.toggle("invalid", !!nameBad);
+    nm.setAttribute("aria-invalid", nameBad ? "true" : "false");
+    if (nameBad) nm.title = nameBad; else nm.removeAttribute("title");
+    let hint = card.querySelector(".name-error");
+    if (nameBad) {
+      if (!hint) { hint = document.createElement("div"); hint.className = "name-error"; card.querySelector(".card-head").after(hint); }
+      hint.textContent = nameBad;
+    } else if (hint) hint.remove();
+    let save = card.querySelector('[data-act="save"]');
+    if (!save) {
+      // 第一次编辑才出现「保存」按钮；不重画卡片，避免输入框失焦。
+      save = document.createElement("button");
+      save.className = "btn primary";
+      save.type = "button";
+      save.dataset.act = "save";
+      save.textContent = "保存";
+      const del = card.querySelector('[data-act="del"]');
+      if (del) del.before(save); else card.querySelector(".card-head").appendChild(save);
+      if (!card.querySelector(".unsaved")) {
+        const u = document.createElement("span");
+        u.className = "unsaved"; u.textContent = "未保存";
+        card.querySelector(".card-head .spacer")?.before(u);
+      }
+    }
+    save.disabled = errors.length > 0;
+  });
+  let dragScheme = "", dragIndex = -1;
+  $("#cards").addEventListener("dragstart", (e) => {
+    const step = e.target.closest("[data-step]"), card = e.target.closest("[data-card]");
+    if (!step || !card || !schemeOf(card.dataset.card)) { e.preventDefault(); return; }
+    dragScheme = card.dataset.card; dragIndex = Number(step.dataset.step); step.classList.add("dragging"); e.dataTransfer.effectAllowed = "move";
+  });
+  $("#cards").addEventListener("dragover", (e) => { if (e.target.closest("[data-step]")) { e.preventDefault(); e.dataTransfer.dropEffect = "move"; } });
+  $("#cards").addEventListener("drop", (e) => {
+    const step = e.target.closest("[data-step]"), card = e.target.closest("[data-card]");
+    if (!step || !card || card.dataset.card !== dragScheme) return;
+    e.preventDefault(); const s = schemeOf(dragScheme), to = Number(step.dataset.step);
+    if (s && dragIndex >= 0 && dragIndex !== to) { const moved = s.steps.splice(dragIndex, 1)[0]; s.steps.splice(to, 0, moved); markScheme(s); }
+    dragIndex = -1; dragScheme = ""; renderRules();
+  });
+  $("#cards").addEventListener("dragend", () => { dragIndex = -1; dragScheme = ""; renderRules(); });
+  $("#addScheme").addEventListener("click", () => {
+    const name = nextSchemeName();
+    const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, slug: name, steps: [newStep()] };
+    state.schemes.push(s); state.unsavedSchemes.add(s.id); state.openSchemes.add(s.id); touchConfig(); renderRules();
+  });
+
+  // ── 路由组批量方案 ──────────────────────────────────
+  const GROUP_MODES = [["model","按模型名"],["price","按高、中、低三档价格"],["ability","按强、中、弱三档能力指数"],["intelligence","按模型智力排名（综合 + 6 维）"],["productivity","按应用场景排名（综合 + 6 维）"]];
+  const REASONING_LEVELS = ["none","minimal","low","medium","high","xhigh","max"];
+  function cleanGroupPlans() {
+    return state.groupPlans.map((p) => ({ id:p.id, name:p.name, mode:p.mode, useGroups:p.useGroups===true, collapsed:p.collapsed!==false,
+      selectedGroupIds:p.selectedGroupIds||null, config:p.config||{} }));
+  }
+  // magpie 的路由方式 ID 只能是 ASCII（strategyName 校验 ^[A-Za-z0-9][A-Za-z0-9._-]*$），
+  // 而且它显示的是 "<插件>/<键>"、不读策略自己的名字。所以方案名直接就是键：
+  // 内置那个叫 Smart，magpie 里看到的是 IR/Smart；用户新建的方案名也要符合同一条规则。
+  function routeDisplay(id) {
+    const raw = String(id == null ? "" : id);
+    if (!raw) return "按顺序";
+    const slugOfRaw = raw.startsWith("IR/") ? raw.slice(3) : raw;
+    // 旧版本的内置方案键（endurance，以及短暂存在过的小写 smart）；
+    // 宿主仍为它们供着别名，显示上直接当成 Smart。
+    if (slugOfRaw.toLowerCase() === "smart" || slugOfRaw === "endurance") return "Smart";
+    const hit = state.schemes.find((x) => String(x.slug).toLowerCase() === slugOfRaw.toLowerCase());
+    if (hit && hit.name) return hit.name;
+    // 方案被删掉或键对不上：说实话，别拿别的名字糊过去。
+    if (raw.startsWith("IR/")) return "未识别的方案（" + slugOfRaw + "）";
+    const builtin = { order: "按顺序", rotate: "轮询", usage: "用量", pace: "周期续航", weight: "权重", free: "免费优先" };
+    return builtin[raw] || raw;
+  }
+  // magpie 可能把路由方式存成裸 slug（例如 "endurance"）。下拉框的选项键是
+  // "IR/<slug>"，这里统一折算，否则明明在用这个方案却选不中任何一项。
+  function routeValue(raw) {
+    const v = String(raw == null ? "" : raw);
+    // 旧键统一折成新键：下拉里只有 "IR/Smart"，旧组也能正确选中并写回新值。
+    if (/^(IR\/)?(endurance|smart)$/i.test(v)) return "IR/Smart";
+    if (!v || v.startsWith("IR/")) return v;
+    if (state.schemes.some((s) => s.slug === v)) return "IR/" + v;
+    return v;
+  }
+
+  function renderGroups() {
+    const box=$("#groupPlans"), current=state.groupView==="current";
+    $("#groupTitle").textContent=current?"当前 magpie 路由组":"路由组批量创建方案";
+    $("#toggleGroups").textContent=current?"返回批量方案":"当前 magpie 路由组";
+    $("#addGroupPlan").hidden=current;
+    if(current){
+      renderCurrentGroups(box);
+      return;
+    }
+    box.innerHTML=state.groupPlans.map((p)=>{
+      const open=state.openPlans.has(p.id), config=p.config||{};
+      const routingOptions=[["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+      const groups=(p.groups||[]).map((g)=>'<span class="group-chip">'+esc(g.name)+'<b>'+esc(g.count||0)+'</b></span>').join("");
+      return '<section class="card plan-card" data-plan="'+esc(p.id)+'">'+
+        '<div class="card-head"><span class="drag-handle plan-drag" draggable="true" title="拖动调整整个方案的顺序"><svg viewBox="0 0 12 20"><g fill="currentColor" stroke="none"><circle cx="3" cy="5" r="1.2"/><circle cx="9" cy="5" r="1.2"/><circle cx="3" cy="10" r="1.2"/><circle cx="9" cy="10" r="1.2"/><circle cx="3" cy="15" r="1.2"/><circle cx="9" cy="15" r="1.2"/></g></svg></span>'+
+        '<button class="disclosure" type="button" data-plan-act="collapse" aria-expanded="'+open+'"><svg class="caret" viewBox="0 0 16 16"><path d="m6 3.5 5 4.5-5 4.5"/></svg></button>'+
+        '<input class="nm" data-plan-field="name" value="'+esc(p.name)+'" maxlength="60" aria-label="路由组方案名称">'+
+        (p.modified?'<span class="modified">已在 magpie 中修改</span>':"")+'<span class="spacer"></span>'+
+        '<button class="btn primary" type="button" data-plan-act="save">保存</button><button class="btn" type="button" data-plan-act="copy">复制</button><button class="btn danger-text" type="button" data-plan-act="delete">删除</button></div>'+
+        (open?'<div class="plan-body"><div class="plan-grid">'+
+          '<label>创建方式<select data-plan-field="mode">'+GROUP_MODES.map(([v,n])=>'<option value="'+v+'"'+(p.mode===v?" selected":"")+'>'+n+'</option>').join("")+'</select></label>'+
+          '<label>路由方式<select data-config="routing">'+routingOptions.map(([v,n])=>'<option value="'+esc(v)+'"'+(routeValue(config.routing)===v?" selected":"")+'>'+esc(n)+'</option>').join("")+'</select></label>'+
+          '<label>模型列表显示<select data-config="unlists"><option value="true"'+(config.unlists!==false?" selected":"")+'>以路由组显示</option><option value="false"'+(config.unlists===false?" selected":"")+'>展开为模型</option></select></label>'+
+          '<label>上下文窗口<input type="number" min="0" max="10000000" step="1000" data-config="context" value="'+esc(config.context??272000)+'"></label>'+
+          '<label>会话保持<select data-config="affinity"><option value=""'+(!config.affinity?" selected":"")+'>自动</option><option value="session"'+(config.affinity==="session"?" selected":"")+'>整个会话</option><option value="turn"'+(config.affinity==="turn"?" selected":"")+'>单轮内</option></select></label>'+
+          '</div><p class="setting-note">压缩阈值由 magpie 全局设置管理；当前路由组协议没有独立字段。</p><label class="check-line"><input type="checkbox" data-plan-field="useGroups"'+(p.useGroups?" checked":"")+'>以路由组配置而不是模型（仅识别名称为模型名的现有路由组）</label>'+
+          '<div class="levels-field"><span>推理档位</span>'+REASONING_LEVELS.map((l)=>'<label><input type="checkbox" data-level="'+l+'"'+((config.levels||REASONING_LEVELS).includes(l)?" checked":"")+'>'+l+'</label>').join("")+'</div>'+
+          '<div class="group-preview">'+groups+'</div>'+(!(p.groups||[]).length?'<div class="rule-errors">尚未匹配到路由组。请先获取模型库并检查创建方式；空方案不会写入。</div>':"")+
+          '</div>':"")+'</section>';
+    }).join("");
+    if(!state.groupPlans.length)box.innerHTML='<div class="empty-card"><span class="t">还没有批量创建方案</span><span class="d">新建一个方案，按模型名或能力档位批量生成路由组，保存后写入 magpie。</span></div>';
+  }
+  function planOf(id){return state.groupPlans.find((p)=>p.id===id)||null;}
+  // ── 当前 magpie 路由组：多选 + 批量编辑（R7）
+  const GROUP_ROUTING_CHOICES = () => [["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]]
+    .concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+  function affinityLabel(v) { return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : "自动"; }
+  function renderCurrentGroups(box) {
+    const groups = (state.data?.currentGroups || []).filter((g) => g.hidden !== true);
+    // 已经不在 magpie 里的选中项直接丢掉，避免批量编辑打到不存在的组。
+    const alive = new Set(groups.map((g) => String(g.id)));
+    for (const id of Array.from(state.groupSelected)) if (!alive.has(id)) state.groupSelected.delete(id);
+    const b = state.batchEdit;
+    const routingOptions = GROUP_ROUTING_CHOICES();
+    const select = (key, current, choices, allLabel) =>
+      '<select data-batch="'+key+'" aria-label="批量设置'+esc(allLabel)+'">' +
+      '<option value="">'+esc(allLabel)+'</option>' +
+      choices.map(([v,n]) => '<option value="'+esc(v)+'"'+(String(current||"")===String(v)?" selected":"")+'>'+esc(n)+'</option>').join("") +
+      '</select>';
+    const rows = groups.map((g) => {
+      const id = String(g.id);
+      return '<div class="group-tr group-pick' + (state.groupSelected.has(id) ? " on" : "") + '">' +
+        '<label class="pick"><input type="checkbox" data-group-pick="'+esc(id)+'"'+(state.groupSelected.has(id)?" checked":"")+' aria-label="选择路由组 '+esc(g.name||g.id)+'"></label>' +
+        '<span class="gname" title="'+esc(id)+'">'+esc(g.name||g.id)+'</span>' +
+        '<span>'+esc((g.placed||[]).length)+'</span>' +
+        '<span>'+esc(routeDisplay(g.routing))+'</span>' +
+        '<span>'+esc(affinityLabel(g.affinity))+'</span>' +
+        '<span>'+esc(g.context ? String(g.context) : "自动")+'</span>' +
+        '</div>';
+    }).join("");
+    const allOn = groups.length > 0 && groups.every((g) => state.groupSelected.has(String(g.id)));
+    box.innerHTML =
+      '<div class="batch-bar' + (state.groupSelected.size ? " on" : "") + '">' +
+        '<span class="count">已选 ' + state.groupSelected.size + ' 个</span>' +
+        '<label class="batch-field">路由方式' + select("routing", b.routing, routingOptions, "不修改") + '</label>' +
+        '<label class="batch-field">会话保持' + select("affinity", b.affinity, [["session","整个会话"],["turn","单轮内"]], "不修改") + '</label>' +
+        '<label class="batch-field">上下文窗口<input type="number" min="0" max="10000000" step="1000" data-batch="context" value="'+esc(b.context==null?"":b.context)+'" placeholder="不修改"></label>' +
+        '<label class="batch-field">模型列表显示' + select("unlists", b.unlists, [["true","以路由组显示"],["false","展开为模型"]], "不修改") + '</label>' +
+        '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
+        '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button>' +
+      '</div>' +
+      '<div class="group-table">' +
+        '<div class="group-tr group-th group-pick"><span class="pick"><input type="checkbox" data-group-pick-all'+(allOn?" checked":"")+(groups.length?"":" disabled")+' aria-label="全选路由组"></span><span>路由组</span><span>模型数</span><span>路由方式</span><span>会话保持</span><span>上下文窗口</span></div>' +
+        rows +
+      '</div>' +
+      '<p class="setting-note">勾选后在上方选要改的设置项，再点「应用到所选」。只改勾中的路由组，写前会备份 providers.json；隐藏的分组不会出现在这里。</p>';
+    if(!groups.length) box.innerHTML = '<div class="empty-card"><span class="t">magpie 中还没有可见的路由组</span><span class="d">在 magpie 里建好路由组后，这里会列出它们当前的路由方式。</span></div>';
+  }
+  async function applyBatchEdit() {
+    const ids = Array.from(state.groupSelected);
+    if (!ids.length) { toast("请先勾选路由组"); return; }
+    const b = state.batchEdit, patch = {};
+    if (b.routing) patch.routing = b.routing;
+    if (b.affinity) patch.affinity = b.affinity;
+    if (b.context !== "" && b.context != null && Number.isFinite(Number(b.context)) && Number(b.context) >= 0) patch.context = Math.round(Number(b.context));
+    if (b.unlists === "true") patch.unlists = true;
+    if (b.unlists === "false") patch.unlists = false;
+    if (!Object.keys(patch).length) { toast("还没有选择要修改的设置项"); return; }
+    const names = Object.keys(patch).map((k) => k === "routing" ? "路由方式" : k === "affinity" ? "会话保持" : k === "context" ? "上下文窗口" : "模型列表显示").join("、");
+    const ok = await confirmAction({ title: "批量修改路由组", body: "把所选 " + ids.length + " 个路由组的" + names + "写入 magpie？写入前会自动备份 providers.json。", confirmLabel: "应用", focus: "cancel" });
+    if (!ok) return;
+    const token = Date.now();
+    state.options = { ...state.options, irGroupEdit: { token, ids, patch } };
+    state.jobs = { ...state.jobs, groupsEdit: { phase: "saving", token, error: "" } };
+    toast("正在保存…");
+    await flushSave(false);
+    clearTimeout(jobPollTimer);
+    pollJobs();
+  }
+  let groupPreviewTimer=0;
+  function savePlanDraft(){
+    for (const p of state.groupPlans) state.dirtyPlans.add(p.id);
+    touchConfig();
+    clearTimeout(groupPreviewTimer);
+    groupPreviewTimer=setTimeout(()=>{pollOnce().catch(()=>{});},1200);
+  }
+  async function commitPlans(){
+    const token=Date.now(),plans=cleanGroupPlans();
+    state.options={...state.options,irGroupCommit:{token,plans}};
+    touchConfig();
+    state.jobs={...state.jobs,groups:{phase:"saving",token,error:""}};
+    await flushSave(false);await loadJobs();clearTimeout(jobPollTimer);pollJobs();
+  }
+  $("#addGroupPlan").addEventListener("click",()=>{
+    let n=1;while(state.groupPlans.some((p)=>p.name==="路由组方案 "+n))n++;
+    const p={id:"gp-"+Math.random().toString(36).slice(2,10),name:"路由组方案 "+n,mode:"model",useGroups:false,collapsed:true,groups:[],config:{routing:"IR/Smart",affinity:"turn",context:272000,levels:REASONING_LEVELS.slice(),unlists:true}};
+    state.groupPlans.push(p);state.openPlans.add(p.id);savePlanDraft();renderGroups();
+  });
+  $("#toggleGroups").addEventListener("click",()=>{state.groupView=state.groupView==="current"?"plans":"current";renderGroups();});
+  // 当前路由组：勾选、批量设置与应用
+  $("#groupPlans").addEventListener("change",(e)=>{
+    const pick=e.target.closest("[data-group-pick]");
+    if(pick){
+      const id=pick.dataset.groupPick;
+      if(pick.checked)state.groupSelected.add(id);else state.groupSelected.delete(id);
+      renderGroups();return;
+    }
+    const all=e.target.closest("[data-group-pick-all]");
+    if(all){
+      const groups=(state.data?.currentGroups||[]).filter((g)=>g.hidden!==true);
+      state.groupSelected=all.checked?new Set(groups.map((g)=>String(g.id))):new Set();
+      renderGroups();return;
+    }
+    const field=e.target.closest("[data-batch]");
+    if(field){
+      const key=field.dataset.batch;
+      state.batchEdit={...state.batchEdit,[key]:field.type==="number"?field.value:field.value};
+      renderGroups();
+    }
+  });
+  $("#groupPlans").addEventListener("click",(e)=>{
+    if(e.target.closest("[data-batch-apply]")){applyBatchEdit();return;}
+    if(e.target.closest("[data-batch-clear]")){state.groupSelected=new Set();renderGroups();}
+  });
+  $("#groupPlans").addEventListener("click",async(e)=>{
+    const act=e.target.closest("[data-plan-act]"),card=e.target.closest("[data-plan]");if(!act||!card)return;
+    const p=planOf(card.dataset.plan);if(!p)return;const a=act.dataset.planAct;
+    if(a==="collapse"){if(state.openPlans.has(p.id))state.openPlans.delete(p.id);else state.openPlans.add(p.id);p.collapsed=!state.openPlans.has(p.id);savePlanDraft();renderGroups();}
+    else if(a==="copy"){const cp=clone(p);cp.id="gp-"+Math.random().toString(36).slice(2,10);cp.name=p.name+" 副本";cp.groups=[];cp.modified=false;state.groupPlans.push(cp);state.openPlans.add(cp.id);savePlanDraft();renderGroups();}
+    else if(a==="delete"){
+      const ok=await confirmAction({title:"删除路由组方案",body:"确定删除方案「"+p.name+"」吗？已写入 magpie 的路由组不会被撤销。",confirmLabel:"删除方案"});
+      if(!ok)return;
+      state.groupPlans=state.groupPlans.filter((x)=>x.id!==p.id);await commitPlans();renderGroups();
+    }
+    else if(a==="save"){
+      if(!p.name.trim()){toast("方案名称不能为空");return;}
+      if(!(p.groups||[]).length){toast("没有可保存的路由组");return;}
+      await commitPlans();p.modified=false;renderGroups();
+    }
+  });
+  $("#groupPlans").addEventListener("change",(e)=>{
+    const card=e.target.closest("[data-plan]");if(!card)return;const p=planOf(card.dataset.plan);if(!p)return;
+    const pf=e.target.closest("[data-plan-field]"),cf=e.target.closest("[data-config]"),level=e.target.closest("[data-level]");
+    if(pf){p[pf.dataset.planField]=pf.type==="checkbox"?pf.checked:pf.value;if(pf.dataset.planField==="mode"||pf.dataset.planField==="useGroups")p.groups=[];}
+    if(cf){p.config={...p.config,[cf.dataset.config]:cf.type==="number"?Number(cf.value):cf.value==="true"?true:cf.value==="false"?false:cf.value};}
+    if(level){const set=new Set(p.config.levels||REASONING_LEVELS);if(level.checked)set.add(level.dataset.level);else set.delete(level.dataset.level);p.config={...p.config,levels:REASONING_LEVELS.filter((l)=>set.has(l))};}
+    savePlanDraft();renderGroups();
+  });
+  $("#groupPlans").addEventListener("input",(e)=>{const f=e.target.closest('[data-plan-field="name"]');if(!f)return;const p=planOf(f.closest("[data-plan]").dataset.plan);if(p){p.name=f.value.slice(0,60);savePlanDraft();}});
+  let dragPlan="";
+  $("#groupPlans").addEventListener("dragstart",(e)=>{const c=e.target.closest("[data-plan]");if(!c)return;dragPlan=c.dataset.plan;e.dataTransfer.effectAllowed="move";});
+  $("#groupPlans").addEventListener("dragover",(e)=>{if(e.target.closest("[data-plan]"))e.preventDefault();});
+  $("#groupPlans").addEventListener("drop",async(e)=>{const c=e.target.closest("[data-plan]");if(!c||!dragPlan||c.dataset.plan===dragPlan)return;e.preventDefault();const from=state.groupPlans.findIndex((p)=>p.id===dragPlan),to=state.groupPlans.findIndex((p)=>p.id===c.dataset.plan);const moved=state.groupPlans.splice(from,1)[0];state.groupPlans.splice(to,0,moved);dragPlan="";await commitPlans();renderGroups();});
+
+  // ── 模型指纹 ────────────────────────────────────────
+  // 选一个已启用账号里的已启用模型，发 1–3 轮、每轮 3 个并发请求，
+  // 与参考库比对得出最相似的前 10 个模型；可以指定其中一个作为「实际模型」，
+  // 之后插件读能力与价格时按它去比对。历史记录最多保留 100 条。
+  const fpState = {
+    providerId: store.get("fp.provider", ""),
+    account: store.get("fp.account", ""),
+    modelId: store.get("fp.model", ""),
+    rounds: Number(store.get("fp.rounds", 1)) || 1,
+    open: null,
+    loading: false,
+  };
+  const fpModels = () => {
+    const rows = state.data?.rows || [];
+    const row = rows.find((r) => r.key === fpState.providerId + "|" + fpState.account) || null;
+    return row ? (row.models || []) : [];
+  };
+  async function loadFingerprints() {
+    try {
+      await inject("fingerprints.js?_=" + Date.now(), "ir-fingerprints");
+      const data = window.__IR_FINGERPRINTS__;
+      state.fingerprints = data && Array.isArray(data.records) ? data.records : [];
+    } catch { state.fingerprints = state.fingerprints || []; }
+    return state.fingerprints;
+  }
+  function fpActualKey(providerId, account, modelId) { return providerId + "|" + account + "|" + modelId; }
+  function fpActualOf(providerId, account, modelId) {
+    const host = asMap(state.options?.actualModels);
+    return host[fpActualKey(providerId, account, modelId)] || null;
+  }
+  async function fpSetActual(providerId, account, modelId, name, candidate) {
+    const label = candidate?.display_name || candidate?.model || name;
+    const ok = await confirmAction({
+      title: "设为实际模型",
+      body: "把「" + name + "」的实际模型记为 " + label + "？之后插件比对能力与价格时会按 " + label + " 去查，而不是原模型。",
+      confirmLabel: "设为实际模型",
+      focus: "cancel",
+    });
+    if (!ok) return;
+    state.actualModels = asMap(state.actualModels);
+    state.actualModels[fpActualKey(providerId, account, modelId)] = { id: String(candidate.model), name: String(candidate.display_name || candidate.model), at: Date.now() };
+    touchConfig();
+    renderFingerprint();
+    // 立刻按新的实际模型重读一次：能力、价格和样本都会跟着换。
+    await refresh(true);
+    toast("已按实际模型重新读取", "good");
+  }
+  function fpClearActual(providerId, account, modelId, name) {
+    const key = fpActualKey(providerId, account, modelId);
+    const host = asMap(state.actualModels);
+    if (!host[key]) { toast("这个模型还没有指定实际模型"); return; }
+    state.actualModels = { ...host };
+    delete state.actualModels[key];
+    touchConfig();
+    renderFingerprint();
+    void refresh(true);
+  }
+  function fpScore(result) {
+    const p = result.probability;
+    if (p != null && Number.isFinite(p)) return fmtPct(p);
+    return result.score != null && Number.isFinite(result.score) ? String(+Number(result.score).toFixed(3)) : "—";
+  }
+  function fpDecisionName(decision) {
+    return decision === "scored" ? "已比对" : decision === "partial" ? "部分比对" : decision === "not_model" ? "不像模型输出" : "无法比对";
+  }
+  async function fpStart() {
+    if (state.fpBusy) return;
+    const row = (state.data?.rows || []).find((r) => r.key === fpState.providerId + "|" + fpState.account);
+    const model = fpModels().find((m) => m.id === fpState.modelId);
+    if (!row || !model) { toast("请先选择账号和模型"); return; }
+    const ok = await confirmAction({
+      title: "开始指纹测试",
+      body: "将对 " + (row.providerName || row.providerId) + " 的「" + (model.name || model.id) + "」发 " + fpState.rounds + " 轮、每轮 3 个请求。测试会真实经过 magpie 并消耗额度。",
+      confirmLabel: "开始测试",
+      focus: "cancel",
+    });
+    if (!ok) return;
+    const token = Date.now();
+    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: row.account, modelId: model.id, modelName: model.name, rounds: fpState.rounds } };
+    state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 0, total: fpState.rounds } };
+    state.fpBusy = true;
+    toast("正在发送指纹请求…");
+    await flushSave(false);
+    clearTimeout(jobPollTimer);
+    pollJobs();
+    renderFingerprint();
+  }
+  function renderFingerprint() {
+    const box = $("#fingerprint");
+    if (!box) return;
+    const rows = state.data?.rows || [];
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">等续航估算读出账号后，这里会列出已启用的模型。</span></div>';
+      return;
+    }
+    if (!rows.some((r) => r.key === fpState.providerId + "|" + fpState.account)) {
+      fpState.providerId = rows[0].providerId;
+      fpState.account = rows[0].account;
+      fpState.modelId = (rows[0].models || [])[0]?.id || "";
+    }
+    const models = fpModels();
+    if (models.length && !models.some((m) => m.id === fpState.modelId)) fpState.modelId = models[0].id;
+    const job = state.jobs?.fingerprint || {};
+    const running = job.phase === "running";
+    const records = state.fingerprints || [];
+    const accountOptions = rows.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === fpState.providerId + "|" + fpState.account ? " selected" : "") + '>' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '</option>').join("");
+    const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
+    const progress = running
+      ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span>' + (job.stage === "bank"
+        ? "正在准备参考库：首次测试要先下载约 6.7 MB 的指纹数据，之后走本地缓存。"
+        : "正在测试：第 " + (Number(job.round) || 0) + " / " + (Number(job.total) || fpState.rounds) + " 轮" + (job.bankAt ? " · 参考库 " + esc(fmtTime(job.bankAt) || "") : "")) + '</div>'
+      : job.phase === "error" ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + '</div>' : "";
+    const latest = records[0] || null;
+    const openRecord = fpState.open == null ? latest : records.find((r) => r.at === fpState.open) || null;
+    box.innerHTML =
+      '<section class="fp-card">' +
+        '<div class="fp-head"><h2>模型指纹</h2></div>' +
+        '<p class="setting-note">选一个已启用账号里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。</p>' +
+        '<div class="fp-controls">' +
+          '<label class="fp-field">账号<select id="fpAccount">' + accountOptions + '</select></label>' +
+          '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +
+          '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
+          '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (running ? "测试中…" : "开始测试") + '</button>' +
+        '</div>' + progress +
+      '</section>' +
+      (openRecord ? fpResultCard(openRecord)
+        : '<div class="empty-card"><span class="t">还没有指纹结果</span><span class="d">选定模型后点「开始测试」，完成后这里会列出与参考库最相似的前 10 个模型。测试前不会改动 magpie 的任何配置。</span></div>') +
+      (records.length ? fpHistoryCard(records) : "");
+  }
+  function fpResultCard(record) {
+    const results = Array.isArray(record.results) ? record.results : [];
+    const actual = fpActualOf(record.providerId, record.account, record.modelId);
+    const rows = results.map((r, i) => {
+      const isActual = actual && String(actual.id) === String(r.model);
+      return '<div class="fp-result' + (isActual ? " on" : "") + '">' +
+        '<span class="rank">' + (i + 1) + '</span>' +
+        '<span class="who"><b>' + esc(r.display_name || r.model) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
+        '<span class="score">' + esc(fpScore(r)) + (r.rounds > 1 ? '<span class="dim"> ' + r.rounds + ' 轮</span>' : "") + '</span>' +
+        '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "实际模型" : "设为实际模型") + '</button>' +
+        '</div>';
+    }).join("");
+    const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
+    return '<section class="fp-card">' +
+      '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
+      (actual ? '<div class="fp-actual">当前实际模型：<b>' + esc(actual.name || actual.id) + '</b> <button class="btn" type="button" data-fp-actual-clear="' + esc(record.providerId + "|" + record.account + "|" + record.modelId) + '">取消</button></div>' : "") +
+      (results.length ? '<div class="fp-results">' + rows + '</div>' : '<p class="setting-note">这一轮没有得出可比对的模型：' + esc(fpDecisionName(record.decision)) + '。</p>') +
+      (samples ? '<div class="fp-samples"><span class="dim">每轮回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
+      '</section>';
+  }
+  function fpHistoryCard(records) {
+    const rows = records.slice(0, 100).map((r) => {
+      const top = (r.results || [])[0];
+      return '<div class="fp-history-row' + (fpState.open === r.at ? " on" : "") + '">' +
+        '<button class="fp-history-main" type="button" data-fp-open="' + esc(r.at) + '">' +
+          '<span class="when">' + esc(fmtTime(r.at) || "") + '</span>' +
+          '<span class="who">' + esc(r.providerId) + ' · ' + esc(r.modelName || r.modelId) + (r.account ? '<span class="dim"> · ' + esc(r.account) + '</span>' : "") + '</span>' +
+          '<span class="out">' + esc(top ? (top.display_name || top.model) : fpDecisionName(r.decision)) + '</span>' +
+          '<span class="dim">' + esc(r.rounds + " 轮") + '</span>' +
+        '</button>' +
+        '<button class="icon-btn danger" type="button" data-fp-del="' + esc(r.at) + '" aria-label="删除这条记录" title="删除这条记录"><svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2m-7 0 1 10h8l1-10M9 9v4m2-4v4"/></svg></button>' +
+        '</div>';
+    }).join("");
+    return '<section class="fp-card">' +
+      '<div class="fp-head"><h2>最近记录</h2><span class="dim">最多保留 100 条</span><span class="spacer"></span>' +
+      '<button class="btn" type="button" data-fp-clear>清空记录</button></div>' +
+      '<div class="fp-history">' + rows + '</div>' +
+      '</section>';
+  }
+  $("#fingerprint").addEventListener("change", (e) => {
+    const acc = e.target.closest("#fpAccount");
+    if (acc) {
+      const [pid, ...rest] = acc.value.split("|");
+      fpState.providerId = pid;
+      fpState.account = rest.join("|");
+      fpState.modelId = fpModels()[0]?.id || "";
+      store.set("fp.provider", pid); store.set("fp.account", fpState.account); store.set("fp.model", fpState.modelId);
+      renderFingerprint();
+      return;
+    }
+    const model = e.target.closest("#fpModel");
+    if (model) { fpState.modelId = model.value; store.set("fp.model", model.value); renderFingerprint(); return; }
+    const rounds = e.target.closest("#fpRounds");
+    if (rounds) { fpState.rounds = Number(rounds.value) || 1; store.set("fp.rounds", fpState.rounds); }
+  });
+  $("#fingerprint").addEventListener("click", async (e) => {
+    if (e.target.closest("#fpStart")) { fpStart(); return; }
+    const actual = e.target.closest("[data-fp-actual]");
+    if (actual) {
+      const [at, index] = actual.dataset.fpActual.split("|");
+      const record = (state.fingerprints || []).find((r) => r.at === Number(at));
+      const candidate = record && (record.results || [])[Number(index)];
+      if (!record || !candidate) return;
+      await fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate);
+      renderFingerprint();
+      return;
+    }
+    const clear = e.target.closest("[data-fp-actual-clear]");
+    if (clear) {
+      const [pid, acc, mid] = clear.dataset.fpActualClear.split("|");
+      fpClearActual(pid, acc, mid, mid);
+      renderFingerprint();
+      return;
+    }
+    const open = e.target.closest("[data-fp-open]");
+    if (open) { fpState.open = fpState.open === Number(open.dataset.fpOpen) ? null : Number(open.dataset.fpOpen); renderFingerprint(); return; }
+    const del = e.target.closest("[data-fp-del]");
+    if (del) {
+      const ok = await confirmAction({ title: "删除指纹记录", body: "确定删除这条测试记录吗？", confirmLabel: "删除" });
+      if (!ok) return;
+      state.fingerprints = (state.fingerprints || []).filter((r) => r.at !== Number(del.dataset.fpDel));
+      if (fpState.open === Number(del.dataset.fpDel)) fpState.open = null;
+      state.options = { ...state.options, irFingerprintAction: { token: Date.now(), action: "delete", at: Number(del.dataset.fpDel) } };
+      touchConfig();
+      renderFingerprint();
+      return;
+    }
+    const clearAll = e.target.closest("[data-fp-clear]");
+    if (clearAll) {
+      const ok = await confirmAction({ title: "清空指纹记录", body: "确定清空全部 " + (state.fingerprints || []).length + " 条测试记录吗？", confirmLabel: "清空" });
+      if (!ok) return;
+      state.fingerprints = [];
+      state.options = { ...state.options, irFingerprintAction: { token: Date.now(), action: "clear" } };
+      touchConfig();
+      renderFingerprint();
+    }
+  });
+
+  // ── 设置 ────────────────────────────────────────────
+  function renderSettings() {
+    const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
+    // 九行平铺在大屏上右侧全空，读不出分组。拆成三张卡片：显示、数据、写入（R18）。
+    const groups=[
+      {t:"显示",rows:[
+        {k:"units",b:"数字单位",s:"跟随 magpie 设置",v:cn?"万 / 亿":"K / M / B"},
+        {k:"stale",b:"过时阈值",s:"取样数据超过该天数后标记为可能过时",v:((d?d.staleDays:30)||30)+" 天"},
+        {k:"hideEmpty",b:"隐藏没有数据的模型",s:"只显示能算出续航的模型",toggle:true,v:st.hideEmpty===true}
+      ]},
+      {t:"数据",rows:[
+        {k:"balanceProbe",b:"余额兜底探测",s:"手动刷新时请求一次 magpie 的全量额度刷新",toggle:true,v:st.balanceProbe===true},
+        {k:"archive",b:"请求存档",s:"续航估算依赖 magpie 的请求记录",v:d?(d.archiveOn?"已开启":"未开启"):"尚未获取"},
+        {k:"ver",b:"插件版本",s:"检查时间 "+(fmtTime(state.checked)||"尚未获取"),v:d?d.v:"尚未获取"},
+        {k:"log",b:"日志文件",s:"超过 512 KB 自动轮转",v:state.logFile||"尚未获取"}
+      ]},
+      {t:"写入",rows:[
+        {k:"safe",b:"配置写入范围",s:"路由组方案点击保存后才写入 providers.json；每次写入前保留备份",v:"显式保存"}
+      ]}
+    ];
+    const rows=groups.flatMap((g)=>g.rows);
+    let progress="等待下载";
+    if(job.phase==="downloading")progress="已接收 "+Math.round((job.receivedBytes||0)/1024)+" KB"+(job.totalBytes?" / "+Math.round(job.totalBytes/1024)+" KB":"");
+    else if(job.phase==="parsing")progress="正在解析";
+    else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");
+    else if(lib.count||job.count)progress=(lib.count||job.count)+" 个模型";
+    const busy=job.phase==="downloading"||job.phase==="parsing";
+    const pct=job.phase==="downloading"&&job.totalBytes>0?Math.min(100,Math.round((job.receivedBytes||0)/job.totalBytes*100)):(job.phase==="parsing"?100:null);
+    const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";
+    const guardOn=st.upstreamGuard===true;
+    const keywords=Array.isArray(st.upstreamKeywords)?st.upstreamKeywords:["API不可调用"];
+    const messageOn=st.messageGuard!==false&&(st.messageGuard===true||guardOn);
+    const messageKeywords=Array.isArray(st.messageKeywords)?st.messageKeywords:[];
+    const rowHtml=(r)=>{
+      const ctl=r.toggle?'<button class="switch'+(r.v?" on":"")+'" type="button" data-set="'+r.k+'" aria-label="'+esc(r.b)+'"></button>':'<span class="val">'+esc(r.v)+"</span>";
+      return '<div class="set-row"><div class="lbl"><b>'+esc(r.b)+"</b><span>"+esc(r.s)+"</span></div>"+ctl+"</div>";
+    };
+    $("#settings").innerHTML=
+      groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
+      '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></div>"+
+      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
+      '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p></div></section>'+
+      '<section class="set-group"><div class="set-group-head"><h2>上游回复（content）异常时跳过</h2><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
+      '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
+      '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
+      '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
+      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效。")+'</p></div></section>'+
+      '<section class="set-group"><div class="set-group-head"><h2>上游错误（message）处理</h2><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
+      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。内容关键词也会同时匹配错误消息；命中的模型会排到队尾，并计入下一次请求的避让。</p>'+
+      '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
+      '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
+      '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>';
+  }
+  $("#settings").addEventListener("click",async(e)=>{
+    if(e.target.closest("[data-library-refresh]")){
+      const token=Date.now();state.options={...state.options,irLibraryRefreshAt:token};
+      state.jobs={...state.jobs,library:{phase:"downloading",receivedBytes:0,totalBytes:null}};
+      await flushSave(false);renderSettings();clearTimeout(jobPollTimer);pollJobs();return;
+    }
+    if(e.target.closest("[data-keyword-add]")){
+      const input=$("#newKeyword"),value=String(input.value||"").trim();if(!value)return;
+      const cur=Array.isArray(state.settings.upstreamKeywords)?state.settings.upstreamKeywords:["API不可调用"];
+      if(!cur.includes(value))state.settings={...state.settings,upstreamKeywords:cur.concat(value)};
+      touchConfig();renderSettings();return;
+    }
+    if(e.target.closest("[data-message-keyword-add]")){
+      const input=$("#newMessageKeyword"),value=String(input.value||"").trim();if(!value)return;
+      const cur=Array.isArray(state.settings.messageKeywords)?state.settings.messageKeywords:[];
+      if(!cur.includes(value))state.settings={...state.settings,messageKeywords:cur.concat(value)};
+      touchConfig();renderSettings();return;
+    }
+    const msgDel=e.target.closest("[data-message-keyword-del]");
+    if(msgDel){
+      const cur=Array.isArray(state.settings.messageKeywords)?state.settings.messageKeywords:[];
+      const word=cur[Number(msgDel.dataset.messageKeywordDel)];
+      const ok=await confirmAction({title:"删除错误关键词",body:"确定删除「"+(word||"")+"」吗？",confirmLabel:"删除"});
+      if(!ok)return;
+      cur.splice(Number(msgDel.dataset.messageKeywordDel),1);state.settings={...state.settings,messageKeywords:cur};touchConfig();renderSettings();return;}
+    const del=e.target.closest("[data-keyword-del]");
+    if(del){
+      const cur=Array.isArray(state.settings.upstreamKeywords)?state.settings.upstreamKeywords:["API不可调用"];
+      const word=cur[Number(del.dataset.keywordDel)];
+      const ok=await confirmAction({title:"删除关键词",body:"确定删除「"+(word||"")+"」吗？",confirmLabel:"删除"});
+      if(!ok)return;
+      cur.splice(Number(del.dataset.keywordDel),1);state.settings={...state.settings,upstreamKeywords:cur};touchConfig();renderSettings();return;}
+    const b=e.target.closest('button[data-set]');if(!b)return;
+    const k=b.dataset.set;
+    if(k==="messageGuard"){
+      // 老配置没有 messageGuard：它跟随 upstreamGuard，因此第一次点击必须是“关”。
+      const on = state.settings.messageGuard !== false && (state.settings.messageGuard === true || state.settings.upstreamGuard === true);
+      state.settings = { ...state.settings, messageGuard: !on };
+    } else {
+      state.settings={...state.settings,[k]:!(state.settings[k]===true)};
+    }
+    b.classList.toggle("on", state.settings[k]===true);touchConfig();
+    if(k==="hideEmpty")renderEndurance();
+    if(k==="upstreamGuard"||k==="messageGuard")renderSettings();
+  });
+  $("#settings").addEventListener("change",(e)=>{
+    const inp=e.target.closest("input[data-set]");if(!inp)return;
+    const k=inp.dataset.set;let v=Number(inp.value);const min=Number(inp.min),max=Number(inp.max);
+    if(!isFinite(v))v=min;v=Math.min(max,Math.max(min,Math.round(v)));inp.value=v;
+    state.settings={...state.settings,[k]:v};touchConfig();
+  });
+
+  // ── 刷新 ────────────────────────────────────────────
+  // 手动刷新：把时间戳写进 options，宿主看到后做一次全量重算；
+  // 页面在这期间继续显示缓存，右上角按钮一直转，等宿主写回新的版本号。
+  async function waitForVersion(since, timeoutMs) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      await new Promise((r) => setTimeout(r, 1000));
+      let v = null;
+      try { v = await loadVersion(); } catch { continue; }
+      applyVersion(v);
+      if (v.checked && v.checked >= since) return v;
+    }
+    return null;
+  }
+
+  async function refresh(manual) {
+    if (state.loading) return;
+    state.loading = true;
+    const btn = $("#reload");
+    btn.classList.add("spinning");
+    try {
+      if (manual) {
+        state.refreshAt = Date.now();
+        await flushSave(false);
+        toast("正在读取 magpie 的数据…");
+        const v = await waitForVersion(state.refreshAt, 30000);
+        if (v) {
+          state.version = v.hash;
+          await loadData(true);
+          if (applyData()) renderAll();
+          toast(v.ok ? "已读取最新数据" : "刷新失败，仍显示上次的数据", v.ok ? "good" : "bad");
+        } else {
+          toast("刷新超时：宿主没有响应，稍后再试", "bad");
+        }
+      } else {
+        await loadData(true);
+        if (applyData()) renderAll();
+      }
+    } catch (err) {
+      note(err);
+      if (manual) toast("刷新失败", "bad");
+    } finally {
+      state.loading = false;
+      setTimeout(() => btn.classList.remove("spinning"), 300);
+    }
+  }
+  $("#reload").addEventListener("click", () => refresh(true));
+
+  // ── 渲染总入口 ──────────────────────────────────────
+  function renderAll() {
+    try { renderEndurance(); } catch (err) { note(err); }
+    try { renderRules(); } catch (err) { note(err); }
+    try { renderGroups(); } catch (err) { note(err); }
+    try { renderFingerprint(); } catch (err) { note(err); }
+    try { renderSettings(); } catch (err) { note(err); }
+    moveInk();
+  }
+
+  // ── 版本检查：只在显式操作后调用，不做周期轮询 ──
+  function visible() {
+    if (document.visibilityState && document.visibilityState !== "visible") return false;
+    if (window.magpie && window.magpie.visible === false) return false;
+    return true;
+  }
+  async function pollOnce() {
+    if (!visible()) return false;
+    const v = await loadVersion();
+    applyVersion(v);
+    if (v.hash && v.hash !== state.version) {
+      state.version = v.hash;
+      await loadData(true);
+      if (applyData()) renderAll();
+      return true;
+    }
+    return false;
+  }
+
+  // ── 启动 ────────────────────────────────────────────
+  async function boot() {
+    try { if (window.magpie && window.magpie.ready) await window.magpie.ready; } catch {}
+    try {
+      const opts = await window.magpie.options.get();
+      if (opts && typeof opts === "object") {
+        state.options = clone(opts);
+        state.optsLoaded = true;
+        // options 可能是 0.4 的老格式（main/sub），先归一成四列。
+        if (Array.isArray(opts.schemes) && opts.schemes.length) state.schemes = normalizeSchemesLocal(opts.schemes);
+        if (Array.isArray(opts.groupPlans)) state.groupPlans = clone(opts.groupPlans);
+        if (opts.typeOverrides && typeof opts.typeOverrides === "object") state.typeOverrides = clone(opts.typeOverrides);
+        if (opts.scopes && typeof opts.scopes === "object") state.scopes = clone(opts.scopes);
+        if (opts.quotaPicks && typeof opts.quotaPicks === "object") state.quotaPicks = clone(opts.quotaPicks);
+        if (opts.perUnitDefaults && typeof opts.perUnitDefaults === "object") state.perUnitDefaults = clone(opts.perUnitDefaults);
+        if (opts.settings && typeof opts.settings === "object") state.settings = clone(opts.settings);
+        state.refreshAt = Math.max(Number(opts.irRefreshAt) || 0, state.refreshAt);
+        state.irConfigChangedAt = Math.max(Number(opts.irConfigChangedAt) || 0, state.irConfigChangedAt);
+      }
+    } catch (err) { note(err); }
+    // 先显示上次缓存（index.html 里已经加载过 data.js），再试一次带缓存最新的数据。
+    state.loaded = false;
+    applyData();
+    try {
+      state.loading = true;
+      await loadData(true);
+      const v = await loadVersion();
+      applyVersion(v);
+      state.version = v.hash;
+      applyData();
+    } catch (err) { note(err); } finally { state.loading = false; }
+    // 宿主的 data.js 已经把 options 归一过；以它为准，页面自己再兜一层。
+    reconcileSchemes();
+    renderAll();
+    go(state.tab);
+    // 宿主可能还没写第一份 data.js：稍后重试，不打扰用户。
+    if (!state.data) setTimeout(async () => {
+      try {
+        await loadData(true);
+        const v = await loadVersion();
+        applyVersion(v);
+        if (applyData()) renderAll();
+      } catch {}
+    }, 2000);
+    // 窗口大小变了，下划线要跟着走
+    new ResizeObserver(() => moveInk()).observe($("#tabs"));
+    setTimeout(() => { moveInk(); }, 60);
+    const want = store.get("open", []);
+    if (Array.isArray(want) && want.length && state.data) {
+      const valid = want.filter((k) => state.data.rows.some((r) => r.key === k));
+      if (valid.length) { state.open = new Set(valid); renderEndurance(); }
+    }
+    await loadJobs();
+    pollJobs();
+    // 页面要离开时，把没落盘的配置写完
+    addEventListener("beforeunload", () => { if (saveTimer) { clearTimeout(saveTimer); flushSave(false); } });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();

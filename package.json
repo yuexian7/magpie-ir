@@ -1,0 +1,35 @@
+{
+  "name": "magpie-intelligent-routing",
+  "version": "0.7.0",
+  "description": "IR：magpie 的额度续航估算、智能路由与模型指纹工具，全部设置在插件页面里。",
+  "type": "module",
+  "main": "host.js",
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "routing",
+    "quota",
+    "fingerprint",
+    "ir"
+  ],
+  "magpie": {
+    "name": "IR",
+    "summary": {
+      "zh": "读取 magpie 各账号的额度与用量样本，估算每个模型的续航，按可配置规则编排路由组，并能对可疑模型做指纹比对。",
+      "en": "Reads magpie account quotas and usage samples, estimates per-model endurance, orchestrates route groups by configurable rules, and fingerprints suspicious models."
+    },
+    "page": {
+      "title": "IR",
+      "titles": {
+        "zh": "IR",
+        "zh-TW": "IR"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "permissions": [],
+    "middleware": "routing.mjs"
+  }
+}

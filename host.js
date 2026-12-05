@@ -1,0 +1,1243 @@
+// magpie「智能路由」插件的宿主：读 magpie 的数据，算出续航估算，
+// 写给页面；再把启用的路由方案生成成 magpie 的网关中间件。
+//
+// 分寸：
+//   * magpie 数据默认只读；仅用户显式提交路由组方案时，备份并原子替换 providers.json；
+//   * 自己的状态只放在插件目录里（.ir-*.json / page/*.js），卸载即随之消失，
+//     magpie 原数据不受影响；
+//   * 页面拿不到网络和文件，一切经 data.js。
+//
+// 刷新策略（0.6.0）：
+//   插件宿主是 magpie 的单线程调用通道，任何一次长时间同步计算都会「挡住」它，
+//   让 magpie 的调用（包括供应商额度刷新）超时。所以不再定时全量重算，
+//   只在这几种时候算一次：
+//     · 插件宿主 boot（缓存新鲜则直接跳过）                 → boot
+//     · 右上角手动刷新（页面写 options.irRefreshAt）       → manual
+//     · 页面改了路由/额度/显示配置（配置指纹变化）          → config
+//     · quotas.json 真的变了（只 stat，不轮询解析）         → quota
+//   页面不再每 20 秒读一次版本文件；宿主也不再每 15 分钟无条件重算。
+//
+// boot 快速路径（重要）：
+//   magpie 的宿主是短命进程，模型列表 / 连通性测试 / 额度刷新都可能重新拉起它。
+//   没有新 token 且缓存新鲜时，bootQuickSkip 只读 state、版本文件和模型库头部，
+//   然后直接返回；绝不解析 usage、约 400KB 模型库，也不重算。新增功能时先问：
+//   「每次宿主 boot 都会执行这段吗？」会的话，放到 token 触发或懒加载之后。
+import { readFile, writeFile, rename, unlink, stat, readdir, mkdir, open } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
+import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/schemes.mjs";
+import { dueForProbe, probeOnce } from "./lib/probe.mjs";
+import { makeLogger } from "./lib/log.mjs";
+import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
+import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
+import { previewGroups } from "./lib/route-preview.mjs";
+
+const DIR = dirname(fileURLToPath(import.meta.url));
+const PAGE = join(DIR, "page");
+const DATA_JS = join(PAGE, "data.js");
+const VERSION_JS = join(PAGE, "data-version.js");
+const ROUTING_MJS = join(DIR, "routing.mjs");
+const USAGE_INDEX = join(DIR, ".ir-usage-index.json");
+const STATE = join(DIR, ".ir-state.json");
+const LOG_FILE = join(DIR, ".ir-log.txt");
+const MODEL_LIBRARY = join(DIR, ".ir-model-library.json");
+const JOBS = join(DIR, ".ir-jobs.json");
+const JOBS_JS = join(PAGE, "jobs.js");
+const ESTIMATES = join(DIR, ".ir-estimates.json");
+const FINGERPRINTS = join(DIR, ".ir-fingerprints.json");
+const FINGERPRINTS_JS = join(PAGE, "fingerprints.js");
+const FP_BANK = join(DIR, ".ir-fp-data.bin");
+const FP_GATEWAY = "http://127.0.0.1:3425";
+const FP_HISTORY = 100;
+const ESTIMATE_TTL_MS = 30 * 86400_000;
+
+const VERSION = "0.7.0";
+const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
+const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
+const TMP_MAX_AGE_MS = 60 * 60_000;
+const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（宿主是短命的）
+const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
+
+const log = makeLogger(LOG_FILE);
+
+// magpie 把它的配置目录放在 input.directory；单独跑时退回默认位置。
+function defaultConfigDir() {
+  const home = process.env.USERPROFILE || process.env.HOME || "";
+  return home ? join(home, ".config", "magpie") : "";
+}
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+// ---------------------------------------------------------------- 读 magpie 数据
+// 大文件（plugin-providers 1.2MB、quota-history 343KB）不是每次都变，
+// 用 mtime+size 做缓存：没变就复用上次解析好的对象，避免每轮都阻塞一次 JSON.parse。
+const fileCache = new Map();
+async function readJSONFile(file) {
+  const st = await stat(file).catch(() => null);
+  if (!st) return null;
+  const cur = fileCache.get(file);
+  if (cur && cur.mtimeMs === st.mtimeMs && cur.ctimeMs === st.ctimeMs && cur.size === st.size) return cur.value;
+  let value = null;
+  try { value = JSON.parse(await readFile(file, "utf8")); } catch { value = null; }
+  fileCache.set(file, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, value });
+  return value;
+}
+function clearFileCache() { fileCache.clear(); }
+
+// 写文件：先写临时文件再改名，读者永远看不到半个文件。
+async function writeAtomic(file, text) {
+  const tmp = file + "." + process.pid + "." + Date.now() + ".tmp";
+  try {
+    await writeFile(tmp, text, "utf8");
+    // Windows  Defender / 搜索索引可能短暂锁住目标；有界退避，不删除目标也不写半个文件。
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(tmp, file); break; }
+      catch (err) {
+        if (!["EPERM", "EBUSY"].includes(err?.code) || attempt >= 3) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 10 * (2 ** attempt)));
+      }
+    }
+  } catch (err) {
+    try { await unlink(tmp); } catch {}
+    throw err;
+  }
+}
+
+// 内容没变就不写：不反复擦磁盘，也不无端触发中间件重载。
+const memo = new Map();
+async function writeIfChanged(file, text) {
+  if (memo.get(file) === text) return false;
+  if (existsSync(file)) {
+    try { const cur = await readFile(file, "utf8"); if (cur === text) { memo.set(file, text); return false; } } catch {}
+  }
+  await writeAtomic(file, text);
+  memo.set(file, text);
+  return true;
+}
+
+// ---------------------------------------------------------------- 状态
+async function loadState() {
+  const s = readJSON(STATE);
+  if (!s || typeof s !== "object") return { firstSeen: Date.now(), v: 1 };
+  return { firstSeen: num(s.firstSeen) || Date.now(), v: 1, ...s };
+}
+async function saveState(s) {
+  try { await writeAtomic(STATE, JSON.stringify(s, null, 1)); } catch (err) { log.warn("state write failed", { msg: err?.message }); }
+}
+
+// 刷新时把这一轮算出的样本换算率存下来：样本下次没取到时直接沿用，
+// 不必重新读 usage 重算。内容没变就不写。
+async function writeEstimates(estimates) {
+  const entries = estimates && typeof estimates === "object" ? estimates : null;
+  if (!entries) return;
+  const now = Date.now();
+  const models = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (!value || !(num(value.perUnit) > 0)) continue;
+    if (now - (num(value.at) || 0) > ESTIMATE_TTL_MS) continue;
+    models[key] = {
+      perUnit: Number(value.perUnit.toPrecision(6)),
+      mix: Number(value.mix > 0 ? value.mix.toPrecision(6) : value.perUnit.toPrecision(6)),
+      factor: Number((value.factor > 0 ? value.factor : 1).toPrecision(4)),
+      source: String(value.source || "measured"),
+      rate: num(value.rate) || 0,
+      at: num(value.at) || now,
+    };
+  }
+  const prev = readJSON(ESTIMATES);
+  if (prev && JSON.stringify(prev.models || {}) === JSON.stringify(models)) return;
+  await writeAtomic(ESTIMATES, JSON.stringify({ v: 1, updatedAt: now, models }));
+}
+
+// ---------------------------------------------------------------- 中间件
+// magpie 只收 [A-Za-z0-9._-] 的策略名，所以方案用 ASCII slug，
+// 页面上再显示中文名。启用的方案才会出现。
+// 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
+// 另写一份逻辑迟早跟真正生效的规则对不上。
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases) {
+  return {
+    v: VERSION,
+    pools,
+    providers,
+    // 预览按模型逐条展示；运行时池子仍保持供应商级（Magpie 的限制）。
+    modelInfo: modelInfo || {},
+    guard: guard || { enabled: false, keywords: [], limit: 100 },
+    // 最近在报错的供应商 / 模型 → 避让到什么时候。策略把它们排到最后；
+    // 模型级键是 provider|model，不牵连同供应商的其它模型。
+    avoid: avoid || {},
+    // 内置方案以前叫 endurance；magpie 里已保存的路由组还写着它，
+    // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
+    aliases: aliases || [],
+    schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, steps: s.steps })),
+  };
+}
+
+function routingSource(routingData) {
+  // 数字只保留 4 位有效数字：额度会变，全精度会让文件一直被改写、中间件一直重载。
+  const round = (o) => {
+    if (typeof o !== "number") {
+      if (Array.isArray(o)) return o.map(round);
+      if (o && typeof o === "object") { const r = {}; for (const [k, v] of Object.entries(o)) r[k] = round(v); return r; }
+      return o;
+    }
+    if (!Number.isFinite(o)) return o;
+    // 到期/避让时间戳是毫秒整数，按 4 位有效数字会 rounds 到「天」级，
+    // 让 payload 与中间件看到不同的截止时间。时间戳保持原值。
+    if (Number.isInteger(o) && Math.abs(o) >= 1e12) return o;
+    return Number(o.toPrecision(4));
+  };
+  const json = JSON.stringify(round(routingData));
+  const guard = routingData.guard || {};
+  // 钩子必须无条件导出：正文关键词检测可以关，但上游 message/error 的
+  // 同请求重路由要在任何配置下都工作。makeGuard 自己按配置分流。
+  const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
+const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
+export function onProvider(body, ctx) { return GUARD.onProvider(body, ctx); }
+export function onEvent(ev, ctx) { return GUARD.onEvent(ev, ctx); }
+export function onResponse(reply, ctx) { return GUARD.onResponse(reply, ctx); }
+export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
+`;
+  // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
+  // 下一次请求就排到最后，不必等宿主重算（真异常能立即换人）。
+  return `// 由 host.js 生成，请勿手改。改路由方案请在插件页面里改。
+import { make, noteUsage, markGuardHit } from "./routing-core.mjs";
+const DATA = ${json};
+export const strategies = make(DATA);
+// 旧键只给仍写着 IR/smart / IR/endurance 的路由组使用。非枚举属性不会
+// 出现在 magpie 的路由方式选择器里，因此不会再出现两个 IR/Smart。
+for (var ai = 0; ai < (DATA.aliases || []).length; ai++) {
+  var key = DATA.aliases[ai];
+  if (!strategies[key] && strategies.Smart) Object.defineProperty(strategies, key, { value: strategies.Smart, enumerable: false, configurable: true });
+}
+export function onUsage(row, options) { try { noteUsage(row); } catch (e) {} }
+` + hooks;
+}
+
+// collect 的公开行只含续航字段；分类和价格必须补回供应商原始模型元数据。
+function enrichProviderMetadata(rows, pluginProviders) {
+  const byProvider = new Map();
+  for (const p of pluginProviders || []) {
+    const models = new Map();
+    for (const m of p.models || []) { models.set(String(m.id), m); if (m.apiId) models.set(String(m.apiId), m); }
+    byProvider.set(p.id, models);
+  }
+  for (const row of rows || []) for (const m of row.models || []) {
+    const raw = byProvider.get(row.providerId)?.get(String(m.id)) || byProvider.get(row.providerId)?.get(String(m.apiId));
+    if (!raw) continue;
+    if (raw.cost && typeof raw.cost === "object") m.cost = raw.cost;
+    if (raw.context != null) m.context = raw.context;
+    if (raw.name) m.name = raw.name;
+    if (raw.canonicalModelId) m.canonicalModelId = raw.canonicalModelId;
+    if (raw.sourceKey) m.sourceKey = raw.sourceKey;
+    // 倍率是模型库兜底推出来的，页面要能说明来源。
+    if (raw.rateSource) m.rateSource = raw.rateSource;
+  }
+  return rows;
+}
+
+// providers.json 里启用的内置/API key 供应商不一定有 plugin-providers.json
+// 条目（例如 zhipu/google/deepseek/opencode-zen）。补一份最小元数据后，
+// collect 就不会把它们整行丢掉；价格/能力仍由模型库在后面补。
+function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary) {
+  const byId = new Map();
+  for (const p of pluginProviders || []) byId.set(String(p.id), p);
+  const index = createModelIndex(modelLibrary);
+  const added = [];
+  for (const p of providersJson?.providers || []) {
+    if (p.off === true) continue;
+    const pid = String(p?.id || "");
+    if (!pid || byId.has(pid)) continue;
+    const models = [];
+    for (const raw of p.models || []) {
+      const id = String(raw || "");
+      if (!id || /\/(image|video|tts|embedding)s?\b|\b(?:image|video|tts|embedding|draw)[-_a-z0-9]*\b/i.test(id)) continue;
+      const lib = index.lookup({ id, name: id });
+      const m = { id, name: lib?.name || id, rate: 1, rateSource: "library" };
+      if (lib?.id) m.canonicalModelId = lib.id;
+      const usd = lib?.prices?.usd;
+      if (usd) m.cost = { input: usd.input, output: usd.output, cache: { read: usd.cacheRead, write: usd.cacheWrite } };
+      models.push(m);
+    }
+    if (!models.length) continue;
+    const pp = { id: pid, name: p.name || pid, accounts: [{ accountId: "", key: "" }], models };
+    pluginProviders.push(pp);
+    byId.set(pid, pp);
+    added.push(pid);
+  }
+  return added;
+}
+
+// 一个供应商在一个池子里的代表信息（供策略决策）
+function seatInfo(m) {
+  if (!m) return null;
+  // 这些值会进 routing.mjs。取整到有意义的粒度，避免「ttft 变了 0.1ms」
+  // 就让中间件重载、宿主重启：路由策略只需要粗排。
+  const q = (v, step) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v / step) * step : null);
+  // collect 的行是唯一事实来源：实测、共享、手动基线、倍率折算都参与路由；
+  // 只有缺失/非正数/非有限值才是未知。5h/7day 已由「最快过期」取代。
+  // 小额度模型的 perUnit/expireLeft 可能小于 1 token（甚至小于 0.5 USD），
+  // 不能按整数取整，否则有效值会变成 0/null。大幅值才做粗取整。
+  const positive = (v) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return null;
+    const rounded = v < 1 ? Number(v.toPrecision(3)) : v < 100 ? Math.round(v * 100) / 100 : q(v, 1);
+    return Number.isFinite(rounded) && rounded > 0 ? rounded : v;
+  };
+  const left = positive(m.totalTokens) ?? (positive(m.perUnit) && positive(m.quotaLeft) ? positive(m.perUnit * m.quotaLeft) : null);
+  const expireTokens = positive(m.expiringTokens) ?? (positive(m.perUnit) && positive(m.expiringLeft) ? positive(m.perUnit * m.expiringLeft) : null);
+  return {
+    type: m.type,
+    rate: positive(m.rate),
+    expireAt: q(m.expiringAt, 3600_000),
+    expireLeft: positive(m.expiringLeft),
+    expireTokens,
+    totalTokens: left,
+    perUnit: positive(m.perUnit),
+    context: m.context,
+    price: m.price,
+    intelligence: m.intelligence,
+    account: m.account,
+    model: m.apiId || m.id,
+    id: m.id,
+    apiId: m.apiId || m.id,
+    ttft: q(m.ttft, 10),
+    left,
+  };
+}
+
+// 组池：key = "group/<gid>"，按成员供应商 id 索引。
+// 运行时 Magpie 只按供应商选择账号与上游，所以每组/供应商仍只留一个代表；
+// 全部模型另外写入 modelInfo，供页面预览逐模型计算顺序。
+function buildPools(providersJson, rows) {
+  const byProvider = new Map();
+  const rowsByProvider = new Map();
+  for (const r of rows) {
+    let same = rowsByProvider.get(r.providerId);
+    if (!same) rowsByProvider.set(r.providerId, same = []);
+    same.push(r);
+    const cur = byProvider.get(r.providerId);
+    // 同一供应商多账号/多货币时，取总额度最宽的那个当代表（策略只做粗排）
+    if (!cur || (r.totalLeft || 0) > (cur.totalLeft || 0)) byProvider.set(r.providerId, r);
+  }
+  const modelInfo = {};
+  // 先放规范键（apiId 优先），再补内部 id 别名，避免别名覆盖另一个模型的规范键。
+  for (const row of rows) for (const m of row.models || []) {
+    const info = seatInfo(m);
+    if (!info) continue;
+    const model = m.apiId || m.id;
+    modelInfo[row.providerId + "|" + model] = info;
+  }
+  for (const row of rows) for (const m of row.models || []) {
+    const model = m.apiId || m.id;
+    if (!m.id || m.id === model) continue;
+    const alias = row.providerId + "|" + m.id;
+    if (!modelInfo[alias]) modelInfo[alias] = seatInfo(m);
+  }
+
+  const pools = {};
+  for (const g of providersJson?.groups || []) {
+    // 隐藏的路由组不读、不算、不进路由数据（R4）。
+    if (g.hidden === true) continue;
+    const bag = {};
+    for (const placed of g.placed || []) {
+      const slug = String(placed);
+      const i = slug.indexOf("/");
+      const pid = i < 0 ? slug : slug.slice(0, i);
+      const mid = i < 0 ? "" : slug.slice(i + 1);
+      const row = rowsByProvider.get(pid)?.find((r) => r.models.some((x) => x.id === mid || x.apiId === mid));
+      if (!row) continue;
+      const m = row.models.find((x) => x.id === mid || x.apiId === mid);
+      const info = seatInfo(m);
+      if (!info) continue;
+      // 同一供应商在组里只留一个（键会撞），取额度大的
+      if (!bag[pid] || (info.left || 0) > (bag[pid].left || 0)) bag[pid] = info;
+    }
+    if (Object.keys(bag).length) pools["group/" + g.id] = bag;
+  }
+  const provs = {};
+  for (const [pid, row] of byProvider) {
+    const m = row.models.slice().sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0))[0];
+    const info = seatInfo(m);
+    if (info) provs[pid] = info;
+  }
+  return { pools, provs, modelInfo };
+}
+
+// 最近 20 分钟内反复报错的供应商和具体模型。只读 usage.jsonl 末尾，
+// 所以刷新时多花十几毫秒，不碰主索引；boot 不走这里。
+// 供应商级用 provider id；模型级用 provider|model 键，策略里两者都查。
+async function recentProviderAvoid(usagePath, nowMs) {
+  const out = {};
+  let fh;
+  try {
+    fh = await open(usagePath, "r");
+    const size = (await fh.stat()).size;
+    const span = Math.min(size, 1_500_000);
+    if (!span) return out;
+    const buf = Buffer.alloc(span);
+    // 若只读尾部，第一行可能被截断；discard 可保证每次 count 一致。
+    await fh.read(buf, 0, span, size - span);
+    const lines = buf.toString("utf8").split("\n");
+    if (span < size) lines.shift();               // 头一行可能是半条
+    const since = nowMs - 20 * 60_000;
+    const count = {}, modelCount = {};
+    for (const ln of lines) {
+      if (!ln || ln.charCodeAt(0) !== 123) continue;
+      let o;
+      try { o = JSON.parse(ln); } catch { continue; }
+      const t = Date.parse(o.t || "");
+      if (!isFinite(t) || t < since) continue;
+      const st = Number(o.status) || 0;
+      const err = String(o.errType || o.errorType || o.err_type || o.error_type || o.kind || "").toLowerCase();
+      // 不再只看 0/429/5xx：401/403/404/400 里大量是「这个模型/密钥不能用」，
+      // 它们同样该排到最后。errType 明确带错误语义时也照记。
+      const failed = st === 0 || st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|rate|quota/.test(err);
+      if (!failed) continue;
+      const pid = String(o.provider || "");
+      const model = String(o.served || o.model || "");
+      // 有模型名时只记模型级：同一供应商的其它模型可能是好的，不能被一起排掉。
+      if (pid && model) modelCount[pid + "|" + model] = (modelCount[pid + "|" + model] || 0) + 1;
+      else if (pid) count[pid] = (count[pid] || 0) + 1;
+    }
+    for (const key of Object.keys(count)) if (count[key] >= 2) {
+      // 时间取 5 分钟粒度：同一批错误反复刷新时 payload 保持稳定，
+      // 路由仍会在剩余避让窗口内把这些供应商排到最后。
+      out[key] = Math.ceil((nowMs + 15 * 60_000) / (5 * 60_000)) * (5 * 60_000);
+    }
+    for (const key of Object.keys(modelCount)) if (modelCount[key] >= 2) {
+      out[key] = Math.ceil((nowMs + 15 * 60_000) / (5 * 60_000)) * (5 * 60_000);
+    }
+  } catch {}
+  finally { if (fh) { try { await fh.close(); } catch {} } }
+  return out;
+}
+
+// ---------------------------------------------------------------- 版本文件
+// 当前 data-version.js 里的数据版本号（刷新失败时沿用上一次的值，
+// 这样页面不会因为一次失败就把缓存的数据丢掉）
+async function currentHash() {
+  try {
+    const txt = await readFile(VERSION_JS, "utf8");
+    const m = txt.match(/__IR_DATA_V__\s*=\s*"([^"]*)"/);
+    return m ? m[1] : "";
+  } catch { return ""; }
+}
+
+async function writeVersion({ hash, at, rows, ok, reason, ms, error }) {
+  const text =
+    'window.__IR_DATA_V__ = "' + hash + '";\n' +
+    'window.__IR_DATA_AT__ = "' + (at || "") + '";\n' +
+    'window.__IR_DATA_CHECKED__ = ' + Date.now() + ';\n' +
+    'window.__IR_DATA_N__ = ' + (rows || 0) + ';\n' +
+    'window.__IR_DATA_OK__ = ' + (ok ? "true" : "false") + ';\n' +
+    'window.__IR_DATA_REASON__ = "' + (reason || "") + '";\n' +
+    'window.__IR_DATA_MS__ = ' + (ms || 0) + ';\n' +
+    'window.__IR_LOG_FILE__ = "' + LOG_FILE.replace(/\\/g, "\\\\") + '";\n' +
+    (error ? 'window.__IR_DATA_ERR__ = ' + JSON.stringify(String(error).slice(0, 500)) + ';\n' : "");
+  return writeIfChanged(VERSION_JS, text);
+}
+
+// ---------------------------------------------------------------- 主流程
+// 配置/刷新信号的指纹：方案、额度选择、手动基线和手动刷新 token 变了，
+// 必须重算并重写 routing.mjs。configDir、模型库/组提交 token 不参与。
+function routingKey(o) {
+  return createHash("sha1")
+    .update(JSON.stringify([
+      o?.schemes ?? null, o?.typeOverrides ?? null, o?.scopes ?? null,
+      o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.settings ?? null, o?.groupPlans ?? null,
+      o?.irRefreshAt ?? null,
+    ]))
+    .digest("hex").slice(0, 16);
+}
+
+// 旧版本把「没样本就用 1 万」当成默认值悄悄写进配置。那个数现在不再是任何
+// 一档（1 / 3 万 / 50 万 / 200 万），留着会让模型看起来「有手选值」。一次性
+// 丢掉它，让新的默认近似档接手；用户真正手选的其它数值不受影响。
+const LEGACY_PER_UNIT = 10000;
+
+// 每行「倍率 1 基线」映射，只接受有限正数；无效配置不应阻断整次刷新。
+function perUnitDefaultsOf(options) {
+  const src = options?.perUnitDefaults;
+  const out = {};
+  if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+  for (const [key, value] of Object.entries(src)) {
+    const n = num(value);
+    if (n == null || n <= 0 || n === LEGACY_PER_UNIT) continue;
+    out[key] = n;
+  }
+  return out;
+}
+
+// magpie 的插件宿主是短命的：一次请求起一个进程，stdin 一关就退出。
+// 所以 boot 不能每次都全量重算，否则每个请求都要读一遍 22MB 的 usage、
+// 重算 40 行 × 93 个模型。缓存还新鲜、中间件还在、路由配置没变、
+// 也没有新的手动刷新 token 时，直接跳过。
+// quotas.json 的指纹：只要 magpie 刷新过额度（文件被重写）就变。
+// 只在额度真的更新时重算，日常请求路径仍只多一次 stat。
+async function quotaSigOf(cfg) {
+  if (!cfg) return "";
+  try {
+    const s = await stat(join(cfg, "quotas.json"));
+    return s.size + ":" + Math.round(s.mtimeMs);
+  } catch { return ""; }
+}
+
+async function bootFresh(options, knownState) {
+  if (!existsSync(DATA_JS) || !existsSync(ROUTING_MJS)) return false;
+  let checked = 0, ok = false;
+  try {
+    const txt = await readFile(VERSION_JS, "utf8");
+    const m = txt.match(/__IR_DATA_CHECKED__\s*=\s*(\d+)/);
+    checked = m ? Number(m[1]) : 0;
+    ok = /__IR_DATA_OK__\s*=\s*true/.test(txt);
+  } catch { return false; }
+  if (!ok || !(checked > 0)) return false;
+  const age = Date.now() - checked;
+  if (!(age >= 0 && age < BOOT_MAX_AGE_MS)) return false;
+  const st = knownState || (await loadState());
+  const token = num(options?.irRefreshAt) || 0;
+  if (token > (num(st.lastRefreshAt) || 0)) return false;       // 有新的手动刷新
+  if (st.lastKey !== routingKey(options)) return false;          // 路由配置变了
+  if (st.lastConfigKey !== routingKey(options)) return false;    // 配置尚未完整刷新过
+  // 额度是路由判断的输入：quota 文件更新过就必须重算，不能等 15 分钟。
+  const sig = await quotaSigOf(options?.configDir || "");
+  if (!sig || sig !== st.quotaSig) return false;
+  return true;
+}
+
+// 短命宿主每次请求都会 boot。没有用户动作、缓存仍新鲜时，这条路径只读
+// state / 版本文件 / 模型库头部（合计几毫秒），绝不解析 usage、400KB 模型库
+// 或重算数据 —— 否则 magpie 的模型列表、连通性测试和额度刷新都会排在后面等。
+async function bootQuickSkip(options) {
+  try {
+    const st = await loadState();
+    const newer = (a, b) => (num(a) || 0) > (num(b) || 0);
+    if (newer(options?.irRefreshAt, st.lastRefreshAt)) return false;
+    if (newer(options?.irGroupCommit?.token, st.lastGroupCommit)) return false;
+    if (newer(options?.irLibraryRefreshAt, st.lastLibraryToken)) return false;
+    if (!options?.disableModelLibrary) {
+      const meta = await readModelLibraryMeta(MODEL_LIBRARY);
+      if (!meta) return false;                                  // 没有模型库，必须下载
+      const saved = st.libraryMeta;
+      if (!saved || saved.size !== meta.size || saved.mtimeMs !== meta.mtimeMs) return false;
+      if (Date.now() - meta.fetchedAt >= MODEL_LIBRARY_TTL) return false;  // 过期要更新
+    }
+    return await bootFresh(options, st);
+  } catch { return false; }
+}
+
+async function refresh(options, reason, readOpts = {}) {
+  const cfg = options?.configDir || null;
+  if (!cfg) { log.warn("no config dir"); return null; }
+  const t0 = Date.now();
+
+  // 短命宿主：缓存新鲜时 boot 只做一次几个小文件的判断，不读 usage、不重算。
+  if (reason === "boot" && !readOpts.force && (await bootFresh(options))) {
+    // 短命宿主每次请求都会走到这里：默认不写日志，避免 2700 次启动把
+    // 日志和 stderr 也变成负担。需要排查时设 IR_DEBUG=1。
+    if (process.env.IR_DEBUG === "1") log.debug("boot skipped (cache fresh)");
+    return null;
+  }
+
+  const settings = (await readJSONFile(join(cfg, "settings.json"))) || {};
+  const providersJson = (await readJSONFile(join(cfg, "providers.json"))) || { providers: [], groups: [] };
+  const pluginProviders = (await readJSONFile(join(cfg, "plugin-providers.json"))) || [];
+  const quota = (await readJSONFile(join(cfg, "quotas.json"))) || {};
+  const quotaHistory = (await readJSONFile(join(cfg, "quota-history.json"))) || {};
+  const creditsDaily = (await readJSONFile(join(cfg, "credits-daily.json"))) || {};
+  const modelLibrary = await readModelLibrary(MODEL_LIBRARY);
+  // 供应商没给模型倍率时，先按模型库缓存读取价格补一个可比倍率，
+  // 让「模型倍率」列始终有数据；这必须在 collect 之前完成。
+  ensureProviderMetadata(providersJson, pluginProviders, modelLibrary);
+  applyLibraryRates(pluginProviders, modelLibrary);
+
+  const accountOf = (pid) => {
+    const p = pluginProviders.find((x) => x.id === pid);
+    return p?.accounts?.[0]?.accountId || "";
+  };
+
+  let ix;
+  try {
+    ix = await readUsageIndex(USAGE_INDEX, join(cfg, "usage.jsonl"), accountOf, readOpts);
+  } catch (err) {
+    log.error("usage index failed", { msg: err?.message });
+    ix = { offset: 0, days: {}, all: {} };
+  }
+
+  const st = await loadState();
+  const stored = options || {};
+  const token = num(stored.irRefreshAt) || 0;
+  if (token > (num(st.lastRefreshAt) || 0)) {
+    st.lastRefreshAt = token;
+    await saveState(st);
+  }
+  const schemes = normalizeSchemes(stored.schemes);
+  const typeOverrides = stored.typeOverrides && typeof stored.typeOverrides === "object" ? stored.typeOverrides : {};
+  // 每个模型选的额度类型（R15）：通用 / 限时 / 专属，以及选了哪些窗口
+  const scopes = stored.scopes && typeof stored.scopes === "object" ? stored.scopes : {};
+  // 每一行用户手动指定的「总剩余额度」窗口（R12）
+  const quotaPicks = stored.quotaPicks && typeof stored.quotaPicks === "object" ? stored.quotaPicks : {};
+  const perUnitDefaults = perUnitDefaultsOf(stored);
+
+  let data;
+  try {
+    // 估算缓存：上次刷新存下来的样本换算率。样本这次没取到时直接沿用，
+    // 页面不必等一次重新读取才显示数字。
+    const estimateCache = await readJSONFile(ESTIMATES);
+    data = collect({
+      providersJson, pluginProviders, quota, quotaHistory, creditsDaily, settings, ix,
+      typeOverrides, scopes, quotaPicks, perUnitDefaults,
+      estimateCache: estimateCache && typeof estimateCache.models === "object" ? estimateCache.models : null,
+    });
+  } catch (err) {
+    log.error("collect failed", { msg: err?.message, stack: String(err?.stack || "").split("\n").slice(0, 4).join(" | ") });
+    try {
+      await writeVersion({ hash: await currentHash(), at: "", rows: 0, ok: false, reason, ms: Date.now() - t0, error: "collect failed: " + (err?.message || err) });
+    } catch {}
+    return null;
+  }
+  enrichProviderMetadata(data.rows, pluginProviders);
+
+  // 配置指纹只在这里计算；完整产物落盘后才写进 state。
+  const key = routingKey(stored);
+
+  // 每模型的平均首字延迟，路由「速度优先」用
+  const ttft = new Map();
+  for (const [k, cell] of Object.entries(ix.all || {})) {
+    if (cell.msN && cell.ttftN) ttft.set(k, cell.ttft / cell.ttftN);
+  }
+  const ttftOf = (pid, mid) => {
+    for (const k of [pid + "|" + accountOf(pid) + "|" + mid, pid + "||" + mid]) if (ttft.has(k)) return Math.round(ttft.get(k));
+    return null;
+  };
+  const libraryIndex = createModelIndex(modelLibrary);
+  // 指纹测试指定的「实际模型」：能力与价格按它去模型库比对，而不是原 ID。
+  const actualModels = stored.actualModels && typeof stored.actualModels === "object" ? stored.actualModels : {};
+  for (const r of data.rows) for (const m of r.models) {
+    m.ttft = ttftOf(r.providerId, m.id) ?? ttftOf(r.providerId, m.apiId);
+    m.account = r.account;
+    const rep = actualModels[r.key + "|" + m.id] || null;
+    m.actual = rep && rep.id ? { id: String(rep.id), name: String(rep.name || rep.id), at: num(rep.at) || 0 } : null;
+    const probe = m.actual ? { ...m, id: m.actual.id, apiId: m.actual.id, name: m.actual.name } : m;
+    const lib = libraryIndex.lookup(probe);
+    const metrics = modelMetrics(probe, lib);
+    m.price = m.type === "free" ? 0 : metrics.price;
+    m.intelligence = metrics.intelligence;
+    m.context = metrics.context;
+    m.libraryId = metrics.libraryId;
+  }
+  const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
+  const publicGroups = visibleGroups.map((g) => ({
+    id: g.id, name: g.name, hidden: false, match: g.match || [], placed: g.placed || [],
+    members: g.members || [],
+    routing: g.routing || "order", affinity: g.affinity || "", context: g.context || 0,
+    levels: g.levels || [], unlists: g.unlists !== false,
+  }));
+  const groupPlans = normalizeGroupPlans(stored.groupPlans).map((p) => ({
+    ...p,
+    modified: externallyModified(p, visibleGroups, st.groupSnapshots?.[p.id] || []),
+    groups: previewGroupPlan(p, { rows: data.rows, currentGroups: visibleGroups, library: modelLibrary }).map((g) => ({ id: g.id, name: g.name, count: (g.placed || []).length, existing: g.existing === true })),
+  }));
+
+  // 路由组的池子与「预览路由顺序」都要用，先算好，payload 和 routing.mjs 共用同一份。
+  let routingData = null;
+  try {
+    const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
+    const avoid = await recentProviderAvoid(join(cfg, "usage.jsonl"), t0);
+    // magpie 里还写着旧键的路由组：把旧键继续供着，别让它们掉回「按顺序」。
+    const served = new Set(schemes.map((x) => x.slug));
+    const aliases = [];
+    for (const g of visibleGroups) {
+      const raw = String(g?.routing || "").trim();
+      const slug = raw.startsWith("IR/") ? raw.slice(3) : raw;
+      // endurance 是改名前的键：旧路由组仍写着它，补一个隐藏别名即可。
+      // 旧组里可能写着 IR/smart 或 IR/endurance；两者都补成不可枚举别名：
+      // 运行时查得到，路由方式选择器不会多出一个 IR/Smart。
+      if ((slug === "endurance" || slug === "smart") && !served.has(slug)) aliases.push(slug);
+    }
+    routingData = buildRoutingData(schemes, pools, provs, {
+      enabled: stored.settings?.upstreamGuard === true,
+      keywords: Array.isArray(stored.settings?.upstreamKeywords) ? stored.settings.upstreamKeywords : ["API不可调用"],
+      limit: num(stored.settings?.upstreamLimit) || 100,
+      // 老的「上游回复异常时跳过」开关继续管正文关键词；message/error 包装
+      // 是同一件事的另一半，默认跟随它开启，只有用户明确关掉才关闭。
+      messageEnabled: stored.settings?.messageGuard !== false && (stored.settings?.messageGuard === true || stored.settings?.upstreamGuard === true),
+      messageKeywords: Array.isArray(stored.settings?.messageKeywords) ? stored.settings.messageKeywords : [],
+      messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
+    }, avoid, modelInfo, [...new Set(aliases)]);
+  } catch (err) {
+    log.error("routing data failed", { msg: err?.message });
+  }
+
+  const payload = {
+    v: VERSION,
+    at: data.generatedAt,
+    units: data.units,
+    archiveOn: data.archiveOn,
+    reqCap: data.reqCap,
+    minReq: data.minReq,
+    staleDays: data.staleDays,
+    schemes,
+    main: MAIN,
+    sub: SUB,
+    typeNames: TYPE_NAMES,
+    ruleColumns: RULE_COLUMNS,
+    typeOverrides,
+    scopes,
+    quotaPicks,
+    perUnitDefaults,
+    // 指纹测试指定的「实际模型」：页面据此显示，宿主据此换用实际模型比对能力与价格。
+    actualModels,
+    groupPlans,
+    currentGroups: publicGroups,
+    routingData,
+    // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
+    previewGroups: previewGroups(visibleGroups),
+    modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
+    // ttft 只给路由策略用，页面不显示；不进 data.js，缓存才不会被
+    // 每次请求的一点点延迟变化弄脏。
+    rows: data.rows.map((r) => ({
+      ...r,
+      models: r.models.map((m) => {
+        const { ttft, ...rest } = m;
+        return rest;
+      }),
+    })),
+    logFile: LOG_FILE,
+  };
+
+  // data.js 不带 at：数据没变时内容完全一致，writeIfChanged 就不会反复擦磁盘。
+  const body = { ...payload };
+  delete body.at;
+  const bodyJson = JSON.stringify(body).replace(/</g, "\\u003c");
+  const hash = createHash("sha1").update(bodyJson).digest("hex").slice(0, 16);
+  const wroteData = await writeIfChanged(DATA_JS, "window.__IR_DATA__ = " + bodyJson + ";\n");
+  // 估算缓存跟数据同一轮写：内容没变时不写盘。
+  try { await writeEstimates(data.estimates); } catch (err) { log.warn("estimate cache failed", { msg: err?.message }); }
+  // 指纹历史页面文件：只在缺失或内容变化时写，页面打开标签页就能读到。
+  try { await publishFingerprints(); } catch (err) { log.warn("fingerprint publish failed", { msg: err?.message }); }
+  // 中间件：只有方案/池子/额度真的变了才重写。
+  // 必须在版本文件之前写完：版本文件是「这次刷新已完成」的信号，
+  // 页面和 boot 跳过都靠它判断，先写版本会让别人读到还没有 routing.mjs 的中间态。
+  let routingSaved = true;
+  if (routingData) {
+    try { await writeIfChanged(ROUTING_MJS, routingSource(routingData)); }
+    catch (err) { routingSaved = false; log.error("routing source failed", { msg: err?.message }); }
+  } else routingSaved = false;
+
+  // 数据与中间件都成功落盘后才记配置键；版本文件是完成信号，也必须先写完。
+  // 任何一步失败都不推进 key，config watcher 下一拍才会重试。
+  const versionExists = existsSync(VERSION_JS);
+  const prevHash = versionExists ? await currentHash() : "";
+  if (reason === "manual" || reason === "config" || wroteData || !versionExists || prevHash !== hash) {
+    await writeVersion({ hash, at: payload.at, rows: data.rows.length, ok: routingSaved, reason, ms: Date.now() - t0,
+      error: routingSaved ? undefined : "routing source write failed" });
+  }
+
+  try {
+    if (routingSaved) {
+      st.lastKey = key;
+      st.lastConfigKey = key;
+      await saveState(st);
+    }
+  } catch (err) { log.warn("state write failed", { msg: err?.message }); }
+
+  // 余额兜底：默认关闭。开启后只在 boot/manual 时问一次，
+  // 避免自动探测反过来触发 magpie 的全量额度刷新。
+  const probeEnabled = (stored.settings && stored.settings.balanceProbe === true) || stored.balanceProbe === true;
+  if (probeEnabled && (reason === "manual" || reason === "boot")) {
+    try {
+      const probedAt = st.probedAt || (st.probedAt = {});
+      const due = dueForProbe({ ix, rows: data.rows, probedAt });
+      if (due.length) {
+        if (await probeOnce(cfg, due, Date.now(), probedAt, log.info)) {
+          await saveState(st);
+        }
+      }
+    } catch (err) { log.error("probe failed", { msg: err?.message }); }
+  }
+
+  // 记下这次看到的 quota 指纹：下次 boot 只要它没变就继续跳过。
+  try { st.quotaSig = await quotaSigOf(cfg); await saveState(st); } catch {}
+
+  log.info("refresh", {
+    reason, rows: data.rows.length,
+    models: data.rows.reduce((s, r) => s + r.models.length, 0),
+    changed: wroteData, hash, ms: Date.now() - t0,
+  });
+  return payload;
+}
+
+// ---------------------------------------------------------------- 手动刷新 watcher
+function normPath(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+// 在 plugins.json 里找本插件的 options：本地安装按 spec 路径匹配；
+// npm 安装时 spec 是包名，退回按我们独有的 irRefreshAt 字段匹配。
+function ownOptions(pluginsJson) {
+  const list = pluginsJson && Array.isArray(pluginsJson.plugins) ? pluginsJson.plugins : [];
+  const mine = normPath(DIR);
+  let fallback = null;
+  for (const p of list) {
+    const o = p && p.options && typeof p.options === "object" ? p.options : null;
+    if (!o) continue;
+    if (normPath(p.spec) === mine) return o;
+    if (o.irRefreshAt != null && fallback === null) fallback = o;
+  }
+  return fallback;
+}
+
+// options.set 可能删除旧字段；Object.assign  alone 会留下陈旧值，导致
+// 配置指纹永远对不上。保留进程自己的 configDir，其余以最新文件为准。
+function applyOwnOptions(target, source, configDir) {
+  for (const key of Object.keys(target)) {
+    if (key !== "configDir" && !Object.prototype.hasOwnProperty.call(source, key)) delete target[key];
+  }
+  Object.assign(target, source);
+  target.configDir = configDir;
+}
+
+async function cleanTempFiles() {
+  const stale = Date.now() - TMP_MAX_AGE_MS;
+  for (const dir of [DIR, PAGE]) {
+    let names = [];
+    try { names = await readdir(dir); } catch { continue; }
+    for (const name of names) {
+      if (!name.endsWith(".tmp")) continue;
+      const f = join(dir, name);
+      try {
+        const s = await stat(f);
+        if (s.mtimeMs >= stale) continue;
+        await unlink(f);
+        log.info("removed stale temp", { path: f });
+      } catch {}
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 页面任务状态
+let jobsCache = null;
+let jobQueue = Promise.resolve();
+function updateJob(kind, patch) {
+  jobQueue = jobQueue.then(async () => {
+    if (!jobsCache) jobsCache = readJSON(JOBS) || {};
+    jobsCache[kind] = { ...(jobsCache[kind] || {}), ...patch, updatedAt: Date.now() };
+    await writeAtomic(JOBS, JSON.stringify(jobsCache, null, 1));
+    await writeIfChanged(JOBS_JS, "window.__IR_JOBS__ = " + JSON.stringify(jobsCache).replace(/</g, "\\u003c") + ";\n");
+  }).catch((err) => log.warn("job status failed", { msg: err?.message }));
+  return jobQueue;
+}
+
+let libraryBusy = false;
+async function manageModelLibrary(options, force, run) {
+  if (options.disableModelLibrary || libraryBusy) return;
+  libraryBusy = true;
+  let lastWrite = 0;
+  try {
+    const st = await loadState();
+    const progress = (p) => {
+      const now = Date.now();
+      if (p.phase === "downloading" && now - lastWrite < 180) return;
+      lastWrite = now;
+      void updateJob("library", p);
+    };
+    // known 是上次记录的模型库指纹：一致时只读文件头部就不再解析 400KB 正文。
+    const result = await ensureModelLibrary({ file: MODEL_LIBRARY, force, onProgress: progress, known: st.libraryMeta || null });
+    const meta = result.meta || (result.data ? { fetchedAt: result.data.fetchedAt, count: result.data.count } : null);
+    // 只有拿到完整指纹才记，避免写入 null 后快速路径永远不匹配、反复全量解析。
+    if (meta && meta.mtimeMs != null && meta.size != null) {
+      st.libraryMeta = { fetchedAt: meta.fetchedAt, count: meta.count, mtimeMs: meta.mtimeMs, size: meta.size };
+      await saveState(st);
+    }
+    await updateJob("library", result.error ? { phase: "error", error: result.error, hasCache: !!result.data }
+      : { phase: "ready", error: "", fetchedAt: meta?.fetchedAt || null, count: meta?.count || 0, downloaded: result.downloaded });
+    if (result.downloaded) await run("manual", { forceSave: true });
+  } finally { libraryBusy = false; }
+}
+
+let groupBusy = false;
+async function manageGroupCommit(options, run) {
+  const req = options?.irGroupCommit;
+  const token = num(req?.token) || 0;
+  if (!token) return;
+  const st = await loadState();
+  if (token <= (num(st.lastGroupCommit) || 0)) return;
+  if (groupBusy) return;
+  groupBusy = true;
+  await updateJob("groups", { phase: "saving", token, error: "" });
+  try {
+    const file = join(options.configDir, "providers.json");
+    const beforeText = await readFile(file, "utf8");
+    const before = JSON.parse(beforeText);
+    const plans = normalizeGroupPlans(req.plans);
+    const library = await readModelLibrary(MODEL_LIBRARY);
+    // 先用最近生成的行数据做精确 placed 匹配；保存动作随后会强制刷新。
+    const pluginProviders = (await readJSONFile(join(options.configDir, "plugin-providers.json"))) || [];
+    const data = await collect({ providersJson: before, pluginProviders,
+      quota: (await readJSONFile(join(options.configDir, "quotas.json"))) || {}, quotaHistory: {}, creditsDaily: {}, settings: {}, ix: { days: {}, all: {} },
+      typeOverrides: options.typeOverrides || {}, scopes: options.scopes || {}, quotaPicks: options.quotaPicks || {},
+      perUnitDefaults: perUnitDefaultsOf(options) });
+    enrichProviderMetadata(data.rows, pluginProviders);
+    const committed = commitGroupPlans(before, plans, st.groupSnapshots || {}, { rows: data.rows, currentGroups: before.groups || [], library });
+    const latest = await readFile(file, "utf8");
+    if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重新打开方案后再保存");
+    await mkdir(join(DIR, "backups"), { recursive: true });
+    await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
+    await writeAtomic(file, JSON.stringify(committed.providersJson, null, 2) + "\n");
+    st.groupSnapshots = committed.snapshots;
+    st.lastGroupCommit = token;
+    await saveState(st);
+    clearFileCache();
+    const count = Object.values(committed.snapshots).reduce((n, list) => n + list.length, 0);
+    await updateJob("groups", { phase: "done", token, count, error: "" });
+    await run("manual", { forceSave: true });
+  } catch (err) {
+    st.lastGroupCommit = token;
+    await saveState(st);
+    await updateJob("groups", { phase: "error", token, error: err?.message || String(err) });
+  } finally { groupBusy = false; }
+}
+
+let groupEditBusy = false;
+// 「当前 magpie 路由组」的批量编辑：只改选中的、未隐藏的组，写前备份并原子替换。
+const GROUP_EDIT_FIELDS = ["routing", "affinity", "context", "unlists"];
+async function manageGroupEdit(options, run) {
+  const req = options?.irGroupEdit;
+  const token = num(req?.token) || 0;
+  if (!token) return;
+  const st = await loadState();
+  if (token <= (num(st.lastGroupEdit) || 0)) return;
+  if (groupEditBusy) return;
+  groupEditBusy = true;
+  await updateJob("groupsEdit", { phase: "saving", token, error: "" });
+  try {
+    const file = join(options.configDir, "providers.json");
+    const beforeText = await readFile(file, "utf8");
+    const before = JSON.parse(beforeText);
+    const ids = new Set(Array.isArray(req.ids) ? req.ids.map(String) : []);
+    if (!ids.size) throw new Error("没有选中路由组");
+    const patch = req.patch && typeof req.patch === "object" ? req.patch : {};
+    let changed = 0;
+    for (const g of before.groups || []) {
+      if (g.hidden === true || !ids.has(String(g.id))) continue;
+      for (const field of GROUP_EDIT_FIELDS) {
+        if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
+        const value = patch[field];
+        if (field === "context") {
+          const n = num(value);
+          if (n == null || n < 0) continue;
+          g.context = Math.round(n);
+        } else if (field === "unlists") g.unlists = value !== false;
+        else if (typeof value === "string") {
+          if (!value.trim()) continue;
+          g[field] = value;
+        }
+      }
+      changed++;
+    }
+    if (!changed) throw new Error("选中的路由组都已隐藏或删除");
+    const latest = await readFile(file, "utf8");
+    if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
+    await mkdir(join(DIR, "backups"), { recursive: true });
+    await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
+    await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
+    st.lastGroupEdit = token;
+    await saveState(st);
+    clearFileCache();
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
+    await run("manual", { forceSave: true });
+  } catch (err) {
+    st.lastGroupEdit = token;
+    await saveState(st);
+    await updateJob("groupsEdit", { phase: "error", token, error: err?.message || String(err) });
+  } finally { groupEditBusy = false; }
+}
+
+// ---------------------------------------------------------------- 模型指纹
+// 指纹测试是页面上显式发起的动作：没点过「开始测试」就一个网络请求都不发，
+// 也不写 magpie 的任何文件。历史记录只留在插件目录里，最多 100 条。
+async function readFingerprints() {
+  const data = readJSON(FINGERPRINTS);
+  const records = data && Array.isArray(data.records) ? data.records : [];
+  return records.filter((r) => r && typeof r === "object");
+}
+async function publishFingerprints(force) {
+  const records = await readFingerprints();
+  const text = "window.__IR_FINGERPRINTS__ = " + JSON.stringify({ v: 1, records, limit: FP_HISTORY }).replace(/</g, "\\u003c") + ";\n";
+  if (!force && existsSync(FINGERPRINTS_JS)) {
+    try { if ((await readFile(FINGERPRINTS_JS, "utf8")) === text) return; } catch {}
+  }
+  await writeIfChanged(FINGERPRINTS_JS, text);
+}
+async function writeFingerprints(records) {
+  await writeAtomic(FINGERPRINTS, JSON.stringify({ v: 1, updatedAt: Date.now(), records: records.slice(0, FP_HISTORY) }));
+  await publishFingerprints(true);
+}
+
+let fpBusy = false;
+// 指纹历史的删除/清空：页面写一个动作 token，这里按 token 去重后执行。
+async function manageFingerprintAction(options) {
+  const req = options?.irFingerprintAction;
+  const token = num(req?.token) || 0;
+  if (!token) return;
+  const st = await loadState();
+  if (token <= (num(st.lastFpAction) || 0)) return;
+  st.lastFpAction = token;
+  await saveState(st);
+  try {
+    let records = await readFingerprints();
+    const before = records.length;
+    if (req.action === "clear") records = [];
+    else if (req.action === "delete") records = records.filter((r) => num(r.at) !== num(req.at));
+    if (records.length === before) return;
+    await writeFingerprints(records);
+    await updateJob("fingerprints", { phase: "done", count: records.length, updatedAt: Date.now() });
+  } catch (err) {
+    log.warn("fingerprint history action failed", { msg: err?.message });
+  }
+}
+
+async function manageFingerprint(options, run) {
+  const req = options?.irFingerprint;
+  const token = num(req?.token) || 0;
+  if (!token) return;
+  const st = await loadState();
+  if (token <= (num(st.lastFingerprint) || 0)) return;
+  if (fpBusy) return;
+  fpBusy = true;
+  st.lastFingerprint = token;
+  await saveState(st);
+  const modelId = String(req?.modelId || "").trim();
+  const providerId = String(req?.providerId || "").trim();
+  const account = req?.account ? String(req.account) : "";
+  const rounds = Math.max(1, Math.min(3, num(req?.rounds) || 1));
+  if (!providerId || !modelId) {
+    fpBusy = false;
+    await updateJob("fingerprint", { phase: "error", token, error: "请选择要测试的模型" });
+    return;
+  }
+  await updateJob("fingerprint", { phase: "running", token, error: "", round: 0, total: rounds, modelId, providerId, account, stage: "bank" });
+  try {
+    // 只有真的开始测试才加载 SDK 与参考库（首次会下载约 6.7MB 并缓存）。
+    const fp = await import("./lib/fingerprint.mjs");
+    const bank = await fp.loadFpDetector(FP_BANK);
+    await updateJob("fingerprint", { phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
+    let lastWrite = 0;
+    const result = await fp.runFingerprint({
+      url: String(options.fingerprintGateway || FP_GATEWAY),
+      model: providerId + "/" + modelId,
+      account,
+      rounds,
+      detector: bank.detector,
+      onProgress: (p) => {
+        const now = Date.now();
+        if (p.stage !== "round" || now - lastWrite < 250) return;
+        lastWrite = now;
+        void updateJob("fingerprint", { phase: "running", token, round: p.done || 0, total: rounds, decision: p.analysis || null, stage: "round" });
+      },
+    });
+    const record = fp.fingerprintRecord({ providerId, account, modelId, modelName: req.modelName, rounds, ...result, bankAt: bank.builtAt });
+    const history = await readFingerprints();
+    history.unshift(record);
+    await writeFingerprints(history);
+    await updateJob("fingerprint", { phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction });
+    // 测试本身消耗了额度：立刻重算一次，样本和续航马上跟上。
+    await run("manual", { forceSave: true });
+  } catch (err) {
+    const message = String(err?.message || err || "测试失败").slice(0, 400);
+    await updateJob("fingerprint", { phase: "error", token, error: message });
+  } finally { fpBusy = false; }
+}
+
+// ---------------------------------------------------------------- 插件
+export default function IntelligentRoutingPlugin(input, options) {
+  const cfg = input?.directory || input?.dir || defaultConfigDir();
+  const opts = { ...(options || {}), configDir: cfg };
+
+  let disposed = false;
+  let busy = false;
+  // 忙的时候被挡下的手动刷新。手动刷新是用户显式动作，丢了就等于「点刷新没反应」，
+  // 所以等这一轮结束再补跑一次；quota/config 的下一次文件变化会再触发。
+  let pendingManual = null;
+  const timers = [];
+
+  const run = async (reason, readOpts) => {
+    if (disposed) return;
+    // 固定本次刷新的配置快照；watcher 可以在刷新期间更新 opts，但不能
+    // 把「用旧配置算出的结果」误记成新配置已经完成。
+    const requestOptions = { ...opts };
+    const requestKey = routingKey(requestOptions);
+    if (busy) {
+      if (reason === "manual" && !pendingManual) pendingManual = readOpts || {};
+      // config watcher 每秒都会重试，不需要在这里补跑；否则它可能和
+      // 组提交紧随其后的 manual 刷新抢跑，读到提交前的 providers.json。
+      log.debug("refresh skipped (busy)", { reason });
+      return;
+    }
+    busy = true;
+    try {
+      const result = await refresh(requestOptions, reason, readOpts);
+      if (result && (await loadState()).lastConfigKey === requestKey) {
+        initialRefreshDone = true;
+        lastConfigKey = requestKey;
+      } else if (!result) {
+        // 失败时不推进 lastConfigKey；config watcher 下一拍会重试。
+        log.warn("refresh did not complete", { reason, key: requestKey });
+      }
+    }
+    catch (err) { log.error("refresh error", { reason, msg: err?.message }); }
+    finally {
+      busy = false;
+      const pending = pendingManual;
+      pendingManual = null;
+      if (pending && !disposed) void run("manual", pending);
+    }
+  };
+
+  // 等 magpie 起来后再干活，别挡它的启动
+  const manualPollMs = num(opts.manualPollMs) || MANUAL_POLL_MS;
+  let seenToken = num(opts.irRefreshAt) || 0;   // 已经处理过的手动刷新 token
+  let lastConfigKey = null;                    // 完整刷新成功后看到的配置指纹
+  let initialRefreshDone = false;
+  const configPollMs = CONFIG_POLL_MS;
+  // 宿主是短命的：options.set 之后新起的宿主也要能处理手动刷新。
+  // 先看 token 是否比上次处理过的新，是的话按 manual 算（这样即使数据没变，
+  // 也会写 data-version.js，页面才知道刷新完成）。
+  const boot = async () => {
+    if (disposed) return;
+    // 没有新的用户动作、缓存仍新鲜：直接返回。这条路径只读几个小文件，
+    // 不解析 usage / 模型库，也不重算 40 行 × 94 个模型。
+    if (await bootQuickSkip(opts)) {
+      // bootFresh 已验证 state.lastConfigKey 与当前配置一致；长命宿主
+      // 随后仍要靠 config watcher 发现 options.set，不能留在未初始化状态。
+      initialRefreshDone = true;
+      lastConfigKey = routingKey(opts);
+      return;
+    }
+    let manual = false;
+    try {
+      const st = await loadState();
+      const last = num(st.lastRefreshAt) || 0;
+      // 上一次都没算过（last=0）时按 boot 算；只有确实比上次新才当手动刷新
+      manual = last > 0 && (num(opts.irRefreshAt) || 0) > last;
+    } catch {}
+    await manageGroupCommit(opts, run);
+    await manageGroupEdit(opts, run);
+    await manageFingerprint(opts, run);
+    await manageFingerprintAction(opts);
+    const libraryToken = num(opts.irLibraryRefreshAt) || 0;
+    const stAfter = await loadState();
+    if (libraryToken > (num(stAfter.lastLibraryToken) || 0)) {
+      stAfter.lastLibraryToken = libraryToken;
+      await saveState(stAfter);
+      await manageModelLibrary(opts, true, run);
+    }
+    await run(manual ? "manual" : "boot");
+    await manageModelLibrary(opts, false, run);
+  };
+  const t0 = setTimeout(boot, 80);
+  if (t0.unref) t0.unref();
+  timers.push(t0);
+
+  // 手动刷新：页面把 irRefreshAt 写进 options；这里只 stat/读一个小文件。
+  // 如果 magpie 在 options.set 时就重启了宿主，boot 已经把 token 记下，这里不会重复刷新。
+  const watch = setInterval(async () => {
+    if (disposed) return;
+    try {
+      const cur = await readJSONFile(join(cfg, "plugins.json"));
+      const mine = ownOptions(cur);
+      if (!mine) return;
+      applyOwnOptions(opts, mine, cfg);   // 让设置项改完就生效，不必等宿主重启
+      await manageGroupCommit(opts, run);
+      await manageGroupEdit(opts, run);
+      await manageFingerprint(opts, run);
+      await manageFingerprintAction(opts);
+      const libraryToken = num(mine.irLibraryRefreshAt) || 0;
+      const jobState = await loadState();
+      if (libraryToken > (num(jobState.lastLibraryToken) || 0)) {
+        jobState.lastLibraryToken = libraryToken;
+        await saveState(jobState);
+        await manageModelLibrary(opts, true, run);
+      }
+      const token = num(mine.irRefreshAt) || 0;
+      if (token <= seenToken) return;
+      seenToken = token;
+      const st = await loadState();
+      if (token > (num(st.lastRefreshAt) || 0)) {
+        log.info("manual refresh requested", { token });
+        st.lastRefreshAt = token;
+        await saveState(st);
+        await run("manual", { forceSave: true });
+      }
+    } catch (err) { log.warn("manual watch failed", { msg: err?.message }); }
+  }, manualPollMs);
+  if (watch.unref) watch.unref();
+  timers.push(watch);
+
+  // 配置新鲜度：Magpie 的 options.set 不一定重启宿主，单独约每秒读一次
+  // plugins.json。首次完整刷新成功前不触发，避免与 boot/manual 重复。
+  const configWatch = setInterval(async () => {
+    if (disposed || !initialRefreshDone) return;
+    if (busy) {
+      // 配置可能在本轮刷新期间变化。重新读一次小文件并刷新 options，
+      // 让随后 manual watcher / 后台刷新至少用上新配置。
+      try {
+        const mine = ownOptions(await readJSONFile(join(cfg, "plugins.json")));
+        if (mine) applyOwnOptions(opts, mine, cfg);
+      } catch {}
+      return;
+    }
+    try {
+      const cur = await readJSONFile(join(cfg, "plugins.json"));
+      const mine = ownOptions(cur);
+      if (!mine) return;
+      const nextKey = routingKey(mine);
+      if (nextKey === lastConfigKey) return;
+      // 更新完整 options，但保留本进程的 configDir；它不参与配置指纹。
+      applyOwnOptions(opts, mine, cfg);
+      log.info("config refresh requested", { key: nextKey });
+      await run("config", { forceSave: true });
+    } catch (err) { log.warn("config watch failed", { msg: err?.message }); }
+  }, configPollMs);
+  if (configWatch.unref) configWatch.unref();
+  timers.push(configWatch);
+
+  // 额度新鲜度（0.5.1）：路由规则要按额度挑模型，额度晚 15 分钟就会选错。
+  // 这里每 15 秒只 stat 一下 quotas.json（magpie 每次刷新额度都会重写它），
+  // 指纹变了才真正重算一次；没变就是一个 stat 的成本。
+  let lastQuotaRun = 0;
+  const quotaWatch = setInterval(async () => {
+    if (disposed || busy) return;
+    try {
+      const st = await loadState();
+      const sig = await quotaSigOf(cfg);
+      if (!sig || sig === st.quotaSig) return;
+      if (Date.now() - lastQuotaRun < 3000) return;
+      lastQuotaRun = Date.now();
+      await run("quota");
+    } catch (err) { log.warn("quota watch failed", { msg: err?.message }); }
+  }, num(opts.quotaPollMs) || QUOTA_POLL_MS);
+  if (quotaWatch.unref) quotaWatch.unref();
+  timers.push(quotaWatch);
+
+  // 不再每 15 分钟无条件重算：页面和数据都只按显式信号更新。
+  // 配置变化 / 手动刷新 / quota 文件变化由上面的 watcher 各自触发。
+
+  // 清掉上次异常退出留下的临时文件
+  void cleanTempFiles();
+
+  return {
+    // 只留 dispose：config() / models() 会让 magpie 把这个插件当成声明供应商的
+    // 插件，插件卡片上就多出一个「供应商」标签，而 IR 只提供页面与路由中间件。
+    async dispose() {
+      disposed = true;
+      for (const t of timers) { clearTimeout(t); clearInterval(t); }
+      timers.length = 0;
+      try { await flushUsageIndex(USAGE_INDEX); } catch (err) { log.error("flush index failed", { msg: err?.message }); }
+      await jobQueue;
+      log.info("plugin disposed");
+      await log.flush();
+    },
+  };
+}

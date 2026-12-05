@@ -1,0 +1,28 @@
+# 运行时产物：宿主写的页面数据、缓存、日志与备份，都不进版本库
+# （它们包含本机账号名与额度，绝不能发布）
+page/data.js
+page/data-version.js
+page/jobs.js
+page/fingerprints.js
+routing.mjs
+.ir-state.json
+.intelligent-routing-state.json
+.ir-estimates.json
+.ir-fingerprints.json
+.ir-jobs.json
+.ir-fp-data.bin
+.ir-model-library.json
+.ir-usage-index.json
+.ir-log.txt
+.ir-log.txt.*
+backups/
+node_modules/
+
+# 研究与验收产物：截图、浏览器 profile、日志、临时脚本。
+# research/ 下只保留工具脚本与说明，其余一律不进版本库。
+research/*
+!research/*.mjs
+!research/*.md
+.dsh-vision-router/
+_magpie-plugins-doc.html
+%SystemDrive%/

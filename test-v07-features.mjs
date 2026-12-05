@@ -1,0 +1,262 @@
+// 0.7 需求的行为测试：额度 0 的口径、决策模型排除、近似档与估算缓存、
+// 隐藏/停用过滤、路由组批量编辑、指纹测试链路（全部离线，不碰 magpie）。
+import { createServer } from "node:http";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { collect, emptyIndex, APPROX_DEFAULT, ESTIMATE_TTL_DAYS, decisionModel, decisionProvider } from "./lib/endurance.mjs";
+import { fingerprintRecord, FP_TOP, FP_HISTORY, ROUND_SIZE } from "./lib/fingerprint.mjs";
+
+let pass = 0, fail = 0;
+function ok(name, value) { if (value) pass++; else { fail++; console.log("FAIL", name); } }
+function eq(name, got, want) {
+  const same = JSON.stringify(got) === JSON.stringify(want);
+  if (same) pass++; else { fail++; console.log("FAIL", name, "got", JSON.stringify(got), "want", JSON.stringify(want)); }
+}
+
+const NOW = Date.parse("2026-12-05T06:00:00Z");
+const TODAY = new Date(NOW).toISOString().slice(0, 10);
+
+// ---------- 1. 决策模型与近似档的常量口径 ----------
+eq("默认近似档是 3 万", APPROX_DEFAULT, 30000);
+eq("估算缓存有效期 30 天", ESTIMATE_TTL_DAYS, 30);
+ok("decide 供应商被认出", decisionProvider(null, { decide: true }));
+ok("decides 模型被认出", decisionModel({ id: "p" }, { decide: true }, { id: "jev-classifier", decides: true }));
+ok("jev- 前缀被认出", decisionModel({ id: "p" }, { decide: true }, { id: "jev-1.13-free" }));
+// jev / decision 这类模型本身就是 System One 的，供应商有没有打标记都不该被路由。
+ok("供应商没打标记时 jev 模型仍被排除", decisionModel({ id: "p" }, {}, { id: "jev-1.13-free" }) === true);
+// magpie 的 providers.json 把 decide 写成 decide 服务地址，不是 true。
+ok("decide 是地址时也算决策供应商", decisionProvider(null, { decide: "https://opencode.ai/zen/v1" }));
+ok("地址型决策供应商下的 jev 模型被排除", decisionModel(null, { decide: "https://opencode.ai/zen/v1" }, { id: "jev-1.13-free" }));
+ok("同一供应商下的正规模型不受影响", decisionModel(null, { decide: "https://opencode.ai/zen/v1" }, { id: "deepseek-v4.1-flash-free" }) === false);
+ok("没打标记的 jev 路由模型也排除", decisionModel({}, {}, { id: "typesafe/jev-router" }));
+ok("名字带 decision 的分类模型排除", decisionModel({ decide: true }, {}, { id: "intern-decision-4b", name: "intern-decision-4b" }));
+ok("Cloudflare 的 clef 分类模型排除", decisionModel({ decide: true }, {}, { id: "@cf/cloudflare/clef" }));
+ok("正规模型不被误伤", decisionModel({}, {}, { id: "models/gemini-4-hydrogen" }) === false);
+
+// ---------- 2. 行构建：0 额度、隐藏、决策模型、近似档、缓存 ----------
+const model = (id, over = {}) => ({ id, apiId: id, name: id.toUpperCase(), rate: 1, cost: { input: 1, output: 2 }, ...over });
+function ctxOf(over = {}) {
+  const ix = emptyIndex();
+  return {
+    nowMs: NOW,
+    providersJson: { providers: [{ id: "p", models: ["m", "m2"], decide: true }], groups: [] },
+    pluginProviders: [{
+      id: "p", name: "P", decide: true,
+      accounts: [{ accountId: "a" }],
+      models: [model("m"), model("m2", { decides: true }), model("hidden-one"), model("jev-classifier", { decides: true })],
+    }],
+    quota: { "p/a": { quota: { plan: "订阅", windows: [{ name: "通用", limit: 1000, amount: 1000, display: "已用 1000 / 1000 积分" }] } } },
+    quotaHistory: {}, creditsDaily: {}, settings: {}, ix, typeOverrides: {}, scopes: {}, quotaPicks: {}, perUnitDefaults: {},
+    ...over,
+  };
+}
+const rowOf = (data, key = "p|a") => data.rows.find((r) => r.key === key) || null;
+const modelOf = (row, id) => (row?.models || []).find((m) => m.id === id) || null;
+
+// 隐藏供应商：off / hidden 都不该出现。
+{
+  const data = collect(ctxOf({ providersJson: { providers: [{ id: "p", models: ["m"], off: true }], groups: [] } }));
+  eq("停用的供应商不出现在续航里", data.rows.length, 0);
+  const data2 = collect(ctxOf({ providersJson: { providers: [{ id: "p", models: ["m"], hidden: true }], groups: [] } }));
+  eq("隐藏的供应商不出现在续航里", data2.rows.length, 0);
+}
+
+{
+  const data = collect(ctxOf());
+  const row = rowOf(data);
+  ok("有行", !!row);
+  eq("决策模型不进续航行", (row?.models || []).map((m) => m.id), ["m"]);
+  ok("未启用的模型（不在 providers.json.models 里）不进续航行", !(row?.models || []).some((m) => m.id === "hidden-one"));
+  const m = modelOf(row, "m");
+  ok("无样本时走近似档", m && m.perUnitSource === "approx");
+  eq("近似档按 3 万 token / 额度", m && m.perUnit, APPROX_DEFAULT);
+  eq("近似档下 0 余额的续航是 0", m && m.totalTokens, 0);
+  eq("没有到期事件时到期续航仍为未知", m && m.expiringTokens, null);
+  eq("collect 报出默认近似档", data.approxDefault, APPROX_DEFAULT);
+}
+
+// 有样本时优先样本，不用近似档。
+{
+  const ix = emptyIndex();
+  ix.days[TODAY] = { "p|a|m": { in: 1000, out: 500, cr: 0, cw: 0, reqs: 40, hitReqs: 40, credits: 10, creditReqs: 40, ms: 0, ttft: 0, last: NOW } };
+  const data = collect(ctxOf({ ix }));
+  const m = modelOf(rowOf(data), "m");
+  ok("样本可用时不走近似档", m && m.perUnitSource !== "approx");
+  ok("样本换算率是正数", m && m.perUnit > 0);
+}
+
+// 估算缓存：样本没了也要能用上次算出来的换算率。
+{
+  const cache = { models: { "p|a|m": { perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - 86400_000 } } };
+  const m = modelOf(rowOf(collect(ctxOf({ estimateCache: cache }))), "m");
+  ok("缓存命中被认出", m && m.perUnitSource === "cached");
+  eq("缓存换算率被沿用", m && m.perUnit, 12345);
+  const stale = { models: { "p|a|m": { perUnit: 12345, rate: 1, at: NOW - (ESTIMATE_TTL_DAYS + 1) * 86400_000 } } };
+  const m2 = modelOf(rowOf(collect(ctxOf({ estimateCache: stale }))), "m");
+  ok("过期缓存不沿用", m2 && m2.perUnitSource !== "cached");
+  const rateMismatch = { models: { "p|a|m": { perUnit: 12345, rate: 99, at: NOW } } };
+  const m3 = modelOf(rowOf(collect(ctxOf({ estimateCache: rateMismatch }))), "m");
+  ok("倍率变了缓存不沿用", m3 && m3.perUnitSource !== "cached");
+}
+
+// 手动近似值优先于近似档；旧版偷偷写进去的 1 万不再当成手选。
+{
+  const m = modelOf(rowOf(collect(ctxOf({ perUnitDefaults: { "p|a": 500000 } }))), "m");
+  ok("手选近似值被采用", m && m.perUnit === 500000);
+  ok("手选近似值不标成样本", m && m.perUnitSource !== "measured");
+}
+
+// ---------- 3. 指纹记录与多轮合并（本地假网关，不出网） ----------
+eq("每轮并发 3 个请求", ROUND_SIZE, 3);
+eq("候选只留前 10", FP_TOP, 10);
+eq("历史只留 100 条", FP_HISTORY, 100);
+{
+  const rec = fingerprintRecord({ providerId: "p", account: "a", modelId: "m", rounds: 2, decision: "scored", prediction: "x", results: Array.from({ length: 14 }, (_, i) => ({ model: "m" + i })), samples: Array.from({ length: 20 }, () => ({ ok: true })) });
+  eq("记录裁到前 10 个候选", rec.results.length, FP_TOP);
+  eq("记录裁到 12 条样本", rec.samples.length, 12);
+  eq("记录带账号与模型", [rec.providerId, rec.account, rec.modelId, rec.rounds], ["p", "a", "m", 2]);
+  ok("记录有时间戳", Number.isFinite(rec.at));
+}
+
+// 假网关：每个请求回一段带数字的回答，验证并发、轮次与合并。
+{
+  let hits = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      hits++;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: "答案是 42 和 7，总共 49。" } }] }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
+  const { runFingerprint } = await import("./lib/fingerprint.mjs");
+  const calls = [];
+  const detector = {
+    analyze(outputs) {
+      calls.push(outputs.length);
+      return {
+        decision: "scored",
+        used_outputs: outputs.length,
+        results: [
+          { model: "deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", family: "deepseek", score: 0.8, probability: 0.8 },
+          { model: "other-model", display_name: "Other", family: "other", score: 0.2, probability: 0.2 },
+        ],
+      };
+    },
+  };
+  const out = await runFingerprint({ url, model: "p/m", account: "a", rounds: 2, detector });
+  eq("两轮各发 3 个请求", calls, [3, 3]);
+  eq("网关收到 6 次请求", hits, 6);
+  eq("合并后取第一名为预测", out.prediction, "deepseek-v4.1-flash");
+  eq("合并后候选按平均分排序", out.results.map((r) => r.model), ["deepseek-v4.1-flash", "other-model"]);
+  eq("合并记录轮次覆盖", out.results[0].rounds, 2);
+  ok("样本被记录", out.samples.length === 6 && out.samples.every((s) => s.ok));
+  eq("总轮次报回", out.rounds, 2);
+  server.close();
+}
+
+// ---------- 4. 宿主：批量编辑路由组、估算缓存落盘、指纹历史发布 ----------
+const SRC = dirname(fileURLToPath(import.meta.url));
+const WORK = mkdtempSync(join(tmpdir(), "ir-v07-"));
+const CFG = join(WORK, "cfg");
+mkdirSync(CFG);
+for (const f of ["host.js", "routing-core.mjs", "package.json"]) cpSync(join(SRC, f), join(WORK, f));
+for (const d of ["lib", "page"]) cpSync(join(SRC, d), join(WORK, d), { recursive: true });
+// 复制过来的 page/ 带着上一轮的产物（data.js / data-version.js / jobs.js）。
+// 留着它们，宿主会以为「这轮已经刷过了」直接跳过，测到的就是旧数据。
+for (const f of ["data.js", "data-version.js", "jobs.js", "fingerprints.js"]) {
+  const p = join(WORK, "page", f);
+  if (existsSync(p)) rmSync(p, { force: true });
+}
+const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(value, null, 2));
+write("providers.json", {
+  providers: [{ id: "p", models: ["m"] }],
+  groups: [
+    { id: "g1", name: "组一", routing: "IR/smart", placed: ["p/m"], members: [] },
+    { id: "g2", name: "组二", routing: "IR/smart", placed: [], members: [] },
+    { id: "g3", name: "隐藏组", hidden: true, routing: "IR/smart", placed: [], members: [] },
+  ],
+  groupOrder: ["g1", "g2", "g3"],
+});
+write("plugin-providers.json", [{ id: "p", name: "P", accounts: [{ accountId: "a" }], models: [{ id: "m", name: "M", rate: 1 }] }]);
+write("quotas.json", { "p/a": { quota: { plan: "订阅", windows: [{ name: "通用", limit: 1000, amount: 1000, display: "已用 1000 / 1000 积分" }] } } });
+write("quota-history.json", {});
+write("credits-daily.json", {});
+write("settings.json", {});
+// 两条真实样本：宿主刷新时才能算出换算率并落盘估算缓存。
+writeFileSync(join(CFG, "usage.jsonl"), [0, 1].map((i) => JSON.stringify({
+  provider: "p", providerAccount: "a", served: "m",
+  t: new Date(NOW - i * 60000).toISOString(),
+  in: 1200 + i, out: 300, cache_read: 0, cache_write: 0, ms: 900, ttft_ms: 400, credits: 1.5,
+}) + "\n").join(""), "utf8");
+let options = {
+  disableModelLibrary: true,
+  manualPollMs: 20,
+  slowMs: 100000,
+  irRefreshAt: 0,
+  schemes: [{ id: "builtin-endurance", name: "Smart", builtin: true, enabled: true, steps: [] }],
+  perUnitDefaults: { "p|a": 10000 },
+  settings: {},
+};
+function publish() {
+  const tmp = join(CFG, "plugins.tmp");
+  writeFileSync(tmp, JSON.stringify({ plugins: [{ spec: WORK, options }] }));
+  renameSync(tmp, join(CFG, "plugins.json"));
+}
+publish();
+const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href)).default({ directory: CFG }, options);
+async function waitFor(fn, name, ms = 8000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    let value = null;
+    try { value = fn(); } catch { value = null; }
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  fail++; console.log("FAIL 超时", name);
+  return null;
+}
+const dataOf = () => JSON.parse(readFileSync(join(WORK, "page", "data.js"), "utf8").replace(/^window\.__IR_DATA__\s*=\s*/, "").replace(/;\s*$/, ""));
+
+const data = await waitFor(() => (existsSync(join(WORK, "page", "data.js")) ? dataOf() : null), "首轮数据");
+// data.js 先落盘，估算缓存与指纹脚本随后写；等它们出现再断言，免得测到写盘顺序。
+await waitFor(() => (existsSync(join(WORK, "page", "fingerprints.js")) ? true : null), "指纹脚本");
+await waitFor(() => (existsSync(join(WORK, ".ir-estimates.json")) ? true : null), "估算缓存");
+ok("旧版 1 万的默认值被丢掉", data && !(data.perUnitDefaults || {})["p|a"]);
+ok("隐藏路由组不进页面数据", data && !(data.groups || []).some((g) => g.id === "g3"));
+ok("指纹历史脚本已发布", existsSync(join(WORK, "page", "fingerprints.js")));
+ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Object.keys(JSON.parse(readFileSync(join(WORK, ".ir-estimates.json"), "utf8")).models || {}).length > 0);
+
+// 批量编辑：一次改多个组的上下文窗口与路由方式。
+{
+  const token = Date.now();
+  options = { ...options, irGroupEdit: { token, ids: ["g1", "g2"], patch: { context: 128000, routing: "IR/cheap" } } };
+  publish();
+  await new Promise((r) => setTimeout(r, 1600));
+  const providers = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
+  const g1 = providers.groups.find((g) => g.id === "g1");
+  const g2 = providers.groups.find((g) => g.id === "g2");
+  const g3 = providers.groups.find((g) => g.id === "g3");
+  eq("批量编辑写入路由方式", g1?.routing, "IR/cheap");
+  eq("批量编辑写入上下文窗口", g1?.context, 128000);
+  eq("第二个组同样被改", g2?.context, 128000);
+  eq("隐藏组不在批量范围内", g3?.context, undefined);
+  ok("改前有备份", existsSync(join(WORK, "backups")) && readdirSync(join(WORK, "backups")).some((f) => f.startsWith("providers-")));
+  const done = await waitFor(() => {
+    const j = JSON.parse(readFileSync(join(WORK, "page", "jobs.js"), "utf8").replace(/^window\.__IR_JOBS__\s*=\s*/, "").replace(/;\s*$/, ""));
+    return j?.groupsEdit && j.groupsEdit.token === token ? j.groupsEdit : null;
+  }, "批量编辑任务回执");
+  ok("批量编辑有回执", !!done);
+  ok("回执报告改了两个组", done && done.count === 2 && done.phase === "done");
+}
+
+await plugin.dispose?.();
+rmSync(WORK, { recursive: true, force: true });
+
+console.log(`\n${pass} pass / ${fail} fail`);
+process.exit(fail ? 1 : 0);

@@ -1,0 +1,11 @@
+import fs from "node:fs";
+const out="research/ui-preview-groups";
+fs.mkdirSync(out,{recursive:true});
+for(const f of fs.readdirSync("page"))if(fs.statSync("page/"+f).isFile())fs.copyFileSync("page/"+f,out+"/"+f);
+let app=fs.readFileSync(out+"/app.js","utf8");
+app=app.replace('tab: store.get("tab", "endurance"),','tab: "groups",').replace("openPlans: new Set()",'openPlans: new Set(["gp-demo"])');
+fs.writeFileSync(out+"/app.js",app);
+const s=fs.readFileSync(out+"/data.js","utf8"),d=JSON.parse(s.slice(s.indexOf("=")+1).trim().slice(0,-1));
+d.groupPlans=[{id:"gp-demo",name:"按价格分档",mode:"price",useGroups:false,collapsed:true,modified:true,config:{routing:"IR/endurance",affinity:"turn",context:272000,levels:["low","high"],unlists:true},groups:[{id:"g1",name:"高价格模型",count:12},{id:"g2",name:"中价格模型",count:25},{id:"g3",name:"低价格模型",count:31},{id:"g4",name:"价格未知模型",count:23}]}];
+fs.writeFileSync(out+"/data.js","window.__IR_DATA__ = "+JSON.stringify(d)+";\n");
+console.log("preview ready");
