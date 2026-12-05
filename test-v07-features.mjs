@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collect, emptyIndex, APPROX_DEFAULT, ESTIMATE_TTL_DAYS, decisionModel, decisionProvider } from "./lib/endurance.mjs";
 import { fingerprintRecord, FP_TOP, FP_HISTORY, ROUND_SIZE } from "./lib/fingerprint.mjs";
+import { createModelIndex, modelMetrics } from "./lib/model-library.mjs";
 
 let pass = 0, fail = 0;
 function ok(name, value) { if (value) pass++; else { fail++; console.log("FAIL", name); } }
@@ -201,6 +202,7 @@ let options = {
   irRefreshAt: 0,
   schemes: [{ id: "builtin-endurance", name: "Smart", builtin: true, enabled: true, steps: [] }],
   perUnitDefaults: { "p|a": 10000 },
+  actualModels: { "p|a|m": { id: "m-actual", name: "M 实际", at: 1700000000000 } },
   settings: {},
 };
 function publish() {
@@ -230,6 +232,25 @@ await waitFor(() => (existsSync(join(WORK, ".ir-estimates.json")) ? true : null)
 ok("旧版 1 万的默认值被丢掉", data && !(data.perUnitDefaults || {})["p|a"]);
 ok("隐藏路由组不进页面数据", data && !(data.groups || []).some((g) => g.id === "g3"));
 ok("指纹历史脚本已发布", existsSync(join(WORK, "page", "fingerprints.js")));
+// 指定过实际模型的行，页面数据里要带着它，界面才能标出来。
+const actualModel = data && data.rows[0] && data.rows[0].models[0] && data.rows[0].models[0].actual;
+eq("实际模型带到了页面数据", actualModel && actualModel.id, "m-actual");
+// 指定了实际模型后，能力与价格要按实际模型去模型库比对，不是原 ID。
+const libFixture = {
+  updatedAt: "2026-01-01",
+  models: [
+    { id: "m", name: "M 原厂", prices: { usd: { cacheRead: 1 } }, abilityIndex: 10 },
+    { id: "m-actual", name: "M 实际", prices: { usd: { cacheRead: 9 } }, abilityIndex: 90 },
+  ],
+};
+const libIndex = createModelIndex(libFixture);
+eq("原 ID 按原厂价格", modelMetrics({ id: "m" }, libIndex.lookup({ id: "m" })).price, 1);
+const probeRow = { id: "m", name: "M" };
+const withActual = { ...probeRow, id: "m-actual", apiId: "m-actual", name: "M 实际" };
+const metricsActual = modelMetrics(withActual, libIndex.lookup(withActual));
+eq("实际模型换成它自己的价格", metricsActual.price, 9);
+eq("实际模型换成它自己的能力分（abilityIndex）", metricsActual.intelligence, 90);
+
 ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Object.keys(JSON.parse(readFileSync(join(WORK, ".ir-estimates.json"), "utf8")).models || {}).length > 0);
 
 // 批量编辑：一次改多个组的上下文窗口与路由方式。
