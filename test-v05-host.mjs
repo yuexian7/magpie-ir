@@ -38,7 +38,14 @@ let options = {
 function publish() {
   const tmp = join(CFG, "plugins.tmp");
   writeFileSync(tmp, JSON.stringify({ plugins: [{ spec: WORK, options }] }));
-  renameSync(tmp, join(CFG, "plugins.json"));
+  // Windows 上宿主进程可能正读着 plugins.json，重命名会短暂 EPERM，重试几次就好。
+  const dest = join(CFG, "plugins.json");
+  for (let i = 0; ; i++) {
+    try { renameSync(tmp, dest); return; } catch (e) {
+      if (i >= 40 || (e.code !== "EPERM" && e.code !== "EACCES" && e.code !== "EBUSY")) throw e;
+      const until = Date.now() + 25; while (Date.now() < until) {}
+    }
+  }
 }
 publish();
 const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href)).default({ directory: CFG }, options);
