@@ -1,6 +1,10 @@
 // 上游异常避让与关键词 / 错误消息检测的单元测试。
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { make, noteUsage, avoidUntil, markAvoid, modelAvoidUntil } from "./routing-core.mjs";
 import { makeGuard, findKeyword, responseText, hasToolCalls, errorText, isErrorReply, onAccount } from "./lib/upstream-guard.mjs";
+import { recentProviderAvoid } from "./host.js";
 
 let pass = 0, fail = 0;
 const eq = (n, g, w) => { const ok = JSON.stringify(g) === JSON.stringify(w); ok ? pass++ : (fail++, console.log("FAIL", n, "got", JSON.stringify(g), "want", JSON.stringify(w))); };
@@ -161,13 +165,29 @@ kg.onResponse({ choices: [{ message: { content: "模型不可见", tool_calls: [
 eq("工具调用仍挡住内容关键词 onHit", guardHits, []);
 eq("工具调用仍记录内容命中", kctx.state.irUpstreamHit, "模型不可见");
 
-// 400 不再只靠状态：错误包装里的用户关键词（例如「HTTP 400」）也要命中。
+// 两段关键词互不影响：错误包装里的用户关键词要在「错误关键词」里添加。
 const http400Hits = [];
-const h400 = makeGuard({ enabled: true, keywords: ["HTTP 400"], messageEnabled: true }, { onHit: (p, m, k) => http400Hits.push(k) });
+const h400 = makeGuard({ enabled: true, keywords: [], messageEnabled: true, messageKeywords: ["HTTP 400"] }, { onHit: (p, m, k) => http400Hits.push(k) });
 const h400ctx = { state: {}, provider: { id: "kuku", model: "gateway-deepseek-v4.1-flash-tencent" }, status: 200 };
 h400.onProvider({}, h400ctx);
 h400.onResponse({ error: { message: "百度库库 AI: 库库插件目前支持文本对话，尚不支持原生工具调用 (HTTP 400, api_error)", type: "api_error" } }, h400ctx);
 eq("错误包装里的用户关键词命中", http400Hits, ["http 400"]);
+
+// 内容关键词不再混进错误段：同一句错误包装里的词只放在内容关键词里时，
+// 错误段仍然会按“错误包装”命中（reason 落回 error），但不会得到内容关键词的分类；
+// 反过来错误关键词也不能让正常正文命中。
+const isoHits = [];
+const iso = makeGuard({ enabled: true, keywords: ["HTTP 400"], messageEnabled: true, messageKeywords: [] }, { onHit: (p, m, k) => isoHits.push(k) });
+const isoctx = { state: {}, provider: { id: "kuku", model: "m-iso" }, status: 200 };
+iso.onProvider({}, isoctx);
+iso.onResponse({ error: { message: "尚不支持原生工具调用 (HTTP 400, api_error)", type: "api_error" } }, isoctx);
+eq("内容关键词不渗入错误段", isoHits, ["error"]);
+const iso2Hits = [];
+const iso2 = makeGuard({ enabled: true, keywords: [], messageEnabled: true, messageKeywords: ["HTTP 400"] }, { onHit: (p, m, k) => iso2Hits.push(k) });
+const iso2ctx = { state: {}, provider: { id: "kuku", model: "m-iso2" }, status: 200 };
+iso2.onProvider({}, iso2ctx);
+iso2.onResponse({ choices: [{ message: { content: "响应正常，HTTP 400 这个词只是在聊天正文里" } }] }, iso2ctx);
+eq("错误关键词不会让正常正文命中", iso2Hits, []);
 eq("400 记录模型级避让", (() => { noteUsage({ provider: "kuku", model: "gateway-deepseek-v4.1-flash-tencent", status: 400 }); return modelAvoidUntil("kuku", "gateway-deepseek-v4.1-flash-tencent") > Date.now(); })(), true);
 eq("400 不误伤同供应商其它模型", modelAvoidUntil("kuku", "glm-5.4"), 0);
 eq("usage 的 snake_case err_type 也触发模型避让", (() => {
@@ -182,6 +202,45 @@ const lctx = { state: {}, provider: { id: "legacy", model: "m" }, status: 200 };
 legacy.onProvider({}, lctx);
 legacy.onResponse({ error: { message: "模型不可见" } }, lctx);
 eq("老配置自动开启错误包装检测", legacyHits, ["模型不可见"]);
+
+// ---- 硬错误（400/403/404/422）的避让 ----
+// magpie 只在 429/5xx 时自己换下一个候选；400 会直接把错误交给 agent 收场，
+// 插件拿不到改道入口。所以 400 出现一次就要让下一次请求不再先撞同一个模型。
+eq("400 的模型避让延长到 15 分钟", (() => {
+  const t = Date.now();
+  noteUsage({ provider: "hard", model: "m-hard", status: 400 });
+  const left = modelAvoidUntil("hard", "m-hard") - t;
+  return left > 14 * 60_000 && left <= 15 * 60_000;
+})(), true);
+eq("403 也算硬拒绝", (() => {
+  const t = Date.now();
+  noteUsage({ provider: "hard", model: "m-403", status: 403 });
+  return modelAvoidUntil("hard", "m-403") - t > 14 * 60_000;
+})(), true);
+eq("5xx 仍是 5 分钟窗口", (() => {
+  const t = Date.now();
+  noteUsage({ provider: "soft", model: "m-soft", status: 502 });
+  const left = modelAvoidUntil("soft", "m-soft") - t;
+  return left > 4 * 60_000 && left <= 5 * 60_000;
+})(), true);
+
+// 持久避让表（host.js 的 recentProviderAvoid）：420 一次进表、5xx 要两次。
+const NOW = Date.now();
+const tmp = mkdtempSync(join(tmpdir(), "ir-avoid-"));
+const usageFile = join(tmp, "usage.jsonl");
+const line = (o) => JSON.stringify(o) + "\n";
+writeFileSync(usageFile, [
+  line({ t: new Date(NOW - 6 * 60_000).toISOString(), provider: "atomcode", model: "Qwen4-35B-A3B", status: 400, err_type: "400" }),
+  line({ t: new Date(NOW - 5 * 60_000).toISOString(), provider: "freepi", model: "deepseek-v4.1-flash", status: 503 }),
+  line({ t: new Date(NOW - 5 * 60_000).toISOString(), provider: "flaky", model: "m1", status: 502 }),
+  line({ t: new Date(NOW - 4 * 60_000).toISOString(), provider: "flaky", model: "m1", status: 502 }),
+].join(""));
+const avoid = await recentProviderAvoid(usageFile, NOW);
+eq("单次 400 立即写进避让表", avoid["atomcode|Qwen4-35B-A3B"] > NOW, true);
+eq("单次 5xx 暂不避让", !avoid["freepi|deepseek-v4.1-flash"], true);
+eq("两次 5xx 才避让", avoid["flaky|m1"] > NOW, true);
+eq("避让表按 5 分钟粒度", (avoid["atomcode|Qwen4-35B-A3B"] || 0) % 300000 === 0, true);
+rmSync(tmp, { recursive: true, force: true });
 
 console.log("pass:", pass, "fail:", fail);
 process.exit(fail ? 1 : 0);

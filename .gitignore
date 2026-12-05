@@ -8,6 +8,7 @@ routing.mjs
 .ir-state.json
 .intelligent-routing-state.json
 .ir-estimates.json
+.ir-images.json
 .ir-fingerprints.json
 .ir-jobs.json
 .ir-fp-data.bin

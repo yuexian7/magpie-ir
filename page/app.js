@@ -107,6 +107,8 @@
     quotaPicks: store.get("quotaPicks", {}),
     // 每个账号「最快过期」显示哪一份额度（页面本地选择，无需写回宿主）
     expirePicks: store.get("expirePicks", {}),
+    // 上下文压缩要用的模型（页面本地选择，写成规则时才写回宿主）
+    compressModels: store.get("compressModels", []),
     // 账号级「每单位 token」近似值；宿主用它派生各模型当前值与倍率值。
     perUnitDefaults: store.get("perUnitDefaults", {}),
     typeOverrides: {},
@@ -122,7 +124,7 @@
     openPlans: new Set(),
     // 「当前 magpie 路由组」的多选与批量编辑草稿（页面本地，不写进配置）
     groupSelected: new Set(),
-    batchEdit: { routing: "", affinity: "", context: "", unlists: "" },
+    batchEdit: { routing: "", affinity: "", context: "", unlists: "", hidden: "", levels: "", match: "" },
     // 指纹测试：实际模型映射写进配置，历史记录由宿主下发
     actualModels: {},
     fingerprints: [],
@@ -452,10 +454,13 @@
     });
   }
 
-  function flushSave(loud) {
+  // reason 是这次真正在写的东西（"方案"、"设置"…）。后台自动保存不传，
+  // 所以改一个开关、切一次近似值不会突然冒出「正在保存」；只有点「保存」
+  // 这类显式动作才会先报「正在保存X…」再报结果，失败永远说话。
+  function flushSave(reason) {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-    // 任何一次写入都先给「正在保存」，写完再说结果；3 秒后自动消失。
-    toast("正在保存…");
+    const label = typeof reason === "string" ? reason.trim() : "";
+    if (label) toast("正在保存" + label + "…");
     const run = saveChain.catch(() => {}).then(async () => {
       // 快照必须发生在这一次 set 调用前，而不是第一次排队时；否则旧排队
       // 会把后来新增的方案、默认值或设置覆盖掉。
@@ -473,12 +478,12 @@
         } else {
           state.dirty = true;
         }
-        toast(state.dirty ? "已保存，更新仍在同步" : "已保存", "good");
+        if (label) toast(label + "已保存" + (state.dirty ? "，更新仍在同步" : ""), "good");
         return true;
       } catch (err) {
         note(err);
         state.dirty = true;
-        toast("保存失败", "bad");
+        toast("保存失败：改动还在页面上，稍后再试一次", "bad");
         return false;
       }
     });
@@ -731,7 +736,10 @@
     // 余额真的是 0 时续航就是 0；模型自己的专属额度不为 0 时按专属额度算，
     // 这条已经在 m.quotaLeft 里（recomputeScope 按适用额度重算过）。
     const per = shownPerUnit(r, m);
-    let tokens = finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
+    // 宿主的 totalTokens 按它自己的口径算（固定口径 / 样本 / 后台默认档）；
+    // 页面手选近似值时口径不同，必须用 quota × 页面折算值重算，不能沿用宿主值。
+    const hostBasis = fixedPerUnit(r, m) != null || samplePerUnit(m);
+    let tokens = hostBasis && finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
     if (tokens == null && quota != null && quota > 0 && per > 0) tokens = quota * per;
     if (quota === 0) return '<span class="mono">0 token</span>';
     if (tokens == null) return UNESTIMABLE_ENDURANCE;
@@ -883,34 +891,35 @@
     // 供应商改了「1 额度约耗 Tokens」后，续航 token 要跟着一起折算，
     // 不能还亮着宿主上一次按旧基线算出来的数。
     const per = shownPerUnit(r, m);
-    const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : m.expiringTokens;
+    const estimable = per > 0;
+    const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : (estimable ? m.expiringTokens : null);
     if (!finite(tokens) || tokens <= 0) return '<span class="expiry-empty">无</span>';
     const fe = m.expiringAt ? fmtExpiry(m.expiringAt) : null;
     return '<span class="expiry-event"><span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
       (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
   }
 
-  // 「账号剩余」下方的额度选择器：上方大字已经是总额，这里只写窗口名，
-  // 避免同一串数字出现两遍；这一份额度的明细放进 title / aria。
+  // 「账号剩余」选择框：按钮本身就是剩余额度（数字 + 单位），
+  // 不再上面一个大数字、下面再一个选择框把单位显示两遍；明细放进 title / aria。
   function quotaChip(r) {
     const cn = cnUnits();
-    const q = (r.quotas || []).find((x) => x.id === r.quotaPick) || null;
-    const unit = r.unit ? "（单位 " + r.unit + "）" : "";
+    const list = r.quotas || [];
+    const q = list.find((x) => x.id === r.quotaPick) || null;
+    if (!finite(r.totalLeft)) return "";
+    const unitText = String((q ? q.unit : "") || r.unit || "").trim();
     const manual = state.quotaPicks[r.key] ? " manual" : "";
-    if (!q) {
-      if (r.totalLeft == null) return "";
-      const text = "余额 " + fmtNum(r.totalLeft, cn) + (r.unit ? " " + r.unit : "");
-      return '<span class="qchip' + manual + '" title="' + esc("没有更细的额度明细，这里就是总剩余额度" + unit) + '">' + esc(text) + "</span>";
+    const numHtml = '<b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (unitText ? '<span class="amt-unit">' + esc(unitText) + "</span>" : "");
+    if (list.length < 2) {
+      // 没有可切换的明细就不装选择框：直接报数。
+      return '<span class="qchip static' + manual + '" title="' + esc("没有更细的额度明细，这里就是总剩余额度" + (r.unit ? "（单位 " + r.unit + "）" : "")) + '">' + numHtml + "</span>";
     }
-    const left = fmtNum(q.left, cn) + (q.unit || r.unit ? " " + (q.unit || r.unit) : "");
-    const detail = q.used != null && q.total != null
-      ? "已消耗 " + fmtNum(q.used, cn) + " / " + fmtNum(q.total, cn) + (q.unit || r.unit ? " " + (q.unit || r.unit) : "")
-      : "剩余 " + left;
-    const name = String(q.name || "额度");
-    // 芯片上只写货币单位，窗口名放进说明；「合计」「剩余」不是单位。
-    const chipUnit = String(q.unit || r.unit || "额度").trim() || "额度";
-    return '<button class="qchip on' + manual + '" type="button" data-quota="' + esc(r.key) + '" aria-label="' + esc("总剩余额度取自「" + name + "」，" + detail + "；点击可以换一份额度") + '" title="' +
-      esc("总剩余额度取自「" + name + "」：" + detail + unit + "。点击可以换一份额度") + '">' + esc(chipUnit) + "</button>";
+    const detail = q && q.used != null && q.total != null
+      ? "已消耗 " + fmtNum(q.used, cn) + " / " + fmtNum(q.total, cn)
+      : "剩余 " + fmtNum(q ? q.left : r.totalLeft, cn) + (unitText ? " " + unitText : "");
+    const name = String((q || list[0]).name || "额度");
+    return '<button class="qchip on' + manual + '" type="button" data-quota="' + esc(r.key) + '" aria-label="' +
+      esc("账号剩余 " + fmtNum(r.totalLeft, cn) + (unitText ? " " + unitText : "") + "，取自「" + name + "」：" + detail + "；点击可以换一份额度") + '" title="' +
+      esc("剩余取自「" + name + "」：" + detail + "。点击可以换一份额度") + '">' + numHtml + "</button>";
   }
 
   // 「请选择近似值」：样本算不出换算率时的选择框。点开是四档内置近似值。
@@ -918,36 +927,36 @@
     return '<button class="perunit-choice ask" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="为 ' + esc(r.providerName || r.providerId) + ' 选择 1 额度约耗 Tokens" title="样本不足，选一个近似值继续估算">' + esc(label || "请选择近似值") + "</button>";
   }
 
-  // 供应商行的「1 额度约耗 Tokens」：只在只有一个模型时给一个能读通的数，
-  // 其余情况整格留空——多个模型各有各的换算率，凑一个平均数没有意义（R5）。
+  // 供应商行的「1 额度约耗 Tokens」：
+  //   有样本估算数据        → 整格留空（模型行直接报估算值，不需要再选）；
+  //   计费方式/额度单位固定 → 整格留空（口径已定，没有可选的）；
+  //   用户选过近似值        → 选择框显示所选数值；
+  //   其余                  → 选择框显示「请选择近似值」。
+  // 选择框只放在供应商行：模型行按「近似值 × 倍率」折算，不各自再选一次。
   function perUnitControl(r) {
-    const models = r.models || [];
-    if (models.length !== 1) return "";
-    const m = models[0];
-    const fixed = fixedPerUnit(r, m);
-    if (fixed != null) {
-      return '<span class="perunit-choice subtle" title="计费方式或额度单位决定：1 额度固定按 1 token 计算">≈ 1<span class="pu-unit"> token</span></span>';
-    }
+    const models = (r.models || []).filter((m) => m.type !== "free");
+    if (!models.length) return "";
+    if (rowHasSample(r)) return "";
+    if (models.every((m) => fixedPerUnit(r, m) != null)) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
-      return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约耗 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改或恢复自动估算">' +
+      return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约耗 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
         "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token</span></button>';
     }
-    // 样本估出来的那一档直接报数；估不出来的留给模型行的选择框去问。
-    if (samplePerUnit(m)) {
-      return '<span class="perunit-choice subtle" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shownPerUnit(r, m), cnUnits())) + '<span class="pu-unit"> token</span></span>';
-    }
-    return "";
+    return perUnitChooser(r, "请选择近似值");
   }
 
   function provRow(r) {
     const open = state.open.has(r.key);
     const cn = cnUnits();
     // 数字和单位各自不可分割，只有换行点落在两者之间，不会把「墨点」拆开。
-    const total = finite(r.totalLeft)
-      ? '<span class="mono amount"><b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (r.unit ? '<span class="amt-unit">' + esc(r.unit) + "</span>" : "") + "</span>"
-      : hasQuotaData(r) ? UNESTIMABLE_ENDURANCE : INFINITE_ENDURANCE;
-    const quota = quotaChip(r);
+    // 账号剩余：有可切换的明细时就是一个选择框（数字 + 单位一体），
+    // 没有明细时直接报数；不再数字和选择框上下摆两遍。
+    const total = quotaChip(r) ||
+      (finite(r.totalLeft)
+        ? '<span class="mono amount"><b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (r.unit ? '<span class="amt-unit">' + esc(r.unit) + "</span>" : "") + "</span>"
+        : hasQuotaData(r) ? UNESTIMABLE_ENDURANCE : INFINITE_ENDURANCE);
+    const quota = null;
     const perUnit = perUnitControl(r);
     return (
       '<div class="row prow' + (open ? " open" : "") + '" data-row="' + esc(r.key) + '" role="row">' +
@@ -958,7 +967,7 @@
         "</button></div>" +
         cellNum(total, quota, "", "r", " balance", "total") +
         cellNum(providerExpiryCell(r), null, null, "l", " group-start", "expiry") +
-        '<div class="num" role="cell"></div>' +
+        '<div class="num group-start" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
         cellNum(perUnit || null, null, null, "l", " group-start", "perUnit") +
@@ -1006,8 +1015,8 @@
     if (!r || rowHasSample(r)) return null;
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) return chosen;
-    // 样本算不出来时的默认近似值；不写回配置，刷新后按新的样本重新判断。
-    return DEFAULT_PER_UNIT;
+    // 没样本也没手选就是估不出来：页面报「未知」，不再拿默认档冒充估算值。
+    return null;
   }
   function shownPerUnit(r, m) {
     if (!m || m.type === "free") return null;
@@ -1015,7 +1024,9 @@
     if (fixed != null) return fixed;
     const base = basePerUnit(r);
     if (base != null) return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
-    return usablePerUnit(m) ? perMix(m) : null;
+    // 只剩实测/共享/沿用的样本；宿主按默认近似档算出来的 perUnit 不算「能估算」，
+    // 页面一律报「未知」，等用户选近似值或攒到样本。
+    return samplePerUnit(m) ? perMix(m) : null;
   }
   function shownPerUnitTitle(r, m) {
     const fixed = fixedPerUnit(r, m);
@@ -1043,20 +1054,21 @@
     if (source === "inferred") return "按同行模型的倍率折算，不是实测值，带 * 标识";
     return "根据请求与额度样本实测";
   }
-  // 模型这一格：固定口径 → 样本（含沿用的估算）→ 手动近似值 → 请选择近似值。
+  // 模型这一格：固定口径 → 样本（含沿用的估算）→ 手选近似值 × 倍率 → 未知。
+  // 选择框不在模型行：供应商行选一次，整排按倍率折算，避免每行各选各的。
   function perCell(r, m) {
     if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
     const fixed = fixedPerUnit(r, m) != null;
     const chosen = Number(state.perUnitDefaults[r.key]);
     const hasChoice = finite(chosen) && chosen > 0;
-    if (!fixed && !samplePerUnit(m) && !hasChoice) return perUnitChooser(r, "请选择近似值");
+    if (!fixed && !samplePerUnit(m) && !hasChoice) return UNESTIMABLE_ENDURANCE;
     const shown = shownPerUnit(r, m);
-    if (!(shown > 0)) return perUnitChooser(r, "请选择近似值");
+    if (!(shown > 0)) return UNESTIMABLE_ENDURANCE;
     const num = '<span class="mono" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shown, cnUnits())) + "</span>";
     if (fixed) return num;
-    if (samplePerUnit(m) && m.perUnitSource !== "cached") return num;
-    // 折算值要带上基准模型，说明才说得清这个数字是从谁折出来的。
-    const source = m.perUnitSource === "cached" ? "cached" : hasChoice ? "manual" : "approx";
+    if (samplePerUnit(m) && m.perUnitSource === "measured") return num;
+    // 折算值要带上来源说明，星号提醒它不是实测。
+    const source = m.perUnitSource === "cached" ? "cached" : hasChoice && !samplePerUnit(m) ? "manual" : m.perUnitSource;
     return '<span class="perv">' + num + manualStar(manualSourceTitle(source)) + "</span>";
   }
   function perColumn(r, m) {
@@ -1103,7 +1115,7 @@
           '<span class="nm" title="' + esc(m.name) + '">' + esc(m.name) + "</span>" + freeTag + poorFlag + stale + actualTag +
         '</div><div class="id">' + esc(m.apiId || m.id) + "</div></div></div>" +
         total + cellNum(modelExpiryCell(r, m), null, null, "l", " group-start", "expiry") +
-        '<div class="num" role="cell">' + typeChip(r, m) + "</div>" +
+        '<div class="num group-start" role="cell">' + typeChip(r, m) + "</div>" +
         '<div class="num" role="cell">' + scopeChip(r, m) + "</div>" +
         cellNum(rateCell(m), null, null, "r") +
         perColumn(r, m) + cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
@@ -1335,7 +1347,7 @@
     touchConfig();
     applyQuota(r, qid);
     renderEndurance();
-    toast("额度已切换");
+    toast("总额度已切换");
   }
 
     // 局部重算只更新当前列；列移动时不再依赖 DOM 下标。
@@ -1359,7 +1371,7 @@
       pick: () => setQuota(r, q.id),
     }));
     items.push({ sep: true });
-    items.push({ label: "恢复自动判断", on: !state.quotaPicks[r.key], pick: () => setQuota(r, r.quotaAuto || null) });
+    items.push({ label: "恢复默认", on: !state.quotaPicks[r.key], pick: () => setQuota(r, r.quotaAuto || null) });
     openMenu(c, items);
   });
 
@@ -1375,6 +1387,8 @@
     recomputeScope(r, m);
     const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
     if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+    const sc = SCOPES.find((x) => x.id === scope);
+    toast(scope === "general" ? "适用额度已恢复通用" : "适用额度已改为" + (sc ? sc.name : scope));
   }
 
   // 按所选额度重算 quotaLeft 与剩余 token。
@@ -1466,7 +1480,7 @@
       const pool = cfg.scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
       if (pool.length) items.push({ label: "选择额度…", on: false, pick: () => windowMenu(liveAnchor(r, m), r, m, pool) });
     }
-    items.push({ label: "恢复默认（通用额度）", on: !cfg || cfg.scope === "general", pick: () => setScope(r, m, "general", null) });
+    items.push({ label: "恢复默认", on: !cfg || cfg.scope === "general", pick: () => setScope(r, m, "general", null) });
     return items;
   }
 
@@ -1500,11 +1514,11 @@
       // 计费方式同时影响免费标、每单位 token 和续航，必须整块重画。
       const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
       if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
-      toast("配置成功");
+      toast(t ? "计费方式已改为" + typeName(t) : "计费方式已恢复默认");
     };
     const items = TYPE_ORDER.map((t) => ({ label: typeName(t) + (t === m.typeAuto ? "（自动）" : ""), on: m.type === t, pick: () => pick(t) }));
     items.push({ sep: true });
-    items.push({ label: "恢复自动判断", on: !m.typeOverride, pick: () => pick(null) });
+    items.push({ label: "恢复默认", on: !m.typeOverride, pick: () => pick(null) });
     openMenu(chip, items);
   });
 
@@ -1538,25 +1552,9 @@
     applyManualPerUnit(r, n);
     touchConfig();
     renderEndurance();
-    toast("≈ " + fmtTok(n, cnUnits()) + " token / 额度已更新");
+    toast("近似值已设为 ≈ " + fmtTok(n, cnUnits()) + " token / 额度");
     return true;
   }
-  function clearPerUnit(key) {
-    const r = findRow(key);
-    if (!r) return;
-    state.perUnitDefaults = asMap(state.perUnitDefaults);
-    delete state.perUnitDefaults[r.key];
-    state.dirtyKeys.perUnitDefaults.add(r.key);
-    store.set("perUnitDefaults", state.perUnitDefaults);
-    touchConfig();
-    // 自动换算要按宿主重算后的样本重新估计：等配置落盘后只拉一次新版本。
-    void flushSave(false).then(() => pullData()).then((ok) => {
-      if (applyData()) renderEndurance();
-      if (!ok) toast("重新估算失败，仍显示当前数据");
-    }).catch(() => { renderEndurance(); toast("重新估算失败"); });
-    toast("已恢复自动换算，等待重新估算");
-  }
-
   document.addEventListener("click", (e) => {
     const picker = e.target.closest("[data-perunit-pick]");
     if (!picker) return;
@@ -1571,8 +1569,6 @@
     }));
     items.push({ sep: true });
     items.push({ custom: true, placeholder: "自定义 token 数", pick: (v) => choosePerUnit(r.key, v) });
-    items.push({ sep: true });
-    items.push({ label: "恢复自动估算（重新按样本计算）", pick: () => clearPerUnit(r.key) });
     openMenu(picker, items);
   });
 
@@ -1604,7 +1600,7 @@
     });
     items.push({ sep: true });
     items.push({
-      label: "恢复自动判断", pick: () => {
+      label: "恢复默认", pick: () => {
         state.expirePicks = asMap(state.expirePicks);
         delete state.expirePicks[r.key];
         store.set("expirePicks", state.expirePicks);
@@ -1663,7 +1659,7 @@
       if (ge && ge.phase === "done" && state.jobNotice !== get) {
         state.jobNotice = get;
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
-        state.batchEdit = { routing: "", affinity: "", context: "", unlists: "" };
+        state.batchEdit = { routing: "", affinity: "", context: "", unlists: "", hidden: "", levels: "", match: "" };
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
       }
@@ -1676,6 +1672,7 @@
       if (f && f.phase === "done" && state.jobNotice !== ft) {
         state.jobNotice = ft;
         state.fpBusy = false;
+        fpState.cancelling = false;
         toast(f.decision === "scored" || f.decision === "partial" ? "指纹测试完成" : "指纹测试完成，但没有可比的模型", f.decision === "unscorable" || f.decision === "not_model" ? "bad" : "good");
         state.fpOpen = null;
         void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
@@ -1683,18 +1680,63 @@
       if (f && f.phase === "error" && state.jobNotice !== ft) {
         state.jobNotice = ft;
         state.fpBusy = false;
+        fpState.cancelling = false;
         toast("指纹测试失败：" + (f.error || "未知错误"), "bad");
         if (state.tab === "fingerprint") renderFingerprint();
       }
+      if (f && f.phase === "cancelled" && state.jobNotice !== ft) {
+        state.jobNotice = ft;
+        state.fpBusy = false;
+        fpState.cancelling = false;
+        toast("已取消指纹测试");
+        if (state.tab === "fingerprint") renderFingerprint();
+      }
       if (f && f.phase === "running" && state.tab === "fingerprint") renderFingerprint();
+      // 参考库更新是真正的下载请求，进度和结果都要说清。
+      const fb = state.jobs?.fpbank, fbt = "fb" + (fb?.token || 0) + (fb?.phase || "");
+      if (fb && fb.phase === "done" && state.jobNotice !== fbt) {
+        state.jobNotice = fbt;
+        const when = fmtTime(fb.builtAt) || "";
+        toast(fb.changed ? "参考库已更新" + (when ? "（" + when + "）" : "") : "参考库已是最新" + (when ? "（" + when + "）" : ""), "good");
+        if (state.tab === "fingerprint") renderFingerprint();
+        void refresh(true);
+      }
+      if (fb && fb.phase === "error" && state.jobNotice !== fbt) {
+        state.jobNotice = fbt;
+        toast("参考库更新失败：" + (fb.error || "未知错误"), "bad");
+        if (state.tab === "fingerprint") renderFingerprint();
+      }
+      if (fb && fb.phase === "running" && state.tab === "fingerprint") renderFingerprint();
+      const cp = state.jobs?.compress, cpt = "cp" + (cp?.token || 0) + (cp?.phase || "");
+      if (cp && cp.phase === "done" && state.jobNotice !== cpt) {
+        state.jobNotice = cpt;
+        toast("压缩规则已写入 " + (cp.added || 0) + " 个路由组，撤掉 " + (cp.removed || 0) + " 条旧规则", cp.error ? "bad" : "good");
+        if (state.tab === "settings") renderSettings();
+      }
+      if (cp && cp.phase === "error" && state.jobNotice !== cpt) {
+        state.jobNotice = cpt;
+        toast("压缩规则写入失败：" + (cp.error || "未知错误"), "bad");
+        if (state.tab === "settings") renderSettings();
+      }
+      const im = state.jobs?.images, imt = "im" + (im?.token || 0) + (im?.phase || "");
+      if (im && im.phase === "done" && state.jobNotice !== imt) {
+        state.jobNotice = imt;
+        toast("图片识别完成：新增 " + (im.added || 0) + " 张，共 " + (im.total || 0) + " 张" + (im.failed ? "，失败 " + im.failed + " 张" : ""), im.failed ? "bad" : "good");
+        if (state.tab === "settings") renderSettings();
+      }
+      if (im && im.phase === "error" && state.jobNotice !== imt) {
+        state.jobNotice = imt;
+        toast("图片识别失败：" + (im.error || "未知错误"), "bad");
+        if (state.tab === "settings") renderSettings();
+      }
       const fa = state.jobs?.fingerprints, fat = "fa" + (fa?.updatedAt || 0);
       if (fa && fa.phase === "done" && state.jobNotice !== fat) {
         state.jobNotice = fat;
         void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
       }
     }
-    const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint;
-    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running";
+    const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
+    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.images?.phase === "running";
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
     if (active) jobPollTimer = setTimeout(pollJobs, 700);
   }
@@ -1876,9 +1918,9 @@
     state.schemePending.add(s.id);
     touchConfig();
     const revision = state.editRevision;
-    await flushSave(false);
+    await flushSave("方案");
     if (state.editRevision === revision) state.schemePending.delete(s.id);
-    renderRules(); toast(state.dirty ? "方案已保存，更新仍在同步" : "方案已保存");
+    renderRules();
   }
   $("#cards").addEventListener("click", async (e) => {
     const anchor = e.target.closest("button[data-column]");
@@ -1898,6 +1940,7 @@
         const cp = clone(s); cp.id = "s-" + Math.random().toString(36).slice(2, 10); cp.builtin = false; cp.slug = "";
         let n = 1; do { cp.name = s.name + " 副本" + (n > 1 ? " " + n : ""); n++; } while (state.schemes.some((x) => x.name === cp.name));
         cp.enabled = true; state.schemes.push(cp); state.unsavedSchemes.add(cp.id); state.openSchemes.add(cp.id); touchConfig(); renderRules();
+        toast("已复制为「" + cp.name + "」，改完点保存");
       } else if (a === "del" && !s.builtin) {
         const ok = await confirmAction({ title: "删除路由方案", body: "确定删除方案「" + s.name + "」吗？magpie 里正在使用这个方案的路由组会回到默认方式。", confirmLabel: "删除方案" });
         if (!ok) return;
@@ -1907,9 +1950,10 @@
         state.schemePending.delete(s.id);
         touchConfig();
         await flushSave(false); renderRules();
+        toast("已删除方案「" + s.name + "」");
       } else if (a === "preview") openRoutePreview(s);
       else if (a === "save") await saveScheme(s);
-      else if (a === "toggle") { s.enabled = s.enabled === false; markScheme(s); renderRules(); }
+      else if (a === "toggle") { s.enabled = s.enabled === false; markScheme(s); renderRules(); toast(s.enabled === false ? "方案已停用" : "方案已启用"); }
       else if (a === "addstep") { s.steps.push(newStep()); markScheme(s); state.openSchemes.add(s.id); renderRules(); }
       else if (a === "delstep" || a === "copystep") {
         const j = Number(act.closest("[data-step]").dataset.step);
@@ -2436,6 +2480,7 @@
     const name = nextSchemeName();
     const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, slug: name, steps: [newStep()] };
     state.schemes.push(s); state.unsavedSchemes.add(s.id); state.openSchemes.add(s.id); touchConfig(); renderRules();
+    toast("已新建方案「" + s.name + "」");
   });
 
   // ── 路由组批量方案 ──────────────────────────────────
@@ -2507,8 +2552,14 @@
   }
   function planOf(id){return state.groupPlans.find((p)=>p.id===id)||null;}
   // ── 当前 magpie 路由组：多选 + 批量编辑（R7）
-  const GROUP_ROUTING_CHOICES = () => [["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]]
-    .concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+  // magpie 自带 10 种路由方式（smart/order/rotate/usage/pace/weight/free/fast/cheap/drain）
+  // 加上插件自己的方案。以前只列了 5 种，用户找不到 weight/fast/cheap/drain。
+  const GROUP_ROUTING_CHOICES = () => [
+    ["smart","智能（magpie 默认）"],["order","按顺序"],["rotate","轮询"],["usage","用量优先"],
+    ["pace","周期续航"],["weight","按权重"],["free","免费优先"],["fast","最快优先"],
+    ["cheap","最便宜优先"],["drain","先用快过期的"],
+  ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+  const BATCH_FIELD_NAMES = { routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏", match:"匹配关键词", levels:"推理档位" };
   function affinityLabel(v) { return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : "自动"; }
   function renderCurrentGroups(box) {
     const groups = (state.data?.currentGroups || []).filter((g) => g.hidden !== true);
@@ -2541,6 +2592,9 @@
         '<label class="batch-field">会话保持' + select("affinity", b.affinity, [["session","整个会话"],["turn","单轮内"]], "不修改") + '</label>' +
         '<label class="batch-field">上下文窗口<input type="number" min="0" max="10000000" step="1000" data-batch="context" value="'+esc(b.context==null?"":b.context)+'" placeholder="不修改"></label>' +
         '<label class="batch-field">模型列表显示' + select("unlists", b.unlists, [["true","以路由组显示"],["false","展开为模型"]], "不修改") + '</label>' +
+        '<label class="batch-field">隐藏' + select("hidden", b.hidden, [["true","隐藏"],["false","显示"]], "不修改") + '</label>' +
+        '<label class="batch-field">推理档位<input type="text" data-batch="levels" value="'+esc(b.levels==null?"":b.levels)+'" placeholder="不修改，如 none,low,high" spellcheck="false"></label>' +
+        '<label class="batch-field">匹配关键词<input type="text" data-batch="match" value="'+esc(b.match==null?"":b.match)+'" placeholder="不修改，逗号分隔" spellcheck="false"></label>' +
         '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
         '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button>' +
       '</div>' +
@@ -2560,14 +2614,18 @@
     if (b.context !== "" && b.context != null && Number.isFinite(Number(b.context)) && Number(b.context) >= 0) patch.context = Math.round(Number(b.context));
     if (b.unlists === "true") patch.unlists = true;
     if (b.unlists === "false") patch.unlists = false;
+    if (b.hidden === "true") patch.hidden = true;
+    if (b.hidden === "false") patch.hidden = false;
+    if (String(b.levels || "").trim()) patch.levels = String(b.levels).split(",").map((x) => x.trim()).filter(Boolean);
+    if (String(b.match || "").trim()) patch.match = String(b.match).split(",").map((x) => x.trim()).filter(Boolean);
     if (!Object.keys(patch).length) { toast("还没有选择要修改的设置项"); return; }
-    const names = Object.keys(patch).map((k) => k === "routing" ? "路由方式" : k === "affinity" ? "会话保持" : k === "context" ? "上下文窗口" : "模型列表显示").join("、");
+    const names = Object.keys(patch).map((k) => BATCH_FIELD_NAMES[k] || k).join("、");
     const ok = await confirmAction({ title: "批量修改路由组", body: "把所选 " + ids.length + " 个路由组的" + names + "写入 magpie？写入前会自动备份 providers.json。", confirmLabel: "应用", focus: "cancel" });
     if (!ok) return;
     const token = Date.now();
     state.options = { ...state.options, irGroupEdit: { token, ids, patch } };
     state.jobs = { ...state.jobs, groupsEdit: { phase: "saving", token, error: "" } };
-    toast("正在保存…");
+    toast("正在把" + names + "写入 magpie 的路由组…");
     await flushSave(false);
     clearTimeout(jobPollTimer);
     pollJobs();
@@ -2623,9 +2681,13 @@
     if(a==="collapse"){if(state.openPlans.has(p.id))state.openPlans.delete(p.id);else state.openPlans.add(p.id);p.collapsed=!state.openPlans.has(p.id);savePlanDraft();renderGroups();}
     else if(a==="copy"){const cp=clone(p);cp.id="gp-"+Math.random().toString(36).slice(2,10);cp.name=p.name+" 副本";cp.groups=[];cp.modified=false;state.groupPlans.push(cp);state.openPlans.add(cp.id);savePlanDraft();renderGroups();}
     else if(a==="delete"){
-      const ok=await confirmAction({title:"删除路由组方案",body:"确定删除方案「"+p.name+"」吗？已写入 magpie 的路由组不会被撤销。",confirmLabel:"删除方案"});
+      const ok=await confirmAction({title:"删除路由组方案",body:"确定删除方案「"+p.name+"」吗？已写入 magpie 的路由组不会被撤销，这里只删掉插件里的草稿。",confirmLabel:"删除方案"});
       if(!ok)return;
-      state.groupPlans=state.groupPlans.filter((x)=>x.id!==p.id);await commitPlans();renderGroups();
+      state.groupPlans=state.groupPlans.filter((x)=>x.id!==p.id);
+      // 方案只是插件自己的草稿：删掉它不需要重写 providers.json，也不再等一轮完整刷新。
+      await flushSave(false);
+      renderGroups();
+      toast("已删除方案「"+p.name+"」","good");
     }
     else if(a==="save"){
       if(!p.name.trim()){toast("方案名称不能为空");return;}
@@ -2653,16 +2715,25 @@
   // 之后插件读能力与价格时按它去比对。历史记录最多保留 100 条。
   const fpState = {
     providerId: store.get("fp.provider", ""),
-    account: store.get("fp.account", ""),
     modelId: store.get("fp.model", ""),
     rounds: Number(store.get("fp.rounds", 1)) || 1,
     open: null,
     loading: false,
+    cancelling: false,
+  };
+  // 指纹按供应商选择：同一供应商的账号共用一套模型目录，选账号没有意义。
+  const fpProviderRows = (pid) => (state.data?.rows || []).filter((r) => r.providerId === pid);
+  const fpProviders = () => {
+    const seen = new Map();
+    for (const r of (state.data?.rows || [])) {
+      if (!seen.has(r.providerId)) seen.set(r.providerId, r.providerName || r.providerId);
+    }
+    return [...seen].map(([id, name]) => ({ id, name }));
   };
   const fpModels = () => {
-    const rows = state.data?.rows || [];
-    const row = rows.find((r) => r.key === fpState.providerId + "|" + fpState.account) || null;
-    return row ? (row.models || []) : [];
+    const models = new Map();
+    for (const r of fpProviderRows(fpState.providerId)) for (const m of (r.models || [])) if (!models.has(m.id)) models.set(m.id, m);
+    return [...models.values()];
   };
   async function loadFingerprints() {
     try {
@@ -2675,7 +2746,7 @@
   function fpActualKey(providerId, account, modelId) { return providerId + "|" + account + "|" + modelId; }
   function fpActualOf(providerId, account, modelId) {
     const host = asMap(state.options?.actualModels);
-    return host[fpActualKey(providerId, account, modelId)] || null;
+    return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || null;
   }
   async function fpSetActual(providerId, account, modelId, name, candidate) {
     const label = candidate?.display_name || candidate?.model || name;
@@ -2691,6 +2762,7 @@
     touchConfig();
     renderFingerprint();
     // 立刻按新的实际模型重读一次：能力、价格和样本都会跟着换。
+    toast("正在按实际模型重新读取…");
     await refresh(true);
     toast("已按实际模型重新读取", "good");
   }
@@ -2714,9 +2786,12 @@
   }
   async function fpStart() {
     if (state.fpBusy) return;
-    const row = (state.data?.rows || []).find((r) => r.key === fpState.providerId + "|" + fpState.account);
+    const rows = fpProviderRows(fpState.providerId);
     const model = fpModels().find((m) => m.id === fpState.modelId);
-    if (!row || !model) { toast("请先选择账号和模型"); return; }
+    if (!rows.length || !model) { toast("请先选择供应商和模型"); return; }
+    // 按供应商测试：不钉账号，magpie 在这个供应商的账号里自己挑一个。
+    // 指纹只回答「这个供应商的模型是什么」，账号不影响结论。
+    const row = rows[0];
     const ok = await confirmAction({
       title: "开始指纹测试",
       body: "将对 " + (row.providerName || row.providerId) + " 的「" + (model.name || model.id) + "」发 " + fpState.rounds + " 轮、每轮 3 个请求。测试会真实经过 magpie 并消耗额度。",
@@ -2725,7 +2800,8 @@
     });
     if (!ok) return;
     const token = Date.now();
-    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: row.account, modelId: model.id, modelName: model.name, rounds: fpState.rounds } };
+    fpState.cancelling = false;
+    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: "", modelId: model.id, modelName: model.name, rounds: fpState.rounds } };
     state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 0, total: fpState.rounds } };
     state.fpBusy = true;
     toast("正在发送指纹请求…");
@@ -2733,6 +2809,39 @@
     clearTimeout(jobPollTimer);
     pollJobs();
     renderFingerprint();
+  }
+  // 取消正在跑的测试：宿主那边正 await 着，所以只能把取消意图写进 options，
+  // 由它自己轮询 plugins.json 看到后中断本轮请求。
+  async function fpCancel() {
+    const job = state.jobs?.fingerprint || {};
+    if (job.phase !== "running" || !job.token) return;
+    // 立即把按钮切到「正在取消…」：宿主那边要等下一次轮询才看得到取消意图，
+    // 页面不能等它，否则点了没反应。
+    fpState.cancelling = true;
+    renderFingerprint();
+    state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: Number(job.token) } };
+    await flushSave(false);
+    toast("正在取消，已发出的请求会尽快中断…");
+    clearTimeout(jobPollTimer);
+    pollJobs();
+  }
+  // 手动更新参考库：下载到临时文件再替换，失败不动旧缓存。
+  async function fpBankRefresh() {
+    const job = state.jobs?.fpbank || {};
+    if (job.phase === "running") return;
+    const token = Date.now();
+    state.options = { ...state.options, irFpBankRefreshAt: token };
+    state.jobs = { ...state.jobs, fpbank: { phase: "running", token } };
+    await flushSave(false);
+    renderFingerprint();
+    toast("正在下载参考库…");
+    clearTimeout(jobPollTimer);
+    pollJobs();
+  }
+  function fpBankLabel() {
+    const b = state.data?.fpBank;
+    if (b && b.builtAt) return fmtTime(b.builtAt) || String(b.builtAt);
+    return "";
   }
   function renderFingerprint() {
     const box = $("#fingerprint");
@@ -2742,34 +2851,43 @@
       box.innerHTML = '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">等续航估算读出账号后，这里会列出已启用的模型。</span></div>';
       return;
     }
-    if (!rows.some((r) => r.key === fpState.providerId + "|" + fpState.account)) {
+    if (!fpProviders().some((p) => p.id === fpState.providerId)) {
       fpState.providerId = rows[0].providerId;
-      fpState.account = rows[0].account;
       fpState.modelId = (rows[0].models || [])[0]?.id || "";
     }
     const models = fpModels();
     if (models.length && !models.some((m) => m.id === fpState.modelId)) fpState.modelId = models[0].id;
     const job = state.jobs?.fingerprint || {};
-    const running = job.phase === "running";
+    const bankJob = state.jobs?.fpbank || {};
+    const bankBusy = bankJob.phase === "running";
+    const running = job.phase === "running" || fpState.cancelling;
     const records = state.fingerprints || [];
-    const accountOptions = rows.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === fpState.providerId + "|" + fpState.account ? " selected" : "") + '>' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '</option>').join("");
+    const providerOptions = fpProviders().map((p) => '<option value="' + esc(p.id) + '"' + (p.id === fpState.providerId ? " selected" : "") + '>' + esc(p.name) + '</option>').join("");
     const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
+    const jobModel = job.modelId ? rows.flatMap((r) => r.models || []).find((m) => m.id === job.modelId) : null;
+    const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
+    const jobLabel = (jobProviderName ? esc(jobProviderName) : "") + (jobModel ? " · " + esc(jobModel.name || jobModel.id) : (job.modelName ? " · " + esc(job.modelName) : ""));
     const progress = running
       ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span>' + (job.stage === "bank"
         ? "正在准备参考库：首次测试要先下载约 6.7 MB 的指纹数据，之后走本地缓存。"
-        : "正在测试：第 " + (Number(job.round) || 0) + " / " + (Number(job.total) || fpState.rounds) + " 轮" + (job.bankAt ? " · 参考库 " + esc(fmtTime(job.bankAt) || "") : "")) + '</div>'
+        : (fpState.cancelling ? "正在取消，等这一轮请求返回…" : "正在测试" + (jobLabel ? "：" + jobLabel : "") + " · 第 " + (Number(job.round) || 0) + " / " + (Number(job.total) || fpState.rounds) + " 轮") + (job.bankAt ? " · 参考库 " + esc(fmtTime(job.bankAt) || "") : "")) + '</div>'
+      : job.phase === "cancelled" ? '<div class="fp-progress"><span class="dim">上次测试已取消</span></div>'
       : job.phase === "error" ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + '</div>' : "";
     const latest = records[0] || null;
     const openRecord = fpState.open == null ? latest : records.find((r) => r.at === fpState.open) || null;
     box.innerHTML =
       '<section class="fp-card">' +
-        '<div class="fp-head"><h2>模型指纹</h2></div>' +
-        '<p class="setting-note">选一个已启用账号里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。</p>' +
+        '<div class="fp-head"><h2>模型指纹</h2>' +
+          '<div class="fp-head-side"><span class="fp-bank">参考库 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + '</span>' +
+          '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + '>' + (bankBusy ? "更新中…" : "更新参考库") + '</button></div>' +
+        '</div>' +
+        '<p class="setting-note">选一个已启用供应商里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。按供应商选择：同一供应商的账号共用一套模型目录，测哪个账号结论都一样。</p>' +
         '<div class="fp-controls">' +
-          '<label class="fp-field">账号<select id="fpAccount">' + accountOptions + '</select></label>' +
+          '<label class="fp-field">供应商<select id="fpProvider">' + providerOptions + '</select></label>' +
           '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
-          '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (running ? "测试中…" : "开始测试") + '</button>' +
+          '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
+          (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
         '</div>' + progress +
       '</section>' +
       (openRecord ? fpResultCard(openRecord)
@@ -2816,13 +2934,11 @@
       '</section>';
   }
   $("#fingerprint").addEventListener("change", (e) => {
-    const acc = e.target.closest("#fpAccount");
-    if (acc) {
-      const [pid, ...rest] = acc.value.split("|");
-      fpState.providerId = pid;
-      fpState.account = rest.join("|");
+    const prov = e.target.closest("#fpProvider");
+    if (prov) {
+      fpState.providerId = prov.value;
       fpState.modelId = fpModels()[0]?.id || "";
-      store.set("fp.provider", pid); store.set("fp.account", fpState.account); store.set("fp.model", fpState.modelId);
+      store.set("fp.provider", fpState.providerId); store.set("fp.model", fpState.modelId);
       renderFingerprint();
       return;
     }
@@ -2833,6 +2949,8 @@
   });
   $("#fingerprint").addEventListener("click", async (e) => {
     if (e.target.closest("#fpStart")) { fpStart(); return; }
+    if (e.target.closest("#fpCancel")) { fpCancel(); return; }
+    if (e.target.closest("[data-fp-bank]")) { fpBankRefresh(); return; }
     const actual = e.target.closest("[data-fp-actual]");
     if (actual) {
       const [at, index] = actual.dataset.fpActual.split("|");
@@ -2861,6 +2979,7 @@
       state.options = { ...state.options, irFingerprintAction: { token: Date.now(), action: "delete", at: Number(del.dataset.fpDel) } };
       touchConfig();
       renderFingerprint();
+      toast("已删除这条指纹记录");
       return;
     }
     const clearAll = e.target.closest("[data-fp-clear]");
@@ -2871,12 +2990,39 @@
       state.options = { ...state.options, irFingerprintAction: { token: Date.now(), action: "clear" } };
       touchConfig();
       renderFingerprint();
+      toast("已清空指纹记录");
     }
   });
 
   // ── 设置 ────────────────────────────────────────────
   function renderSettings() {
     const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
+    // 上下文压缩模型：按速度从快到慢列出来；勾选后按续航从高到低使用。
+    const compressOn = state.settings.compressOn === true;
+    const compressBusy = state.jobs?.compress?.phase === "running";
+    const compressPicked = new Set(Array.isArray(state.compressModels) ? state.compressModels : []);
+    const allModels = [];
+    for (const r of (state.data?.rows || [])) for (const m of (r.models || [])) allModels.push({ r, m, key: r.providerId + "|" + r.account + "|" + m.id });
+    const speedOf = (x) => (Number.isFinite(x.m.ttft) && x.m.ttft > 0 ? x.m.ttft : Infinity);
+    const enduranceOf = (x) => (Number.isFinite(x.m.totalTokens) && x.m.totalTokens > 0 ? x.m.totalTokens : 0);
+    const list = allModels.slice().sort((a, b) => speedOf(a) - speedOf(b));
+    const compressRows = list.map((x) => {
+      const speed = Number.isFinite(x.m.ttft) && x.m.ttft > 0 ? Math.round(x.m.ttft) + " ms" : "—";
+      return '<label class="compress-row"><input type="checkbox" data-compress="' + esc(x.key) + '"' + (compressPicked.has(x.key) ? " checked" : "") + ' aria-label="把 ' + esc(x.m.name || x.m.id) + ' 用于上下文压缩">' +
+        '<span class="who">' + esc(x.r.providerName || x.r.providerId) + (x.r.account ? '<span class="dim"> · ' + esc(x.r.account) + "</span>" : "") + '</span>' +
+        '<span class="mono myc">' + esc(x.m.name || x.m.id) + '</span>' +
+        '<span class="dim">剩余 ' + esc(finite(x.r.totalLeft) ? fmtNum(x.r.totalLeft, cnUnits()) + (x.r.unit ? " " + x.r.unit : "") : "—") + '</span>' +
+        '<span class="dim">续航 ' + modelEndurance(x.r, x.m) + '</span>' +
+        '<span class="dim num-sp">' + speed + '</span></label>';
+    }).join("");
+    const pickList = list.filter((x) => compressPicked.has(x.key)).sort((a, b) => enduranceOf(b) - enduranceOf(a));
+    const compressOrder = pickList.length ? "使用顺序：" + pickList.map((x) => esc(x.m.name || x.m.id)).join(" → ") : "";
+    // 图片重复发送：只列有「看图」能力的模型？这里列出全部，让用户自己选。
+    const imgOn = state.settings.imageRewrite === true;
+    const imgModel = String(state.settings.imageDescModel || "");
+    const imgModelOptions = list.map((x) => '<option value="' + esc(x.r.providerId + "/" + x.m.id) + '"' + (imgModel === x.r.providerId + "/" + x.m.id ? " selected" : "") + '>' + esc(x.r.providerName || x.r.providerId) + " · " + esc(x.m.name || x.m.id) + "</option>").join("");
+    const imgBusy = state.jobs?.images?.phase === "running";
+    const imgCount = Number(state.data?.imageCount) || 0;
     // 九行平铺在大屏上右侧全空，读不出分组。拆成三张卡片：显示、数据、写入（R18）。
     const groups=[
       {t:"显示",rows:[
@@ -2920,30 +3066,68 @@
       '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
       '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
-      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效。")+'</p></div></section>'+
+      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效；不影响下面的上游错误处理。")+'</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上游错误（message）处理</h2><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
-      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。内容关键词也会同时匹配错误消息；命中的模型会排到队尾，并计入下一次请求的避让。</p>'+
+      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于错误包装，和上一张卡的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的避让。400/403/404/422 是硬拒绝：出现一次就避让 15 分钟，下次请求不再先撞同一个模型。</p>'+
       '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>';
+      '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。magpie 自己也只在 429/5xx 时换下一个候选，400 会把上游原文直接交给 agent。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>'+
+      '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
+      '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）会先用这里勾选的模型：按续航从高到低尝试，全部失败再回到请求自己的模型。路由组里已经有 magpie 或第三方插件的压缩规则时不动它们。这一项对所有请求生效，不看是否用的本插件路由规则。</p>'+
+      '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+
+      '<div class="set-actions"><span class="dim">'+(compressOrder||"还没勾选模型")+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?"写入中…":"写入路由组压缩规则")+'</button></div>'+
+      '<p class="setting-note">写入前会备份 providers.json，只给还没有压缩规则的路由组加一条 compact 规则；关掉开关后再点一次写入，会撤掉插件加过的规则。</p></div></section>'+
+      '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageRewrite" aria-label="图片重复发送"></button></div>'+
+      '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一张图片只识别一次：识别结果存成文字，之后每个请求里这张图都换成这段文字，不再重复上传。识别只在新图片第一次出现时调用一次。</p>'+
+      '<div class="set-row"><div class="lbl"><b>识别模型</b><span>需要支持看图的模型</span></div><select data-image-model>'+(imgModelOptions||'<option value="">没有可选模型</option>')+'</select></div>'+
+      '<div class="set-actions"><span class="dim">已识别 '+imgCount+' 张图片</span><button class="btn" type="button" data-img-scan'+(imgBusy?" disabled":"")+'>'+(imgBusy?"识别中…":"识别最近请求里的图片")+'</button></div>'+
+      '<p class="setting-note">识别会把图片发给上面选的模型一次；不想让图片离开原模型时不要开启。开启后下一次刷新（或点右上角刷新）开始替换请求里的图片。</p></div></section>';
   }
   $("#settings").addEventListener("click",async(e)=>{
     if(e.target.closest("[data-library-refresh]")){
       const token=Date.now();state.options={...state.options,irLibraryRefreshAt:token};
       state.jobs={...state.jobs,library:{phase:"downloading",receivedBytes:0,totalBytes:null}};
-      await flushSave(false);renderSettings();clearTimeout(jobPollTimer);pollJobs();return;
+      await flushSave(false);renderSettings();toast("正在更新模型库…");clearTimeout(jobPollTimer);pollJobs();return;
     }
     if(e.target.closest("[data-keyword-add]")){
       const input=$("#newKeyword"),value=String(input.value||"").trim();if(!value)return;
       const cur=Array.isArray(state.settings.upstreamKeywords)?state.settings.upstreamKeywords:["API不可调用"];
       if(!cur.includes(value))state.settings={...state.settings,upstreamKeywords:cur.concat(value)};
-      touchConfig();renderSettings();return;
+      touchConfig();renderSettings();toast("已添加关键词「"+value+"」");return;
+    }
+    if(e.target.closest("[data-compress-apply]")){
+      const picked=Array.isArray(state.compressModels)?state.compressModels.slice():[];
+      const on=state.settings.compressOn===true;
+      const rows=state.data?.rows||[];
+      const endurance=(key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&x.account===acct);const m=r?(r.models||[]).find((x)=>x.id===mid):null;return m&&Number.isFinite(m.totalTokens)?m.totalTokens:0;};
+      const models=picked.slice().sort((a,b)=>endurance(b)-endurance(a)).map((key)=>{const [pid,acct,mid]=String(key).split("|");return pid+"/"+mid;});
+      if(on&&!models.length){toast("先勾选至少一个压缩模型");return;}
+      const ok=await confirmAction({title:"写入压缩规则",body:on?"给还没有压缩规则的路由组写入 "+models.length+" 个压缩模型？写入前会自动备份 providers.json。"
+
+:("撤掉插件给路由组写过的压缩规则？写入前会自动备份 providers.json。"),confirmLabel:on?"写入":"撤销",focus:"cancel"});
+      if(!ok)return;
+      const token=Date.now();
+      state.options={...state.options,irCompressRule:{token,enabled:on,models}};
+      state.jobs={...state.jobs,compress:{phase:"running",token}};
+      await flushSave(false);
+      toast(on?"正在把压缩规则写入路由组…":"正在撤掉插件写过的压缩规则…");
+      clearTimeout(jobPollTimer);pollJobs();renderSettings();return;
+    }
+    if(e.target.closest("[data-img-scan]")){
+      const model=String(state.settings.imageDescModel||"").trim();
+      if(!model){toast("先选一个识别模型");return;}
+      const token=Date.now();
+      state.options={...state.options,irImageScan:{token,model}};
+      state.jobs={...state.jobs,images:{phase:"running",token}};
+      await flushSave(false);
+      toast("正在识别最近请求里的图片…");
+      clearTimeout(jobPollTimer);pollJobs();renderSettings();return;
     }
     if(e.target.closest("[data-message-keyword-add]")){
       const input=$("#newMessageKeyword"),value=String(input.value||"").trim();if(!value)return;
       const cur=Array.isArray(state.settings.messageKeywords)?state.settings.messageKeywords:[];
       if(!cur.includes(value))state.settings={...state.settings,messageKeywords:cur.concat(value)};
-      touchConfig();renderSettings();return;
+      touchConfig();renderSettings();toast("已添加错误关键词「"+value+"」");return;
     }
     const msgDel=e.target.closest("[data-message-keyword-del]");
     if(msgDel){
@@ -2951,14 +3135,14 @@
       const word=cur[Number(msgDel.dataset.messageKeywordDel)];
       const ok=await confirmAction({title:"删除错误关键词",body:"确定删除「"+(word||"")+"」吗？",confirmLabel:"删除"});
       if(!ok)return;
-      cur.splice(Number(msgDel.dataset.messageKeywordDel),1);state.settings={...state.settings,messageKeywords:cur};touchConfig();renderSettings();return;}
+      cur.splice(Number(msgDel.dataset.messageKeywordDel),1);state.settings={...state.settings,messageKeywords:cur};touchConfig();renderSettings();toast("已删除错误关键词「"+(word||"")+"」");return;}
     const del=e.target.closest("[data-keyword-del]");
     if(del){
       const cur=Array.isArray(state.settings.upstreamKeywords)?state.settings.upstreamKeywords:["API不可调用"];
       const word=cur[Number(del.dataset.keywordDel)];
       const ok=await confirmAction({title:"删除关键词",body:"确定删除「"+(word||"")+"」吗？",confirmLabel:"删除"});
       if(!ok)return;
-      cur.splice(Number(del.dataset.keywordDel),1);state.settings={...state.settings,upstreamKeywords:cur};touchConfig();renderSettings();return;}
+      cur.splice(Number(del.dataset.keywordDel),1);state.settings={...state.settings,upstreamKeywords:cur};touchConfig();renderSettings();toast("已删除关键词「"+(word||"")+"」");return;}
     const b=e.target.closest('button[data-set]');if(!b)return;
     const k=b.dataset.set;
     if(k==="messageGuard"){
@@ -2970,9 +3154,22 @@
     }
     b.classList.toggle("on", state.settings[k]===true);touchConfig();
     if(k==="hideEmpty")renderEndurance();
-    if(k==="upstreamGuard"||k==="messageGuard")renderSettings();
+    if(k==="upstreamGuard"||k==="messageGuard"||k==="compressOn"||k==="imageRewrite")renderSettings();
+    const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额兜底探测",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageRewrite:"图片重复发送"};
+    const on=state.settings[k]===true;
+    toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
   });
   $("#settings").addEventListener("change",(e)=>{
+    const pick=e.target.closest("[data-compress]");
+    if(pick){
+      const key=pick.dataset.compress;
+      const cur=Array.isArray(state.compressModels)?state.compressModels.slice():[];
+      const i=cur.indexOf(key);
+      if(pick.checked&&i<0)cur.push(key);else if(!pick.checked&&i>=0)cur.splice(i,1);
+      state.compressModels=cur;store.set("compressModels",cur);touchConfig();renderSettings();return;
+    }
+    const imgSel=e.target.closest("[data-image-model]");
+    if(imgSel){state.settings={...state.settings,imageDescModel:imgSel.value};touchConfig();return;}
     const inp=e.target.closest("input[data-set]");if(!inp)return;
     const k=inp.dataset.set;let v=Number(inp.value);const min=Number(inp.min),max=Number(inp.max);
     if(!isFinite(v))v=min;v=Math.min(max,Math.max(min,Math.round(v)));inp.value=v;
@@ -3002,14 +3199,14 @@
     try {
       if (manual) {
         state.refreshAt = Date.now();
+        // 读数据不弹「正在保存」：转的是右上角那个按钮，失败才说话。
         await flushSave(false);
-        toast("正在读取 magpie 的数据…");
         const v = await waitForVersion(state.refreshAt, 30000);
         if (v) {
           state.version = v.hash;
           await loadData(true);
           if (applyData()) renderAll();
-          toast(v.ok ? "已读取最新数据" : "刷新失败，仍显示上次的数据", v.ok ? "good" : "bad");
+          if (!v.ok) toast("刷新失败，仍显示上次的数据", "bad");
         } else {
           toast("刷新超时：宿主没有响应，稍后再试", "bad");
         }

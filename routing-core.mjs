@@ -51,7 +51,10 @@ export function noteUsage(row) {
   var err = String(row.errType || row.errorType || row.err_type || row.error_type || row.kind || "").toLowerCase();
   var failed = st === 0 || st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|rate|quota/.test(err);
   var model = row.served || row.model || "";
-  if (failed && model) markModelAvoid(row.provider, model, 300000);
+  // 400/403/404/422 是上游对这个模型的硬拒绝：5 分钟就让它回到队首，
+  // 下一条请求会再撞一次同样的错误。惰性错误（429/5xx/网络）仍按 5 分钟。
+  var hard = st === 400 || st === 403 || st === 404 || st === 422;
+  if (failed && model) markModelAvoid(row.provider, model, hard ? 900000 : 300000);
   if (st === 429) { markAvoid(row.provider, 300000); return; }
   if (st === 0 || st >= 500) { markAvoid(row.provider, 120000); return; }
 }

@@ -195,7 +195,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .pname .acct { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 8px 12px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num > * { max-width: 100%; min-width: 0; }
-.num .chip, .num .scope { padding-inline: 4px; }
+.num .chip, .num .scope { padding-inline: 4px; text-align: left; justify-content: flex-start; }
+.scope, .chip, .qchip, .perunit-choice, .expiry-chip { text-align: left; }
 .num > .mono { overflow: hidden; text-overflow: ellipsis; }
 /* 账号总额是这一列的主要信息，宁可折行也不省略；单位单独一行也读得懂。 */
 .num.balance > .mono { white-space: normal; overflow: visible; }
@@ -206,7 +207,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 /* 数值列也左对齐（按用户要求整表左对齐），仍保留等宽数字便于竖读。 */
 .num.n { align-items: flex-start; text-align: left; }
 .num.balance { font-size: var(--table-emphasis-size); font-weight: 600; min-width: 0; }
-.num.balance .qchip { display: inline-block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; text-align: left; }
+.num.balance .qchip { display: inline-block; max-width: 100%; white-space: normal; text-wrap: balance; overflow: visible; vertical-align: bottom; text-align: left; }
+.num.balance .qchip b { white-space: nowrap; }
 .num .sub { font-size: 12px; line-height: 1.5; color: var(--muted); white-space: normal; }
 /* 估算值标记：数字后面一个 * 号，紧贴着数字，不参与等宽数字的列宽 */
 /* 折算值 + 星号：数字自己可省略，星号必须留住 */
@@ -228,7 +230,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .expiry-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; min-width: 0; padding: 2px 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; }
 button.expiry-chip { cursor: pointer; }
 button.expiry-chip:hover { border-color: var(--line); background: var(--hover); }
-.expiry-chip.manual { border-color: color-mix(in oklab, var(--accent) 35%, transparent); background: var(--accent-soft); }
+.expiry-chip.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 .expiry-chip .expiry-amount { color: var(--fg); font-weight: 600; }
 .expiry-caret { flex: none; width: 12px; height: 12px; color: var(--muted); fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 /* 未知额度：不是数字也不画横线 */
@@ -238,11 +240,11 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 /* 手动 / 折算标记：紧贴数字，不可点击 */
 .manual-star { flex: none; margin-left: 2px; font-size: var(--table-emphasis-size); line-height: 1; font-weight: 600; color: var(--fg-2); cursor: help; }
 /* 样本不足时整格是一个选择入口，不是占位横线 */
-.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 4px; border: 1px dashed color-mix(in oklab, var(--accent) 55%, transparent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: normal; }
+.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 4px; border: 1px dashed color-mix(in oklab, var(--accent) 55%, transparent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .perunit-choice:hover { border-style: solid; background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .perunit-choice-note { border-style: dashed; cursor: default; }
 .perunit-choice.on { border-style: solid; border-color: var(--line); color: var(--fg); background: var(--hover); }
-.perunit-choice.manual { border-color: color-mix(in oklab, var(--accent) 35%, transparent); background: var(--accent-soft); color: var(--fg); }
+.perunit-choice.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 .pu-unit { margin-inline-start: 2px; color: var(--muted); font-size: 11px; }
 .mono { font-family: var(--mono); }
 .dim { color: var(--muted); }
@@ -414,6 +416,18 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .progress > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s linear; }
 .setting-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; max-width: 34em; }
 .warning-note { color: var(--warn); }
+/* 上下文压缩模型列表：按速度排列的多选行 */
+.compress-list { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; margin: 8px 0 4px; }
+.compress-row { display: grid; grid-template-columns: 20px minmax(90px, 1.2fr) minmax(120px, 1.4fr) minmax(70px, .8fr) minmax(70px, .8fr) minmax(60px, .6fr); gap: 8px; align-items: center; padding: 6px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+.compress-row:hover { background: var(--card-2); }
+.compress-row input { width: 14px; height: 14px; margin: 0; }
+.compress-row .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compress-row .myc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compress-row .dim { font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.set-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 12px; }
+.set-actions .dim { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .compress-row { grid-template-columns: 20px 1fr 1fr; } .compress-row .dim:nth-of-type(n) { display: none; } }
+
 .keyword-add { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center; margin-top: 12px; font-size: 12px; }
 .keywords { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .keyword { display: inline-flex; align-items: center; gap: 4px; padding: 4px 4px 4px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--fg-2); }
@@ -567,6 +581,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .fp-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .fp-head .spacer { flex: 1; }
+.fp-head-side { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.fp-bank { color: var(--muted); font-size: 12px; }
+.fp-bank b { color: var(--fg-2); font-weight: 500; font-variant-numeric: tabular-nums; }
 .fp-head .setting-note { margin: 0; max-width: 62em; }
 .fp-card > .setting-note { margin-top: 6px; max-width: 62em; }
 .fp-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }

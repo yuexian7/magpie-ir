@@ -16,6 +16,7 @@ copyFileSync(join(src, "app.js"), join(out, "app.js"));
 }
 // 指纹历史是宿主写出的独立脚本，预览也要有一份空的，页面才不报注入失败。
 if (existsSync(join(src, "fingerprints.js"))) copyFileSync(join(src, "fingerprints.js"), join(out, "fingerprints.js"));
+if (existsSync(join(src, "data-version.js"))) copyFileSync(join(src, "data-version.js"), join(out, "data-version.js"));
 const bridgePath = join(out, "_magpie", "bridge.js");
 if (!existsSync(bridgePath)) {
   const bridge = "window.magpie = { ready: Promise.resolve(), options: { get: () => Promise.resolve(JSON.parse(localStorage.getItem(\"ir_opts\") || \"{}\")), set: (o) => { localStorage.setItem(\"ir_opts\", JSON.stringify(o)); return Promise.resolve(o); } }, theme: \"light\", onTheme(){} };";

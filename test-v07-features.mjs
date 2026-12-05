@@ -161,6 +161,57 @@ eq("历史只留 100 条", FP_HISTORY, 100);
   server.close();
 }
 
+// 取消：中途 abort 后不再发下一轮，也不会把半截的结果当成测试结果。
+{
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    setTimeout(() => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: "答案是 42。" } }] }));
+    }, 800);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
+  const { runFingerprint } = await import("./lib/fingerprint.mjs");
+  let analyzed = 0;
+  const detector = { analyze() { analyzed++; return { decision: "scored", used_outputs: 3, results: [{ model: "x", score: 1 }] }; } };
+  const ac = new AbortController();
+  const pending = runFingerprint({ url, model: "p/m", account: "a", rounds: 3, detector, signal: ac.signal });
+  setTimeout(() => ac.abort(), 120);
+  const out = await pending;
+  eq("取消后标记 cancelled", out.cancelled, true);
+  eq("取消后不进行比对", analyzed, 0);
+  eq("取消后只发了第一轮的 3 个请求", hits, 3);
+  ok("取消后没有成功样本", out.samples.every((s) => !s.ok));
+  eq("取消后候选为空", out.results.length, 0);
+  server.close();
+}
+
+// 参考库更新：先写临时文件，成功才替换；失败不动旧缓存。
+{
+  const { refreshFpBank } = await import("./lib/fingerprint.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "ir-bank-"));
+  const cache = join(dir, "data.bin");
+  writeFileSync(cache, "OLD");
+  const stages = [];
+  const good = await refreshFpBank(cache, {
+    onProgress: (p) => stages.push(p.stage),
+    loader: async ({ cache: target }) => { writeFileSync(target, "NEW"); return { builtAt: "2027-01-01T00:00:00.000Z" }; },
+  });
+  eq("更新成功", good.ok, true);
+  eq("返回新库构建时间", good.builtAt, "2027-01-01T00:00:00.000Z");
+  eq("新库已替换旧缓存", readFileSync(cache, "utf8"), "NEW");
+  ok("更新过程有进度", stages[0] === "download" && stages.includes("swap"));
+  const bad = await refreshFpBank(cache, {
+    loader: async ({ cache: target }) => { writeFileSync(target, "HALF"); throw new Error("network down"); },
+  });
+  eq("下载失败不报成功", bad.ok, false);
+  ok("失败原因带回", /network down/.test(bad.error));
+  eq("失败不覆盖旧缓存", readFileSync(cache, "utf8"), "NEW");
+  ok("失败不留临时文件", !existsSync(cache + ".next"));
+}
+
 // ---------- 4. 宿主：批量编辑路由组、估算缓存落盘、指纹历史发布 ----------
 const SRC = dirname(fileURLToPath(import.meta.url));
 const WORK = mkdtempSync(join(tmpdir(), "ir-v07-"));

@@ -21,7 +21,8 @@ ok("Logo 在顶栏菜单前", html.indexOf('class="logo"') > html.indexOf('class
 ok("专属额度命名", html.includes("专属额度") && app.includes("专属额度") && !html.includes("限定额度") && !app.includes("限定额度"));
 ok("移除重复更新于", !app.includes("更新于") && !html.includes("更新于"));
 ok("移除不准确取样窗口说明", !html.includes("取样窗口取最近 100 次请求") && !app.includes("取样窗口取最近 100 次请求"));
-ok("额度单位恢复", app.includes("q.unit || r.unit") && app.includes("已消耗 ") && app.includes("余额 "));
+// R3：账号剩余一列只放一个按钮，数字和单位写在一起，不再重复显示单位
+ok("账号剩余单按钮数字+单位", app.includes("q.unit || r.unit") && app.includes("已消耗 ") && app.includes("data-quota=") && app.includes("amt-unit") && !app.includes("余额 "));
 ok("手动修改才用金色", css.includes(".qchip.manual, .chip.manual, .scope.manual") && app.includes("const manual = !!m.typeOverride") && app.includes('manual ? " manual"') && app.includes('sc && sc.scope === s.id ? " manual" : ""'));
 ok("表头与数据共享列轨道", css.includes("grid-template-columns: var(--grid)") && css.includes(".endurance-grid { min-width: var(--grid-min); }") && html.indexOf('class="h h-balance') < html.indexOf('class="h-group group-billing'));
 ok("优先级在页面内弹出，不依赖原生 select", html.includes('id="ruleMenu"') && app.includes('aria-controls="ruleMenu"') && !app.includes('select[data-column]'));
@@ -52,7 +53,8 @@ for (const token of ["五轮", "待估", "座位", "irProbeRequest", "estimate-b
 const chooser = app.match(/const PER_UNIT_CHOICES = \[([\s\S]*?)\];/);
 eq("手动近似选项标签精确顺序", chooser ? [...chooser[1].matchAll(/label:\s*"([^"]+)"/g)].map((m) => m[1]) : null, ["1", "3 万", "50 万", "200 万"]);
 eq("手动近似选项值", chooser ? [...chooser[1].matchAll(/value:\s*(\d+)/g)].map((m) => Number(m[1])) : null, [1, 30000, 500000, 2000000]);
-ok("选择后仍可修改并提供恢复自动", app.includes("function perUnitControl") && app.includes("恢复自动换算"));
+// R5：选择后仍可修改；整页不再出现「恢复自动」选项，菜单底部只有「恢复默认」
+ok("选择后仍可修改且无恢复自动", app.includes("function perUnitControl") && !app.includes("恢复自动") && !app.includes("恢复自动估算") && app.includes("请选择近似值") && app.includes("恢复默认"));
 ok("手动/共享/折算值带不可点击星号", app.includes('class="manual-star"') && app.includes('role="note"') && app.includes('["manual", "shared", "inferred"]') && app.includes("manualSourceTitle"));
 ok("样本不足选择器文案", app.includes("请选择近似值") && app.includes("样本不足时后台按默认近似档（3 万 token / 额度）计算"));
 ok("免费模型立即显示绿色小标", app.includes('m.type === "free" ? \'<span class="free-tag"') && app.includes("免费模型不消耗额度") && /const pick = \(t\)[\s\S]*?wrap\.innerHTML = r\.models\.map/.test(app));

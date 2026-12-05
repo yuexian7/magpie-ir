@@ -34,9 +34,11 @@ for (let i = 0; i < 80; i++) {
 await p.dispose();
 
 const src = readFileSync(ROUTING, "utf8");
-const i = src.indexOf("const DATA = ");
-const j = src.lastIndexOf("};");
-const data = JSON.parse(src.slice(i + "const DATA = ".length, j + 1));
+// DATA 块以 "};" 结束，紧跟 "export const strategies"。以前用 lastIndexOf("};")
+// 找结尾，现在生成文件里多了图片去重的代码（也有 "};"），要按锚点取。
+const m = src.match(/const DATA = (\{[\s\S]*?\});\nexport const strategies/);
+if (!m) throw new Error("routing.mjs 里找不到 DATA 块");
+const data = JSON.parse(m[1]);
 const slugs = data.schemes.map((s) => s.slug);
 let bad = 0;
 const want = (ok, name) => { if (!ok) { bad++; console.log("FAIL", name); } };
