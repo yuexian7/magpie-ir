@@ -129,10 +129,15 @@ if (sumBad.length) console.log("  求和不符:", sumBad.slice(0,5));
 const overExact = data.rows.filter(r => r.models.some(m => m.perUnitSource==="measured" && (m.spend||0) > (r.totalSpend||0) + 0.01));
 eq("精确额度不超过总额度", overExact.length, 0);
 
-// 4) 最快过期不得超过总剩余。
-const capViolation = data.rows.filter(r =>
-  r.expiringLeft != null && r.totalLeft != null && r.expiringLeft > r.totalLeft + 0.01);
-eq("R8 分项额度不超过总剩余", capViolation.length, 0);
+// 4) 最快过期量不能超过账号真正拥有的额度。
+// 一个账号可以同时挂着几份不同口径的额度（例如到期的赠送积分 5000 + 不到期的登录积分 4915），
+// 而 totalLeft 只跟当前生效的那一份走，所以要拿「最大单份剩余」做上界，不能只拿 totalLeft。
+const poolCap = (r) => Math.max(r.totalLeft == null ? 0 : r.totalLeft,
+  ...(r.quotas || []).map((q) => (Number(q.left) || 0)));
+const capViolation = data.rows.filter((r) =>
+  r.expiringLeft != null && r.totalLeft != null && r.expiringLeft > poolCap(r) + 0.01);
+eq("R8 分项额度不超过账号拥有的额度", capViolation.length, 0);
+if (capViolation.length) console.log("  过期量超预算:", capViolation.slice(0, 5).map((r) => ({ key: r.key, expiring: r.expiringLeft, cap: poolCap(r) })));
 
 // 5) 总剩余不超过总量，且不为负
 const quark = data.rows.filter(r =>

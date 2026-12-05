@@ -468,11 +468,11 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
     --name-width: 176px;
     --balance-width: 124px;
     --expiry-width: 116px;
-    --billing-width: 88px;
+    --billing-width: 104px;
     --scope-width: 84px;
     --rate-width: 68px;
     --perunit-width: 104px;
-    --sample-width: 76px;
+    --sample-width: 92px;
   }
   .thead .h, .thead .h-group { padding-inline: 8px; }
   .thead .h-num { white-space: normal; }

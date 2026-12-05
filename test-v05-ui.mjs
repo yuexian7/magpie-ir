@@ -9,7 +9,7 @@ function eq(name, got, want) { const same = JSON.stringify(got) === JSON.stringi
 
 const head = html.slice(html.indexOf('<div class="row thead"'), html.indexOf('<div class="tbody"'));
 const headers = [...head.matchAll(/role="columnheader"[^>]*>([^<]*)/g)].map((m) => m[1].trim());
-eq("续航表恰好九列", headers, ["供应商", "账号剩余", "最快过期", "计费方式", "适用额度", "模型倍率", "1额度约耗Tokens", "消耗 token", "消耗额度"]);
+eq("续航表恰好九列", headers, ["供应商", "账号剩余", "最快过期", "计费方式", "适用额度", "模型倍率", "1 额度约耗 token", "消耗 token", "消耗额度"]);
 eq("账号 / 模型副标题保留", /账号\s*\/\s*模型/.test(head), true);
 eq("模型续航副标题保留", /模型续航 · token/.test(head), true);
 eq("计费与额度分组跨三列", /group-billing[^>]*>计费与额度/.test(head) && /\.group-billing\s*\{\s*grid-column:\s*4\s*\/\s*span 3/.test(css), true);

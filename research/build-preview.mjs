@@ -30,10 +30,15 @@ for (const page of ["endurance", "rules", "groups", "fingerprint", "settings"]) 
 // 展开全部账号的续航页：核对模型行的样本、近似值与续航口径。
 writeFileSync(join(out, "page-endurance-open.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="endurance"; window.__IR_OPEN_ALL__=true;</script>\n</head>'));
+// 深色主题：magpie 给 <html> 打 data-theme，预览里自己也打一份，核对深色对比度。
+writeFileSync(join(out, "page-endurance-dark.html"),
+  html.replace("</head>", '<script>window.__IR_TAB__="endurance"; window.__IR_OPEN_ALL__=true; document.documentElement.dataset.theme="dark";</script>\n</head>'));
+writeFileSync(join(out, "page-fingerprint-dark.html"),
+  html.replace("</head>", '<script>window.__IR_TAB__="fingerprint"; document.documentElement.dataset.theme="dark";</script>\n</head>'));
 // 确认框：进设置页后自动点一个关键词删除，截图用。
 writeFileSync(join(out, "page-confirm.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="settings";</script>\n</head>')
-    .replace("</body>", '<script>setTimeout(function(){var b=document.querySelector("[data-keyword-del]");if(b)b.click();},160);</script>\n</body>'));
+    .replace("</body>", '<script>(function(){var n=0,t=setInterval(function(){var b=document.querySelector("[data-keyword-del]");n++;if(b){b.click();clearInterval(t);}else if(n>100)clearInterval(t);},30);})();</script>\n</body>'));
 // 「当前 magpie 路由组」视图：进页面后自动点一下切换，方便核对多选与批量编辑条。
 writeFileSync(join(out, "page-groups-current.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="groups";</script>\n</head>')
