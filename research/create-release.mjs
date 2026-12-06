@@ -2,7 +2,8 @@
 import { execSync } from "node:child_process";
 
 const VERSION = "0.7.3";
-const out = execSync('printf "protocol=https\nhost=github.com\n\n" | git credential fill', { encoding: "utf8" });
+// 直接走 stdin，不依赖 shell 的 printf（Windows 的 cmd.exe 没有这个命令）。
+const out = execSync("git credential fill", { encoding: "utf8", input: "protocol=https\nhost=github.com\n\n" });
 const cred = Object.fromEntries(out.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
 if (!cred.password) { console.error("没有可用的 GitHub 凭据"); process.exit(1); }
 
