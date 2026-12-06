@@ -34,6 +34,21 @@ writeFileSync(join(out, "page-endurance-open.html"),
 // 深色主题：magpie 给 <html> 打 data-theme，预览里自己也打一份，核对深色对比度。
 writeFileSync(join(out, "page-endurance-dark.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="endurance"; window.__IR_OPEN_ALL__=true; document.documentElement.dataset.theme="dark";</script>\n</head>'));
+// 长日志路径：核对设置页的日志行不会被挤成单字列（值可以省略，标签不许塌）。
+{
+  const raw = readFileSync(join(out, "data.js"), "utf8");
+  const json = JSON.parse(raw.replace(/^window\.__IR_DATA__\s*=\s*/, "").replace(/;\s*$/, ""));
+  json.logFile = "C:\\Users\\10975\\.config\\magpie\\plugins\\node_modules\\magpie-intelligent-routing\\.ir-log.txt";
+  writeFileSync(join(out, "data-long.js"), "window.__IR_DATA__ = " + JSON.stringify(json) + ";\n");
+  // 两个开关各管各的：只开正文检测、错误处理保持关闭，页面上必须一开一关。
+  const indep = JSON.parse(raw.replace(/^window\.__IR_DATA__\s*=\s*/, "").replace(/;\s*$/, ""));
+  indep.settings = { ...(indep.settings || {}), upstreamGuard: true, messageGuard: false };
+  writeFileSync(join(out, "data-independent.js"), "window.__IR_DATA__ = " + JSON.stringify(indep) + ";\n");
+  writeFileSync(join(out, "page-settings-independent.html"),
+    html.replace('src="data.js"', 'src="data-independent.js"').replace("</head>", '<script>window.__IR_TAB__="settings";</script>\n</head>'));
+  writeFileSync(join(out, "page-settings-long.html"),
+    html.replace('src="data.js"', 'src="data-long.js"').replace("</head>", '<script>window.__IR_TAB__="settings";</script>\n</head>'));
+}
 writeFileSync(join(out, "page-settings-dark.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="settings"; document.documentElement.dataset.theme="dark";</script>\n</head>'));
 writeFileSync(join(out, "page-fingerprint-dark.html"),

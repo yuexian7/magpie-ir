@@ -357,12 +357,14 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-group-body { padding: 4px 16px 12px; }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line-2); }
 .set-row:last-child { border-bottom: 0; }
-.set-row .lbl { flex: 1; min-width: 0; }
+.set-row .lbl { flex: 1 1 auto; min-width: 12ch; }
 .set-row .lbl b { display: block; font-weight: 600; font-size: 12px; }
 .set-row .lbl span { display: block; font-size: 12px; color: var(--muted); max-width: 34em; }
 .set-row select, .set-row input[type=number] { width: 130px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
-/* 值是路径或很长的数字时也不要顶出卡片：能换行就换行，最长单词强制断开。 */
-.set-row .val { font-size: 12px; color: var(--fg-2); font-variant-numeric: tabular-nums; min-width: 0; margin-inline-start: auto; overflow-wrap: anywhere; text-align: right; }
+/* 值是路径或很长的数字时也不能把标签挤没：标签保底 12ch，值最多占 55%、
+   超出就省略（完整内容挂在 title 上）。以前两者都 min-width:0，长路径会把
+   「日志文件」压成一列单字。 */
+.set-row .val { font-size: 12px; color: var(--fg-2); font-variant-numeric: tabular-nums; flex: 0 1 auto; min-width: 0; max-width: 55%; margin-inline-start: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
 
 /* 方案名同时是 magpie 的策略键：不合规时输入框标红，标题下面直接写规则。 */
 .card-head input.nm.invalid { border-color: var(--bad); color: var(--bad); }
@@ -611,7 +613,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-field:nth-of-type(2) { min-width: 200px; }
 .fp-field:nth-of-type(3) { min-width: 150px; }
 .fp-progress,
-.fp-error { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: var(--muted); }
+.fp-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: var(--muted); }
+.fp-progress .fp-spin { flex: none; }
+.fp-progress-text { min-width: 0; }
 .fp-error { color: var(--bad); }
 .fp-spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: fp-spin .8s linear infinite; }
 @keyframes fp-spin { to { transform: rotate(360deg); } }

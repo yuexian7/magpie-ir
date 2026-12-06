@@ -34,6 +34,7 @@ import { makeLogger } from "./lib/log.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { previewGroups } from "./lib/route-preview.mjs";
+import { fileStore, newOwner, readRun } from "./lib/fp-run.mjs";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const PAGE = join(DIR, "page");
@@ -51,16 +52,19 @@ const IMAGES = join(DIR, ".ir-images.json");
 const FINGERPRINTS = join(DIR, ".ir-fingerprints.json");
 const FINGERPRINTS_JS = join(PAGE, "fingerprints.js");
 const FP_BANK = join(DIR, ".ir-fp-data.bin");
+const FP_RUN = join(DIR, ".ir-fp-run.json");   // 正在跑的指纹测试（宿主重启后接着跑）
 const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.1";
+const VERSION = "0.7.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
 const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（宿主是短命的）
 const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
+const FP_BANK_TRIES = 4;          // 「更新参考库」被宿主重启打断后，最多试几次
+const MANUAL_CANCEL_MS = 400;     // 运行中多久看一眼 plugins.json 里的取消意图
 
 const log = makeLogger(LOG_FILE);
 
@@ -70,6 +74,9 @@ function defaultConfigDir() {
   return home ? join(home, ".config", "magpie") : "";
 }
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+// state 里这些键是「处理到哪个 token 了」的游标，只会往前走。
+const TOKEN_KEYS = ["lastRefreshAt", "lastFingerprint", "lastFpBankToken", "lastFpAction",
+  "lastLibraryToken", "lastGroupCommit", "lastGroupEdit", "lastCompressToken", "lastImageToken"];
 
 // ---------------------------------------------------------------- 读 magpie 数据
 // 大文件（plugin-providers 1.2MB、quota-history 343KB）不是每次都变，
@@ -124,8 +131,25 @@ async function loadState() {
   if (!s || typeof s !== "object") return { firstSeen: Date.now(), v: 1 };
   return { firstSeen: num(s.firstSeen) || Date.now(), v: 1, ...s };
 }
+// state 有多个写者：刷新、后台指纹任务、路由组提交各改各的键，读-改-写之间
+// 隔着 await。直接覆盖会把别人刚写的键抹掉，所以写之前先把磁盘上的当前值并进来：
+// 本次要写的键以内存里的为准，其余保持磁盘上的；写入本身也排队，不交叉。
+let stateWrite = Promise.resolve();
 async function saveState(s) {
-  try { await writeAtomic(STATE, JSON.stringify(s, null, 1)); } catch (err) { log.warn("state write failed", { msg: err?.message }); }
+  if (pluginDisposed) return;
+  stateWrite = stateWrite.then(async () => {
+    if (pluginDisposed) return;
+    const cur = readJSON(STATE);
+    const merged = cur && typeof cur === "object" ? { ...cur, ...s } : s;
+    // 去重 token 只许前进不许后退：宿主可能被重启出两个实例，旧快照里的小值
+    // 不能把别人刚记下的 token 抹掉——抹掉就是「已完成的测试又被重跑一遍」。
+    for (const key of TOKEN_KEYS) {
+      const onDisk = num(cur && cur[key]);
+      if (onDisk != null && (num(merged[key]) == null || onDisk > num(merged[key]))) merged[key] = onDisk;
+    }
+    await writeAtomic(STATE, JSON.stringify(merged, null, 1));
+  }).catch((err) => log.warn("state write failed", { msg: err?.message }));
+  return stateWrite;
 }
 
 // 刷新时把这一轮算出的样本换算率存下来：样本下次没取到时直接沿用，
@@ -621,7 +645,7 @@ async function refresh(options, reason, readOpts = {}) {
   const token = num(stored.irRefreshAt) || 0;
   if (token > (num(st.lastRefreshAt) || 0)) {
     st.lastRefreshAt = token;
-    await saveState(st);
+    await mutateState((s) => { s.lastRefreshAt = token; });
   }
   const schemes = normalizeSchemes(stored.schemes);
   const typeOverrides = stored.typeOverrides && typeof stored.typeOverrides === "object" ? stored.typeOverrides : {};
@@ -718,9 +742,10 @@ async function refresh(options, reason, readOpts = {}) {
       enabled: stored.settings?.upstreamGuard === true,
       keywords: Array.isArray(stored.settings?.upstreamKeywords) ? stored.settings.upstreamKeywords : ["API不可调用"],
       limit: num(stored.settings?.upstreamLimit) || 100,
-      // 老的「上游回复异常时跳过」开关继续管正文关键词；message/error 包装
-      // 是同一件事的另一半，默认跟随它开启，只有用户明确关掉才关闭。
-      messageEnabled: stored.settings?.messageGuard !== false && (stored.settings?.messageGuard === true || stored.settings?.upstreamGuard === true),
+      // 两张卡各管各的：正文检测只看 upstreamGuard，错误包装只看 messageGuard。
+      // 以前 messageGuard 缺省时跟随 upstreamGuard，页面上两个开关于是「一起亮、
+      // 一起灭」，想只开一个也做不到。老配置由页面在第一次打开设置页时补成显式值。
+      messageEnabled: stored.settings?.messageGuard === true,
       messageKeywords: Array.isArray(stored.settings?.messageKeywords) ? stored.settings.messageKeywords : [],
       messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
     }, avoid, modelInfo, [...new Set(aliases)], { enabled: stored.settings?.imageRewrite === true, descs: imageDescs });
@@ -800,7 +825,7 @@ async function refresh(options, reason, readOpts = {}) {
     if (routingSaved) {
       st.lastKey = key;
       st.lastConfigKey = key;
-      await saveState(st);
+      await mutateState((s) => { s.lastKey = key; s.lastConfigKey = key; });
     }
   } catch (err) { log.warn("state write failed", { msg: err?.message }); }
 
@@ -813,14 +838,14 @@ async function refresh(options, reason, readOpts = {}) {
       const due = dueForProbe({ ix, rows: data.rows, probedAt });
       if (due.length) {
         if (await probeOnce(cfg, due, Date.now(), probedAt, log.info)) {
-          await saveState(st);
+          await mutateState((s) => { s.probedAt = { ...probedAt }; });
         }
       }
     } catch (err) { log.error("probe failed", { msg: err?.message }); }
   }
 
   // 记下这次看到的 quota 指纹：下次 boot 只要它没变就继续跳过。
-  try { st.quotaSig = await quotaSigOf(cfg); await saveState(st); } catch {}
+  try { const sig = await quotaSigOf(cfg); st.quotaSig = sig; await mutateState((s) => { s.quotaSig = sig; }); } catch {}
 
   log.info("refresh", {
     reason, rows: data.rows.length,
@@ -882,6 +907,7 @@ let jobsCache = null;
 let jobQueue = Promise.resolve();
 function updateJob(kind, patch) {
   jobQueue = jobQueue.then(async () => {
+    if (pluginDisposed) return;
     if (!jobsCache) jobsCache = readJSON(JOBS) || {};
     jobsCache[kind] = { ...(jobsCache[kind] || {}), ...patch, updatedAt: Date.now() };
     await writeAtomic(JOBS, JSON.stringify(jobsCache, null, 1));
@@ -909,7 +935,7 @@ async function manageModelLibrary(options, force, run) {
     // 只有拿到完整指纹才记，避免写入 null 后快速路径永远不匹配、反复全量解析。
     if (meta && meta.mtimeMs != null && meta.size != null) {
       st.libraryMeta = { fetchedAt: meta.fetchedAt, count: meta.count, mtimeMs: meta.mtimeMs, size: meta.size };
-      await saveState(st);
+      await mutateState((s) => { s.libraryMeta = { ...st.libraryMeta }; });
     }
     await updateJob("library", result.error ? { phase: "error", error: result.error, hasCache: !!result.data }
       : { phase: "ready", error: "", fetchedAt: meta?.fetchedAt || null, count: meta?.count || 0, downloaded: result.downloaded });
@@ -948,14 +974,14 @@ async function manageGroupCommit(options, run) {
     await writeAtomic(file, JSON.stringify(committed.providersJson, null, 2) + "\n");
     st.groupSnapshots = committed.snapshots;
     st.lastGroupCommit = token;
-    await saveState(st);
+    await mutateState((s) => { s.groupSnapshots = committed.snapshots; s.lastGroupCommit = token; });
     clearFileCache();
     const count = Object.values(committed.snapshots).reduce((n, list) => n + list.length, 0);
     await updateJob("groups", { phase: "done", token, count, error: "" });
     await run("manual", { forceSave: true });
   } catch (err) {
     st.lastGroupCommit = token;
-    await saveState(st);
+    await mutateState((s) => { s.lastGroupCommit = token; });
     await updateJob("groups", { phase: "error", token, error: err?.message || String(err) });
   } finally { groupBusy = false; }
 }
@@ -1011,13 +1037,13 @@ async function manageGroupEdit(options, run) {
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
-    await saveState(st);
+    await mutateState((s) => { s.lastGroupEdit = token; });
     clearFileCache();
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
     await run("manual", { forceSave: true });
   } catch (err) {
     st.lastGroupEdit = token;
-    await saveState(st);
+    await mutateState((s) => { s.lastGroupEdit = token; });
     await updateJob("groupsEdit", { phase: "error", token, error: err?.message || String(err) });
   } finally { groupEditBusy = false; }
 }
@@ -1043,7 +1069,6 @@ async function writeFingerprints(records) {
   await publishFingerprints(true);
 }
 
-let fpBusy = false;
 // 指纹历史的删除/清空：页面写一个动作 token，这里按 token 去重后执行。
 async function manageFingerprintAction(options) {
   const req = options?.irFingerprintAction;
@@ -1052,7 +1077,7 @@ async function manageFingerprintAction(options) {
   const st = await loadState();
   if (token <= (num(st.lastFpAction) || 0)) return;
   st.lastFpAction = token;
-  await saveState(st);
+  await mutateState((state) => { state.lastFpAction = token; });
   try {
     let records = await readFingerprints();
     const before = records.length;
@@ -1066,118 +1091,317 @@ async function manageFingerprintAction(options) {
   }
 }
 
-async function manageFingerprint(options, run) {
-  const req = options?.irFingerprint;
-  const token = num(req?.token) || 0;
-  if (!token) return;
-  const st = await loadState();
-  if (token <= (num(st.lastFingerprint) || 0)) return;
-  if (fpBusy) return;
-  fpBusy = true;
-  st.lastFingerprint = token;
-  await saveState(st);
-  const modelId = String(req?.modelId || "").trim();
-  const providerId = String(req?.providerId || "").trim();
-  const account = req?.account ? String(req.account) : "";
-  const rounds = Math.max(1, Math.min(3, num(req?.rounds) || 1));
-  if (!providerId || !modelId) {
-    fpBusy = false;
-    await updateJob("fingerprint", { phase: "error", token, error: "请选择要测试的模型" });
-    return;
-  }
-  await updateJob("fingerprint", { phase: "running", token, error: "", round: 0, total: rounds, modelId, providerId, account, stage: "bank" });
-  // 用户点「取消」时，页面把 irFingerprintCancel 写进 options。
-  // 测试这一轮可能要跑一分钟，而这个实例正在 await，
-  // 所以只能自己去看一眼 plugins.json；只认 of === 本次 token 的取消。
-  const abort = new AbortController();
-  let lastCancelCheck = 0;
-  const cancelWatch = setInterval(async () => {
-    if (abort.signal.aborted) return;
+// ---------------------------------------------------------------- 长任务（指纹 / 参考库）
+// 指纹测试与参考库更新要跑几十秒到几分钟，而 magpie 的插件宿主是所有插件
+// 共用的一个 Bun 进程：任何一次 options.set（本插件页面自己写选项也算）都会
+// 重启它，正在飞的请求跟着断掉，magpie 侧记为 499。所以这两个任务按「可续跑」
+// 来做：
+//   * 运行状态写进 .ir-fp-run.json，每拿到一条样本就落一次盘；
+//   * 只有终局（完成 / 取消 / 失败）才把 token 记成已处理，被打断就接着跑；
+//   * 运行中有心跳，别的宿主据此判断前任还在不在，超时了才接手；
+//   * 绝不 await 进 boot：否则 data-version.js 不更新，页面永远停在旧数据。
+// 宿主被 dispose 之后，后台任务（指纹、参考库）可能还在 await 里；它们
+// 醒来后不能再写 state / job / 页面数据，否则下一个宿主（或测试里手写
+// 的 state）会被这份迟到的旧快照盖掉。
+let pluginDisposed = false;
+
+let stateQueue = Promise.resolve();
+// 读一次 state、改完再写回：后台任务与刷新同时写 state 时不会互相覆盖。
+function mutateState(fn) {
+  const next = stateQueue.then(async () => {
+    const st = await loadState();
+    const out = await fn(st);
+    await saveState(st);
+    return out;
+  });
+  stateQueue = next.catch(() => {});
+  return next;
+}
+
+const fpRunStore = fileStore(FP_RUN);
+let fpTask = null;        // 本进程正在跑的指纹测试
+let fpBankTask = null;    // 本进程正在跑的参考库下载
+
+function cancelTokenOf(options) {
+  return num(options?.irFingerprintCancel?.of) || 0;
+}
+
+// 只有拿到终局才把 token 记成「已处理」：中途被打断时下一次宿主还要接着跑。
+function markFingerprintDone(token) {
+  return mutateState((st) => { if ((num(st.lastFingerprint) || 0) < token) st.lastFingerprint = token; });
+}
+
+// 运行中轮询 plugins.json：页面点「取消」只是写一个选项，宿主这边可能
+// 正 await 着请求，只能自己看一眼。signal abort 即中断在飞的请求。
+function fingerprintCancelWatch(configDir, token) {
+  const controller = new AbortController();
+  let last = 0;
+  const timer = setInterval(async () => {
+    if (controller.signal.aborted) return;
     const now = Date.now();
-    if (now - lastCancelCheck < 400) return;
-    lastCancelCheck = now;
+    if (now - last < MANUAL_CANCEL_MS) return;
+    last = now;
     try {
-      const mine = ownOptions(await readJSONFile(join(options.configDir, "plugins.json")));
-      const c = mine && mine.irFingerprintCancel;
-      if (c && num(c.of) === token) abort.abort();
+      const mine = ownOptions(await readJSONFile(join(configDir, "plugins.json")));
+      if (cancelTokenOf(mine) === token) controller.abort();
     } catch {}
   }, 250);
-  if (cancelWatch.unref) cancelWatch.unref();
+  if (timer.unref) timer.unref();
+  return { signal: controller.signal, stop: () => clearInterval(timer) };
+}
+
+// 任务心跳：单条请求最长 90 秒，中间没有样本落盘；每 5 秒写一次 job，
+// 页面据此知道「它还在跑」，不会误判成宿主已经死了。
+// 只补一个 beat，不碰 phase：任务已经收尾时心跳什么也不做（否则会把
+// 刚写好的 done/error 又翻回 running）。
+function jobHeartbeat(kind, token) {
+  const timer = setInterval(() => {
+    const cur = jobsCache && jobsCache[kind];
+    if (!cur || Number(cur.token) !== token || cur.phase !== "running") return;
+    void updateJob(kind, { beat: Date.now() });
+  }, 5000);
+  if (timer.unref) timer.unref();
+  return () => clearInterval(timer);
+}
+
+// 跑一次指纹测试：准备参考库 → 流式发题 → 逐条落盘 → 比对 → 写历史。
+// 宿主每被杀一次，下一次 boot 都会从运行文件接着跑，只补没拿到的那几条。
+async function fingerprintTask(options, run, info) {
+  const { token, providerId, modelId, modelName, account, rounds } = info;
+  await updateJob("fingerprint", {
+    phase: "running", token, error: "", round: 0, total: rounds, modelId, providerId, account,
+    stage: "bank", requestsDone: 0, requestsTotal: 0, roundDone: 0, roundTotal: 0, detail: "",
+  });
+  // 只有真的开始测试才加载 SDK 与参考库（首次会下载约 6.7MB 并缓存）。
+  const fp = await import("./lib/fingerprint.mjs");
+  const bank = options.fpTestDetector
+    ? { detector: options.fpTestDetector, builtAt: "2027-01-01T00:00:00.000Z" }
+    : await fp.loadFpDetector(FP_BANK);
+  if (bank.builtAt) {
+    await mutateState((st) => {
+      if (!st.fpBank || st.fpBank.builtAt !== bank.builtAt) st.fpBank = { builtAt: bank.builtAt, at: Date.now() };
+    });
+  }
+  log.info("fingerprint bank ready", { builtAt: bank.builtAt, stub: !!options.fpTestDetector });
+  await updateJob("fingerprint", { phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
+  const cancel = fingerprintCancelWatch(options.configDir || "", token);
+  const stopBeat = jobHeartbeat("fingerprint", token);
+  const owner = newOwner(process.pid);
+  let lastWrite = 0;
   try {
-    // 只有真的开始测试才加载 SDK 与参考库（首次会下载约 6.7MB 并缓存）。
-    const fp = await import("./lib/fingerprint.mjs");
-    const bank = await fp.loadFpDetector(FP_BANK);
-    await updateJob("fingerprint", { phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
-    // 记下参考库构建时间，页面就能直接显示，不用再去碰参考库。
-    const stBank = await loadState();
-    if (bank.builtAt && (!stBank.fpBank || stBank.fpBank.builtAt !== bank.builtAt)) {
-      stBank.fpBank = { builtAt: bank.builtAt, at: Date.now() };
-      await saveState(stBank);
-    }
-    let lastWrite = 0;
-    const result = await fp.runFingerprint({
+    const out = await fp.runResumableFingerprint({
+      store: fpRunStore, token, owner,
+      meta: { providerId, modelId, modelName, account },
+      rounds,
+      detector: bank.detector,
       url: String(options.fingerprintGateway || FP_GATEWAY),
       model: providerId + "/" + modelId,
       account,
-      rounds,
-      detector: bank.detector,
-      signal: abort.signal,
+      signal: cancel.signal,
       onProgress: (p) => {
         const now = Date.now();
-        if (p.stage !== "round" || now - lastWrite < 250) return;
+        if (p.stage === "sample" && now - lastWrite < 200) return;
         lastWrite = now;
-        void updateJob("fingerprint", { phase: "running", token, round: p.done || 0, total: rounds, decision: p.analysis || null, stage: "round" });
+        void updateJob("fingerprint", {
+          phase: "running", token, stage: p.stage || "round", round: p.round || 0, total: p.total || rounds,
+          requestsDone: p.requestsDone || 0, requestsTotal: p.requestsTotal || 0,
+          roundDone: p.roundDone || 0, roundTotal: p.roundTotal || 0, failed: p.failed || 0, error: "", detail: "",
+        });
       },
     });
-    if (result.cancelled) {
-      await updateJob("fingerprint", { phase: "cancelled", token, round: 0, total: rounds });
+    if (!out.owned) { log.info("fingerprint owned by another host", { token }); return; }
+    if (out.cancelled) {
+      await markFingerprintDone(token);
+      await fpRunStore.clear();
+      await updateJob("fingerprint", { phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
+      log.info("fingerprint cancelled", { token });
       // 取消前已经发出的请求可能消耗了额度，一样重算一次。
       await run("manual", { forceSave: true });
       return;
     }
-    const record = fp.fingerprintRecord({ providerId, account, modelId, modelName: req.modelName, rounds, ...result, bankAt: bank.builtAt });
+    if (out.interrupted) {
+      // 这一轮一条都没拿到（多半是宿主被杀、网关重启）：保留运行文件，
+      // 下一次 boot 或页面催促时接着跑；tries 用完后才会判失败。
+      await updateJob("fingerprint", { phase: "running", token, stage: "retry", detail: "宿主重启打断了这一轮，正在接着跑…", error: "" });
+      log.warn("fingerprint interrupted", { token });
+      return;
+    }
+    if (out.error) {
+      await markFingerprintDone(token);
+      await fpRunStore.clear();
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: out.error });
+      log.warn("fingerprint failed", { token, msg: out.error });
+      await run("manual", { forceSave: true });
+      return;
+    }
+    const record = fp.fingerprintRecord({
+      providerId, account, modelId, modelName, rounds: out.rounds || rounds,
+      decision: out.decision, prediction: out.prediction, predictionName: out.predictionName,
+      results: out.results, samples: out.samples, bankAt: bank.builtAt,
+    });
     const history = await readFingerprints();
     history.unshift(record);
     await writeFingerprints(history);
-    await updateJob("fingerprint", { phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction });
+    // 先写 job 再记 token：万一只写成一半，下一次宿主按 job 的终局状态补齐记账。
+    await updateJob("fingerprint", {
+      phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction,
+      stage: "", requestsDone: out.samples?.length || 0, total: out.rounds || rounds, detail: "",
+    });
+    await markFingerprintDone(token);
+    await fpRunStore.clear();
+    log.info("fingerprint done", { token, decision: record.decision, prediction: record.prediction });
     // 测试本身消耗了额度：立刻重算一次，样本和续航马上跟上。
     await run("manual", { forceSave: true });
-  } catch (err) {
-    const message = String(err?.message || err || "测试失败").slice(0, 400);
-    await updateJob("fingerprint", { phase: abort.signal.aborted ? "cancelled" : "error", token, ...(abort.signal.aborted ? {} : { error: message }) });
-  } finally { clearInterval(cancelWatch); fpBusy = false; }
+  } finally {
+    stopBeat();
+    cancel.stop();
+  }
+}
+
+// 运行文件已经跑到终局、只是收尾没写完（比如写完 job 就被杀）：
+// 直接从运行文件补记录，不再发请求。
+async function finishFromRunFile(token, runFile) {
+  if (runFile.phase === "done") {
+    const fp = await import("./lib/fingerprint.mjs");
+    const merged = fp.mergeAnalyses(runFile.rounds.map((r) => r.analysis).filter(Boolean));
+    const samples = runFile.rounds.flatMap((r) => r.samples.map((s) => ({
+      ok: s.state === "done", error: s.state === "done" ? null : s.error || "请求失败",
+      numbers: s.numbers, expected_count: s.expected_count, ms: s.ms, model: s.model || null,
+    })));
+    const record = fp.fingerprintRecord({
+      providerId: runFile.providerId, account: runFile.account, modelId: runFile.modelId, modelName: runFile.modelName,
+      rounds: runFile.rounds.length, decision: merged.decision,
+      prediction: merged.results[0]?.model || null, predictionName: merged.results[0]?.display_name || null,
+      results: merged.results, samples,
+    });
+    const history = await readFingerprints();
+    history.unshift(record);
+    await writeFingerprints(history);
+    await updateJob("fingerprint", { phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction, stage: "", detail: "" });
+  } else if (runFile.phase === "cancelled") {
+    await updateJob("fingerprint", { phase: "cancelled", token, stage: "", error: "", detail: "" });
+  } else {
+    await updateJob("fingerprint", { phase: "error", token, stage: "", error: runFile.error || "测试失败" });
+  }
+  await markFingerprintDone(token);
+  await fpRunStore.clear();
+}
+
+// 决定要不要开始 / 接手一次指纹测试，然后把它丢到后台。
+async function manageFingerprint(options, run) {
+  const req = options?.irFingerprint;
+  const token = num(req?.token) || 0;
+  if (!token || fpTask) return;
+  const st = await loadState();
+  const last = num(st.lastFingerprint) || 0;
+  const job = (readJSON(JOBS) || {}).fingerprint || {};
+  const runFile = await readRun(FP_RUN);
+  const sameRun = !!runFile && Number(runFile.token) === token;
+  const running = sameRun && runFile.phase === "running";
+  if (job.token === token && ["done", "cancelled", "error"].includes(job.phase)) {
+    // 收尾做完了，只差记 token。
+    await markFingerprintDone(token);
+    if (sameRun) await fpRunStore.clear();
+    return;
+  }
+  if (cancelTokenOf(options) === token) {
+    // 页面点过取消：清掉运行文件、把 token 记成已处理，免得下一任宿主又跑起来。
+    if (sameRun) await fpRunStore.clear();
+    await markFingerprintDone(token);
+    await updateJob("fingerprint", { phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
+    log.info("fingerprint cancelled before start", { token });
+    return;
+  }
+  if (sameRun && runFile.phase !== "running") { await finishFromRunFile(token, runFile); return; }
+  if (!running && token <= last) {
+    // 处理过、没有运行文件、job 却还挂着 running：上一个宿主死在收尾前。
+    if (job.token === token && job.phase === "running") {
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "宿主重启打断了这次测试的收尾。重新点「开始测试」即可。" });
+    }
+    return;
+  }
+  const providerId = String(req?.providerId || runFile?.providerId || "").trim();
+  const modelId = String(req?.modelId || runFile?.modelId || "").trim();
+  if (!providerId || !modelId) {
+    await markFingerprintDone(token);
+    await updateJob("fingerprint", { phase: "error", token, error: "请选择要测试的模型" });
+    return;
+  }
+  const rounds = Math.max(1, Math.min(3, num(req?.rounds) || num(runFile?.rounds?.length) || 1));
+  const info = {
+    token, providerId, modelId, rounds,
+    modelName: String(req?.modelName || runFile?.modelName || modelId),
+    account: req?.account ? String(req.account) : "",
+  };
+  fpTask = (async () => {
+    try { await fingerprintTask(options, run, info); }
+    catch (err) {
+      const message = String(err?.message || err || "测试失败").slice(0, 300);
+      log.warn("fingerprint task failed", { msg: message });
+      await markFingerprintDone(token);
+      await fpRunStore.clear();
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: message });
+    } finally { fpTask = null; }
+  })();
 }
 
 // 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
 // 失败不动旧缓存，所以断网只是更新不成功，测试照样能用。
-let fpBankBusy = false;
-async function manageFpBank(options) {
+// 宿主要是中途被杀，token 不会被记成已处理，下一次 boot 会自动再试一次；
+// 连续 FP_BANK_TRIES 次都没成才停下来报错。
+async function manageFpBank(options, run) {
   const token = num(options?.irFpBankRefreshAt) || 0;
-  if (!token) return;
+  if (!token || fpBankTask) return;
   const st = await loadState();
-  if (token <= (num(st.lastFpBankToken) || 0)) return;
-  if (fpBankBusy) return;
-  fpBankBusy = true;
-  st.lastFpBankToken = token;
-  await saveState(st);
-  await updateJob("fpbank", { phase: "running", token, error: "" });
-  try {
-    const fp = await import("./lib/fingerprint.mjs");
-    const prev = st.fpBank || null;
-    const res = await fp.refreshFpBank(FP_BANK);
-    if (!res.ok) {
-      await updateJob("fpbank", { phase: "error", token, error: res.error || "下载失败" });
-      return;
+  const last = num(st.lastFpBankToken) || 0;
+  const job = (readJSON(JOBS) || {}).fpbank || {};
+  const consume = (patch) => Promise.all([
+    mutateState((s) => { s.lastFpBankToken = token; }),
+    updateJob("fpbank", { token, ...patch }),
+  ]);
+  if (job.token === token && ["done", "error"].includes(job.phase)) {
+    if (token > last) await mutateState((s) => { s.lastFpBankToken = token; });
+    return;
+  }
+  if (token <= last) {
+    if (job.token === token && job.phase === "running") {
+      await updateJob("fpbank", { phase: "error", token, stage: "", error: "更新被宿主重启打断，状态未知；再点一次「更新参考库」即可。" });
     }
-    const st2 = await loadState();
-    st2.fpBank = { builtAt: res.builtAt, at: Date.now() };
-    await saveState(st2);
-    const changed = !prev || prev.builtAt !== res.builtAt;
-    await updateJob("fpbank", { phase: "done", token, builtAt: res.builtAt, changed });
-    log.info("fingerprint bank updated", { builtAt: res.builtAt, changed });
-  } catch (err) {
-    await updateJob("fpbank", { phase: "error", token, error: String(err?.message || err).slice(0, 300) });
-  } finally { fpBankBusy = false; }
+    return;
+  }
+  const tries = (num(st.fpBankTries?.token) === token ? num(st.fpBankTries.n) : 0) + 1;
+  if (tries > FP_BANK_TRIES) {
+    await consume({ phase: "error", stage: "", tries, error: "连续 " + (tries - 1) + " 次被中断或失败，先停在这里；稍后再点一次「更新参考库」。" });
+    return;
+  }
+  await mutateState((s) => { s.fpBankTries = { token, n: tries, at: Date.now() }; });
+  const prev = st.fpBank || null;
+  const stopBeat = jobHeartbeat("fpbank", token);
+  fpBankTask = (async () => {
+    try {
+      await updateJob("fpbank", { phase: "running", token, tries, stage: "download", error: "" });
+      const fp = await import("./lib/fingerprint.mjs");
+      const res = await fp.refreshFpBank(FP_BANK, {
+        onProgress: (p) => { void updateJob("fpbank", { phase: "running", token, tries, stage: p.stage }); },
+      });
+      if (!res.ok) {
+        await consume({ phase: "error", stage: "", tries, error: res.error || "下载失败" });
+        log.warn("fingerprint bank failed", { msg: res.error, tries });
+        return;
+      }
+      await updateJob("fpbank", { phase: "done", token, tries, stage: "", builtAt: res.builtAt, changed: !prev || prev.builtAt !== res.builtAt });
+      await mutateState((s) => {
+        s.lastFpBankToken = token;
+        s.fpBank = { builtAt: res.builtAt, at: Date.now() };
+        s.fpBankTries = { token, n: tries, at: Date.now() };
+      });
+      log.info("fingerprint bank updated", { builtAt: res.builtAt, tries });
+      // 参考库时间写在 data.js 里：刷新一次页面才能看到新的构建时间。
+      await run("manual", { forceSave: true });
+    } catch (err) {
+      await consume({ phase: "error", stage: "", tries, error: String(err?.message || err || "下载失败").slice(0, 300) });
+    } finally { stopBeat(); fpBankTask = null; }
+  })();
 }
 
 // ---------------------------------------------------------------- 图片重复发送
@@ -1282,7 +1506,7 @@ async function manageImageScan(options, run) {
   if (token <= (num(st.lastImageToken) || 0)) return;
   if (imageBusy) return;
   st.lastImageToken = token;
-  await saveState(st);
+  await mutateState((s) => { s.lastImageToken = token; });
   imageBusy = true;
   const model = String((req && req.model) || options.imageDescModel || "").trim();
   await updateJob("images", { phase: "running", token, error: "" });
@@ -1328,7 +1552,7 @@ async function manageCompressRule(options, run) {
   if (token <= (num(st.lastCompressToken) || 0)) return;
   if (compressBusy) return;
   st.lastCompressToken = token;
-  await saveState(st);
+  await mutateState((s) => { s.lastCompressToken = token; });
   compressBusy = true;
   await updateJob("compress", { phase: "running", token, error: "" });
   try {
@@ -1387,7 +1611,7 @@ async function manageCompressRule(options, run) {
     st.compressRules = sigs;
     // 记住写过的模型：签名表万一丢了，取消时还能按模型集合认出插件自己的规则。
     if (req.enabled === true && models.length) st.compressModels = models;
-    await saveState(st);
+    await mutateState((s) => { s.compressRules = sigs; if (req.enabled === true && models.length) s.compressModels = models; });
     if (removed || added) {
       await mkdir(join(DIR, "backups"), { recursive: true });
       await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
@@ -1403,8 +1627,17 @@ async function manageCompressRule(options, run) {
 
 // ---------------------------------------------------------------- 插件
 export default function IntelligentRoutingPlugin(input, options) {
+  // 每建一个实例就重新开放写入：magpie 在同一个进程里先后建两个实例
+  // （重启、测试里换一个宿主），上一个实例留下的 dispose 标记不能挡住新的。
+  pluginDisposed = false;
   const cfg = input?.directory || input?.dir || defaultConfigDir();
   const opts = { ...(options || {}), configDir: cfg };
+  // 自动化测试会给一个假参考库：真库要联网下载 6.7MB，测试不能碰网络。
+  // 挂成不可枚举属性，applyOwnOptions 同步 plugins.json 时不会把它删掉；
+  // 页面和 plugins.json 也放不进函数，正常用户碰不到这条路径。
+  if (options && typeof options.fpTestDetector === "object" && options.fpTestDetector) {
+    Object.defineProperty(opts, "fpTestDetector", { value: options.fpTestDetector, enumerable: false, configurable: true, writable: true });
+  }
 
   let disposed = false;
   let busy = false;
@@ -1414,6 +1647,7 @@ export default function IntelligentRoutingPlugin(input, options) {
   const timers = [];
 
   const run = async (reason, readOpts) => {
+    if (pluginDisposed) return null;
     if (disposed) return;
     // 固定本次刷新的配置快照；watcher 可以在刷新期间更新 opts，但不能
     // 把「用旧配置算出的结果」误记成新配置已经完成。
@@ -1461,9 +1695,11 @@ export default function IntelligentRoutingPlugin(input, options) {
   const runPendingTasks = async () => {
     await manageGroupCommit(opts, run);
     await manageGroupEdit(opts, run);
+    // 指纹与参考库是分钟级的：manageFingerprint / manageFpBank 只做判断，
+    // 真正的请求在后台跑，绝不 await 进 boot（否则版本文件不更新，页面一直转）。
     await manageFingerprint(opts, run);
     await manageFingerprintAction(opts);
-    await manageFpBank(opts);
+    await manageFpBank(opts, run);
     await manageCompressRule(opts, run);
     await manageImageScan(opts, run);
   };
@@ -1492,7 +1728,7 @@ export default function IntelligentRoutingPlugin(input, options) {
     const stAfter = await loadState();
     if (libraryToken > (num(stAfter.lastLibraryToken) || 0)) {
       stAfter.lastLibraryToken = libraryToken;
-      await saveState(stAfter);
+      await mutateState((s) => { s.lastLibraryToken = libraryToken; });
       await manageModelLibrary(opts, true, run);
     }
     await run(manual ? "manual" : "boot");
@@ -1516,7 +1752,7 @@ export default function IntelligentRoutingPlugin(input, options) {
       const jobState = await loadState();
       if (libraryToken > (num(jobState.lastLibraryToken) || 0)) {
         jobState.lastLibraryToken = libraryToken;
-        await saveState(jobState);
+        await mutateState((s) => { s.lastLibraryToken = libraryToken; });
         await manageModelLibrary(opts, true, run);
       }
       const token = num(mine.irRefreshAt) || 0;
@@ -1526,7 +1762,7 @@ export default function IntelligentRoutingPlugin(input, options) {
       if (token > (num(st.lastRefreshAt) || 0)) {
         log.info("manual refresh requested", { token });
         st.lastRefreshAt = token;
-        await saveState(st);
+        await mutateState((s) => { s.lastRefreshAt = token; });
         await run("manual", { forceSave: true });
       }
     } catch (err) { log.warn("manual watch failed", { msg: err?.message }); }
@@ -1591,10 +1827,14 @@ export default function IntelligentRoutingPlugin(input, options) {
     // 插件，插件卡片上就多出一个「供应商」标签，而 IR 只提供页面与路由中间件。
     async dispose() {
       disposed = true;
+      pluginDisposed = true;
       for (const t of timers) { clearTimeout(t); clearInterval(t); }
       timers.length = 0;
       try { await flushUsageIndex(USAGE_INDEX); } catch (err) { log.error("flush index failed", { msg: err?.message }); }
+      // 排队的写入要在退出前落完：否则下一个宿主（或测试里手写的 state）
+      // 会被这份迟到的旧快照盖掉。
       await jobQueue;
+      await stateWrite;
       log.info("plugin disposed");
       await log.flush();
     },

@@ -1675,10 +1675,52 @@
     seenNotices.add(key);
     return false;
   }
+  // 长任务卡住时页面自救：宿主被 magpie 重启后可能压根没再起来（页面只读静态
+  // 文件、没人叫它就不跑）。页面写一个 irResumeAt 选项，magpie 因此启动宿主，
+  // 新宿主的 boot 会从运行文件接着跑。任务在跑时宿主每 5 秒写一次心跳，
+  // 所以只有「确实很久没动静」才催，而且最多催 6 次。
+  const RESUME_AFTER_MS = 15000;
+  const nudgeCounts = new Map();
+  let lastNudgeAt = 0;
+  function maybeResumeStaleJobs() {
+    const now = Date.now();
+    let stale = 0;
+    for (const kind of ["fingerprint", "fpbank"]) {
+      const j = state.jobs?.[kind];
+      if (!j || j.phase !== "running") { nudgeCounts.delete(kind); continue; }
+      const beat = Number(j.beat || j.updatedAt || 0);
+      if (beat && now - beat <= RESUME_AFTER_MS) { nudgeCounts.delete(kind); continue; }
+      const key = kind + ":" + (j.token || 0);
+      const n = nudgeCounts.get(key) || 0;
+      if (n >= 6) {
+        // 催了 6 次都没人应答：给个明确结论，别让按钮一直转。丢掉这个任务，
+        // 宿主之后补写的旧结果也不会再混进提示（abandonedJobs 那套机制）。
+        nudgeCounts.delete(key);
+        abandonedJobs.set(kind, Number(j.token) || 0);
+        const next = { ...state.jobs };
+        delete next[kind];
+        state.jobs = next;
+        if (kind === "fingerprint") state.fpBusy = false;
+        toast(kind === "fingerprint"
+          ? "指纹测试没有等到宿主回音（magpie 可能没有重新启动插件宿主）。做一次其它操作，再点一次「开始测试」即可。"
+          : "参考库更新没有等到宿主回音。再点一次「更新参考库」即可。", "bad");
+        continue;
+      }
+      nudgeCounts.set(key, n + 1);
+      stale++;
+    }
+    if (!stale || now - lastNudgeAt < RESUME_AFTER_MS) return;
+    lastNudgeAt = now;
+    // 只加一个时间戳：宿主看到它就把没跑完的任务接着跑，不动任何设置。
+    state.options = { ...state.options, irResumeAt: now };
+    void flushSave(false);
+  }
+
   async function pollJobs() {
     clearTimeout(jobPollTimer);
     const before = JSON.stringify(state.jobs || {});
     await loadJobs();
+    maybeResumeStaleJobs();
     const after = JSON.stringify(state.jobs || {});
     if (before !== after) {
       if (state.tab === "settings") renderSettings();
@@ -2838,7 +2880,7 @@
     const token = Date.now();
     fpState.cancelling = false;
     state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: "", modelId: model.id, modelName: model.name, rounds: fpState.rounds } };
-    state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 0, total: fpState.rounds } };
+    state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 1, total: fpState.rounds, roundDone: 0, roundTotal: 3, requestsDone: 0, requestsTotal: fpState.rounds * 3, stage: "start", beat: Date.now() } };
     state.fpBusy = true;
     toast("正在发送指纹请求…");
     await flushSave(false);
@@ -2858,6 +2900,16 @@
     state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: Number(job.token) } };
     await flushSave(false);
     toast("正在取消，已发出的请求会尽快中断…");
+    // 宿主可能根本没起来：8 秒还没变成终局就把按钮放开，页面继续自动催促，
+    // 不让「正在取消…」永远转下去。
+    clearTimeout(fpState.cancelTimer);
+    fpState.cancelTimer = setTimeout(() => {
+      if (!fpState.cancelling) return;
+      fpState.cancelling = false;
+      const now = state.jobs?.fingerprint || {};
+      if (now.phase === "running") toast("取消信号已发出，但宿主还没有回音；页面会继续自动催促恢复", "bad");
+      if (state.tab === "fingerprint") renderFingerprint();
+    }, 8000);
     clearTimeout(jobPollTimer);
     pollJobs();
   }
@@ -2867,7 +2919,7 @@
     if (job.phase === "running") return;
     const token = Date.now();
     state.options = { ...state.options, irFpBankRefreshAt: token };
-    state.jobs = { ...state.jobs, fpbank: { phase: "running", token } };
+    state.jobs = { ...state.jobs, fpbank: { phase: "running", token, stage: "download", beat: Date.now() } };
     await flushSave(false);
     renderFingerprint();
     toast("正在下载参考库…");
@@ -2902,11 +2954,30 @@
     const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
     const jobModel = job.modelId ? rows.flatMap((r) => r.models || []).find((m) => m.id === job.modelId) : null;
     const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
-    const jobLabel = (jobProviderName ? esc(jobProviderName) : "") + (jobModel ? " · " + esc(jobModel.name || jobModel.id) : (job.modelName ? " · " + esc(job.modelName) : ""));
+    // 这里拼的是纯文本，最后由 esc(progressText()) 统一转义，别重复转义。
+    const jobLabel = (jobProviderName || "") + (jobModel ? " · " + (jobModel.name || jobModel.id) : (job.modelName ? " · " + job.modelName : ""));
+    // 进度按请求走：宿主每落一条样本就写一次 job，页面把这些数字直接摆出来，
+    // 不再只显示「第 0 / 1 轮」那种看起来没动的字样。
+    const roundNow = Math.max(1, Number(job.round) || 1), roundTotal = Number(job.total) || fpState.rounds;
+    const roundDone = Number(job.roundDone) || 0, roundSize = Number(job.roundTotal) || 3;
+    const answered = Number(job.requestsDone) || 0, asked = Number(job.requestsTotal) || roundTotal * 3;
+    const beat = Number(job.beat || job.updatedAt || 0);
+    const quietMs = beat ? Date.now() - beat : 0;
+    const recovering = running && !fpState.cancelling && quietMs > 15000;
+    const progressText = () => {
+      if (fpState.cancelling) return "正在取消，已发出的请求会尽快中断…";
+      if (job.stage === "bank") return "正在准备参考库：首次测试要先下载约 6.7 MB 的指纹数据，之后走本地缓存。";
+      if (job.stage === "retry" || job.detail) return job.detail || "宿主重启打断了这一轮，正在接着跑…";
+      return "正在测试" + (jobLabel ? "：" + jobLabel : "") +
+        " · 第 " + roundNow + " / " + roundTotal + " 轮" +
+        " · 本轮 " + Math.min(roundDone, roundSize) + " / " + roundSize + " 已返回" +
+        " · 累计 " + answered + " / " + asked + " 个请求" +
+        (Number(job.failed) ? "（" + Number(job.failed) + " 个失败，正在重试）" : "") +
+        (job.bankAt ? " · 参考库 " + (fmtTime(job.bankAt) || "") : "");
+    };
     const progress = running
-      ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span>' + (job.stage === "bank"
-        ? "正在准备参考库：首次测试要先下载约 6.7 MB 的指纹数据，之后走本地缓存。"
-        : (fpState.cancelling ? "正在取消，等这一轮请求返回…" : "正在测试" + (jobLabel ? "：" + jobLabel : "") + " · 第 " + (Number(job.round) || 0) + " / " + (Number(job.total) || fpState.rounds) + " 轮") + (job.bankAt ? " · 参考库 " + esc(fmtTime(job.bankAt) || "") : "")) + '</div>'
+      ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span><span class="fp-progress-text">' + esc(progressText()) + '</span>' +
+        (recovering ? '<span class="dim">宿主 ' + Math.round(quietMs / 1000) + ' 秒没有回音，正在尝试恢复…</span>' : "") + '</div>'
       : job.phase === "cancelled" ? '<div class="fp-progress"><span class="dim">上次测试已取消</span></div>'
       : job.phase === "error" ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + '</div>' : "";
     const latest = records[0] || null;
@@ -2915,7 +2986,7 @@
       '<section class="fp-card">' +
         '<div class="fp-head"><h2>模型指纹</h2>' +
           '<div class="fp-head-side"><span class="fp-bank">参考库 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + '</span>' +
-          '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + '>' + (bankBusy ? "更新中…" : "更新参考库") + '</button></div>' +
+          '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考库" : "下载最新的参考库并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考库") + '</button></div>' +
         '</div>' +
         '<p class="setting-note">选一个已启用供应商里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。按供应商选择：同一供应商的账号共用一套模型目录，测哪个账号结论都一样。</p>' +
         '<div class="fp-controls">' +
@@ -3031,6 +3102,8 @@
   });
 
   // ── 设置 ────────────────────────────────────────────
+  // 只做一次：把「跟随 upstreamGuard」的老配置补成显式的 messageGuard。
+  let guardMigrated = false;
   function renderSettings() {
     const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
     // 上下文压缩模型：按速度从快到慢列出来；勾选后按续航从高到低使用。
@@ -3070,7 +3143,7 @@
         {k:"balanceProbe",b:"余额兜底探测",s:"手动刷新时请求一次 magpie 的全量额度刷新",toggle:true,v:st.balanceProbe===true},
         {k:"archive",b:"请求存档",s:"续航估算依赖 magpie 的请求记录",v:d?(d.archiveOn?"已开启":"未开启"):"尚未获取"},
         {k:"ver",b:"插件版本",s:"检查时间 "+(fmtTime(state.checked)||"尚未获取"),v:d?d.v:"尚未获取"},
-        {k:"log",b:"日志文件",s:"超过 512 KB 自动轮转",v:state.logFile||"尚未获取"}
+        {k:"log",b:"日志文件",s:"超过 512 KB 自动轮转",v:state.logFile||"尚未获取",title:state.logFile||""}
       ]},
       {t:"写入",rows:[
         {k:"safe",b:"配置写入范围",s:"路由组方案点击保存后才写入 providers.json；每次写入前保留备份",v:"显式保存"}
@@ -3087,10 +3160,17 @@
     const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";
     const guardOn=st.upstreamGuard===true;
     const keywords=Array.isArray(st.upstreamKeywords)?st.upstreamKeywords:["API不可调用"];
-    const messageOn=st.messageGuard!==false&&(st.messageGuard===true||guardOn);
+    // 老配置只有一个开关：messageGuard 缺省时跟随 upstreamGuard。这里把那个
+    // 有效值落成显式的，之后两张卡各管各的，不会再「一起亮、一起灭」。
+    if(st.messageGuard===undefined&&guardOn&&!guardMigrated){
+      guardMigrated=true;
+      state.settings={...state.settings,messageGuard:true};
+      touchConfig();
+    }
+    const messageOn=st.messageGuard===true;
     const messageKeywords=Array.isArray(st.messageKeywords)?st.messageKeywords:[];
     const rowHtml=(r)=>{
-      const ctl=r.toggle?'<button class="switch'+(r.v?" on":"")+'" type="button" data-set="'+r.k+'" aria-label="'+esc(r.b)+'"></button>':'<span class="val">'+esc(r.v)+"</span>";
+      const ctl=r.toggle?'<button class="switch'+(r.v?" on":"")+'" type="button" data-set="'+r.k+'" aria-label="'+esc(r.b)+'"></button>':'<span class="val"'+(r.title?' title="'+esc(r.title)+'"':"")+'>'+esc(r.v)+"</span>";
       return '<div class="set-row"><div class="lbl"><b>'+esc(r.b)+"</b><span>"+esc(r.s)+"</span></div>"+ctl+"</div>";
     };
     $("#settings").innerHTML=
@@ -3181,13 +3261,9 @@
       cur.splice(Number(del.dataset.keywordDel),1);state.settings={...state.settings,upstreamKeywords:cur};touchConfig();renderSettings();toast("已删除关键词「"+(word||"")+"」");return;}
     const b=e.target.closest('button[data-set]');if(!b)return;
     const k=b.dataset.set;
-    if(k==="messageGuard"){
-      // 老配置没有 messageGuard：它跟随 upstreamGuard，因此第一次点击必须是“关”。
-      const on = state.settings.messageGuard !== false && (state.settings.messageGuard === true || state.settings.upstreamGuard === true);
-      state.settings = { ...state.settings, messageGuard: !on };
-    } else {
-      state.settings={...state.settings,[k]:!(state.settings[k]===true)};
-    }
+    // 每个开关只写自己那一个键：上游正文检测（upstreamGuard）与错误处理
+    // （messageGuard）互不牵连，想只开一个就只开一个。
+    state.settings={...state.settings,[k]:!(state.settings[k]===true)};
     b.classList.toggle("on", state.settings[k]===true);touchConfig();
     if(k==="hideEmpty")renderEndurance();
     if(k==="upstreamGuard"||k==="messageGuard"||k==="compressOn"||k==="imageRewrite")renderSettings();
