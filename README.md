@@ -201,3 +201,5 @@ node test-v07-features.mjs
 - 关键词包含 `magpie-plugin` 与 `magpie-page`，在 magpie 插件市场里按插件分类显示。
 - 不声明 `config()` / `models()` 钩子：那两个钩子会让 magpie 把插件当成声明供应商的插件，卡片上多出「供应商」标签。
 - 不声明 `magpie.options`：所有设置都在插件页面里。
+- **插件图标**：magpie 的插件列表 / 供应商卡片读 `package.json` 的 `magpie.icon`，只收 https URL 或 data URI——所以这里放的是 `page/icon.svg` 的 base64 data URI（离线可用，不依赖 GitHub raw）。`magpie.page.icon` 指向同一个 SVG，供页面 favicon 使用；页面顶栏徽标是内联的同款路由标记（currentColor，跟随主题强调色）。
+- **版本与更新**：版本号在 `package.json` 的 `version` 和 `host.js` 的 `VERSION` 两处，改一处就要同步另一处。发版时打 `vX.Y.Z` 标签并建 GitHub Release——magpie 的 autoUpdate 读 `releases/latest`，没有 Release 时它只跟默认分支的头提交。

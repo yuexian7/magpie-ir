@@ -1,6 +1,6 @@
 {
   "name": "magpie-intelligent-routing",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "IR：magpie 的额度续航估算、智能路由与模型指纹工具，全部设置在插件页面里。",
   "type": "module",
   "main": "host.js",
@@ -20,6 +20,7 @@
       "zh": "读取 magpie 各账号的额度与用量样本，估算每个模型的续航，按可配置规则编排路由组，并能对可疑模型做指纹比对。",
       "en": "Reads magpie account quotas and usage samples, estimates per-model endurance, orchestrates route groups by configurable rules, and fingerprints suspicious models."
     },
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8IS0tIElS77ya5pm66IO96Lev55Sx44CC5rex6Imy5ZyG6KeS55Om54mHICsg5LiA5Liq5p6i57q95YiG5Ye65LiJ5p2h6Lev5b6E77yM5Lit6Ze06YKj5p2h77yI6KKr6YCJ5Lit55qE77yJ55So55Cl54+A6Imy54K55Lqu44CCCiAgICAgICAxNnB4IOS4i+S7jeeci+W+l+a4he+8mueyl+aPj+i+ueOAgeWchuWktOOAgeS4ieiJsuWxguasoeOAgiAtLT4KICA8cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNCIgZmlsbD0iIzE5MWMyMyIvPgogIDxyZWN0IHg9IjEiIHk9IjEiIHdpZHRoPSI2MiIgaGVpZ2h0PSI2MiIgcng9IjEzIiBmaWxsPSJub25lIiBzdHJva2U9IiMyYjMxNDAiIHN0cm9rZS13aWR0aD0iMS41Ii8+CiAgPGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOGI5Y2ZmIiBzdHJva2Utd2lkdGg9IjQiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCI+CiAgICA8cGF0aCBkPSJNMTkgMzJoMTMiLz4KICAgIDxwYXRoIGQ9Ik0zMiAzMmM2IDAgNi0xNSAxMi0xNSIvPgogICAgPHBhdGggZD0iTTMyIDMyaDEyIi8+CiAgICA8cGF0aCBkPSJNMzIgMzJjNiAwIDYgMTUgMTIgMTUiLz4KICA8L2c+CiAgPGNpcmNsZSBjeD0iMTkiIGN5PSIzMiIgcj0iNS41IiBmaWxsPSIjOGI5Y2ZmIi8+CiAgPGNpcmNsZSBjeD0iNDQiIGN5PSIxNyIgcj0iMy41IiBmaWxsPSIjNWY2Zjk1Ii8+CiAgPGNpcmNsZSBjeD0iNDQiIGN5PSI0NyIgcj0iMy41IiBmaWxsPSIjNWY2Zjk1Ii8+CiAgPGNpcmNsZSBjeD0iNDYiIGN5PSIzMiIgcj0iNSIgZmlsbD0iI2Y2YjkzYiIvPgo8L3N2Zz4=",
     "page": {
       "title": "IR",
       "titles": {
