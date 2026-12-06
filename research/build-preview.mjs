@@ -34,6 +34,8 @@ writeFileSync(join(out, "page-endurance-open.html"),
 // 深色主题：magpie 给 <html> 打 data-theme，预览里自己也打一份，核对深色对比度。
 writeFileSync(join(out, "page-endurance-dark.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="endurance"; window.__IR_OPEN_ALL__=true; document.documentElement.dataset.theme="dark";</script>\n</head>'));
+writeFileSync(join(out, "page-settings-dark.html"),
+  html.replace("</head>", '<script>window.__IR_TAB__="settings"; document.documentElement.dataset.theme="dark";</script>\n</head>'));
 writeFileSync(join(out, "page-fingerprint-dark.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="fingerprint"; document.documentElement.dataset.theme="dark";</script>\n</head>'));
 // 确认框：进设置页后自动点一个关键词删除，截图用。

@@ -1,59 +1,80 @@
-// 冒烟：压缩规则写入 + 图片扫描的宿主路径（用假 config 目录，不碰真实 magpie）
+// 冒烟：压缩规则写入 / 取消（含状态丢失）的宿主路径（用假 config 目录，不碰真实 magpie）
 import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SRC = dirname(fileURLToPath(import.meta.url));
-const WORK = mkdtempSync(join(tmpdir(), "ir-compress-"));
-for (const f of ["host.js", "routing-core.mjs", "package.json"]) cpSync(join(SRC, "..", f), join(WORK, f));
-for (const d of ["lib", "page"]) cpSync(join(SRC, "..", d), join(WORK, d), { recursive: true });
+let bad = 0;
+const want = (ok, name) => { if (!ok) { bad++; console.log("FAIL", name); } else console.log("ok", name); };
 
-// 假 config：两组，一组已有第三方压缩规则（应跳过），一组没有（应写入）
-const CFG = join(WORK, "cfg");
-mkdirSync(CFG, { recursive: true });
-writeFileSync(join(CFG, "providers.json"), JSON.stringify({
-  providers: [],
-  groups: [
-    { id: "g1", name: "已有压缩规则", models: [], rules: [{ use: "x/y", compact: true }] },
-    { id: "g2", name: "没有压缩规则", models: [], rules: [] },
-  ],
-}, null, 2));
-writeFileSync(join(CFG, "settings.json"), JSON.stringify({}));
-writeFileSync(join(CFG, "plugin-providers.json"), "[]");
-writeFileSync(join(CFG, "quotas.json"), "{}");
+function makeWork(tag) {
+  const WORK = mkdtempSync(join(tmpdir(), "ir-compress-" + tag + "-"));
+  for (const f of ["host.js", "routing-core.mjs", "package.json"]) cpSync(join(SRC, "..", f), join(WORK, f));
+  for (const d of ["lib", "page"]) cpSync(join(SRC, "..", d), join(WORK, d), { recursive: true });
+  const CFG = join(WORK, "cfg");
+  mkdirSync(CFG, { recursive: true });
+  writeFileSync(join(CFG, "providers.json"), JSON.stringify({
+    providers: [],
+    groups: [
+      { id: "g1", name: "已有压缩规则", models: [], rules: [{ use: "x/y", compact: true }] },
+      { id: "g2", name: "没有压缩规则", models: [], rules: [] },
+    ],
+  }, null, 2));
+  writeFileSync(join(CFG, "settings.json"), "{}");
+  writeFileSync(join(CFG, "plugin-providers.json"), "[]");
+  writeFileSync(join(CFG, "quotas.json"), "{}");
+  return { WORK, CFG };
+}
 
-const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href)).default;
-const p = plugin({ directory: CFG }, {
-  disableModelLibrary: true,
-  irCompressRule: { token: Date.now(), enabled: true, models: ["a/modelA", "b/modelB"] },
-});
-// 等宿主跑一轮 + 手动 watcher 触发
-for (let i = 0; i < 60; i++) await new Promise((r) => setTimeout(r, 250));
-await p.dispose?.();
+async function runHost(WORK, CFG, options, ms) {
+  const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href + "?t=" + Date.now())).default;
+  const p = plugin({ directory: CFG }, { disableModelLibrary: true, ...options });
+  for (let i = 0; i < Math.ceil((ms || 4000) / 250); i++) await new Promise((r) => setTimeout(r, 250));
+  await p.dispose?.();
+}
 
-const after = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
-const g1 = after.groups.find((g) => g.id === "g1");
-const g2 = after.groups.find((g) => g.id === "g2");
-console.log("g1 未动:", g1.rules.length === 1 && g1.rules[0].compact === true && g1.rules[0].use === "x/y");
-console.log("g2 写入:", g2.rules.length === 1 && g2.rules[0].compact === true && g2.rules[0].use === "a/modelA" && g2.rules[0].more && g2.rules[0].more.join(",") === "b/modelB");
+const groupsOf = (CFG) => JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8")).groups;
 
-// 关闭后再写入：应撤掉插件加的规则，保留第三方
-// irRefreshAt 让配置指纹变化，触发完整 boot 路径（生产里是 options.set → 配置 watcher）
-const p2 = plugin({ directory: CFG }, {
-  disableModelLibrary: true,
-  irRefreshAt: Date.now() + 2000,
-  irCompressRule: { token: Date.now() + 1000, enabled: false, models: [] },
-});
-for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 250));
-await p2.dispose?.();
-const after2 = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
-const g2b = after2.groups.find((g) => g.id === "g2");
-const g1b = after2.groups.find((g) => g.id === "g1");
-console.log("g2 撤销:", g2b.rules.length === 0);
-console.log("g1 仍保留:", g1b.rules.length === 1);
+// ── 场景 1：写入 → 取消（状态完整）
+{
+  const { WORK, CFG } = makeWork("a");
+  await runHost(WORK, CFG, { irCompressRule: { token: Date.now(), enabled: true, models: ["a/modelA", "b/modelB"] } });
+  let gs = groupsOf(CFG);
+  want(gs.find((g) => g.id === "g1").rules.length === 1, "已有压缩规则的组不动");
+  want(gs.find((g) => g.id === "g2").rules[0]?.use === "a/modelA" && gs.find((g) => g.id === "g2").rules[0].more?.[0] === "b/modelB", "写入 use/more");
+  await runHost(WORK, CFG, { irCompressRule: { token: Date.now() + 1000, enabled: false, models: ["a/modelA", "b/modelB"] } });
+  gs = groupsOf(CFG);
+  want(gs.find((g) => g.id === "g2").rules.length === 0, "取消后插件规则被撤掉");
+  want(gs.find((g) => g.id === "g1").rules.length === 1, "第三方规则保留");
+  want(existsSync(join(WORK, "backups")), "写入前有备份");
+  rmSync(WORK, { recursive: true, force: true });
+}
 
-// 备份目录存在
-console.log("备份存在:", existsSync(join(WORK, "backups")));
-rmSync(WORK, { recursive: true, force: true });
-process.exit(0);
+// ── 场景 2：写入 → 状态文件被清掉（模拟 magpie 重启/清理）→ 只用页面带来的模型清单取消
+{
+  const { WORK, CFG } = makeWork("b");
+  await runHost(WORK, CFG, { irCompressRule: { token: Date.now(), enabled: true, models: ["a/modelA", "b/modelB"] } });
+  want(groupsOf(CFG).find((g) => g.id === "g2").rules.length === 1, "先写入一条规则");
+  // 抹掉插件状态：签名表和模型清单都没了
+  for (const f of [".ir-state.json", ".intelligent-routing-state.json"]) rmSync(join(WORK, f), { force: true });
+  await runHost(WORK, CFG, { irCompressRule: { token: Date.now() + 5000, enabled: false, models: ["a/modelA", "b/modelB"] } });
+  const gs = groupsOf(CFG);
+  want(gs.find((g) => g.id === "g2").rules.length === 0, "状态丢失后仍能取消（按页面带来的模型清单）");
+  want(gs.find((g) => g.id === "g1").rules.length === 1, "状态丢失时第三方规则仍然保留");
+  rmSync(WORK, { recursive: true, force: true });
+}
+
+// ── 场景 3：没有插件写过的规则时取消 → 不报错、不改任何东西
+{
+  const { WORK, CFG } = makeWork("c");
+  await runHost(WORK, CFG, { irCompressRule: { token: Date.now(), enabled: false, models: ["c/nothing"] } });
+  const gs = groupsOf(CFG);
+  want(gs.find((g) => g.id === "g2").rules.length === 0 && gs.find((g) => g.id === "g1").rules.length === 1, "没有可撤的规则时保持原样");
+  const jobs = JSON.parse(readFileSync(join(WORK, ".ir-jobs.json"), "utf8"));
+  want(jobs.compress?.phase === "done" && jobs.compress?.removed === 0, "任务正常结束（phase=done, removed=0）");
+  rmSync(WORK, { recursive: true, force: true });
+}
+
+console.log(bad ? "FAIL " + bad : "compress smoke ok");
+process.exit(bad ? 1 : 0);

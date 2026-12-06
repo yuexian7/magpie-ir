@@ -152,7 +152,6 @@
     logFile: "",
     // 只保留模型库和路由组保存任务；模型探测已从页面移除。
     jobs: {},
-    jobNotice: "",
     dirty: false,
     optsLoaded: false,
     loaded: false,
@@ -1610,11 +1609,43 @@
     openMenu(btn, items);
   });
 
+  // 页面点出来的动作（写压缩规则、识别图片…）先记成本地「进行中」。
+  // 宿主的 jobs.js 可能还没写上这一项，直接整份替换会把本地状态冲掉，
+  // 页面就永远收不到结果：按钮一直转、提示一直停在「正在取消」。
+  const pendingJobs = new Map();     // kind → { token, at }
+  // 超时放弃的任务：记下它的 token，之后宿主再写回旧 token 的结果也不提示，
+  // 免得用户看到的是上一次动作的结论。新一次动作 token 更大，照常处理。
+  const abandonedJobs = new Map();   // kind → token
+  const PENDING_MS = 25000;
+  function markPending(kind, token) { pendingJobs.set(kind, { token, at: Date.now() }); }
   async function loadJobs() {
     try {
       await inject("jobs.js?_=" + Date.now(), "ir-jobs");
-      state.jobs = window.__IR_JOBS__ || {};
-      delete state.jobs.probe;
+      const host = { ...(window.__IR_JOBS__ || {}) };
+      delete host.probe;
+      const merged = { ...host };
+      // 放弃过的旧任务：宿主后来补写的旧结果直接忽略，不再混进本轮提示。
+      for (const [kind, token] of abandonedJobs) {
+        const h = merged[kind];
+        if (h && Number(h.token || 0) <= Number(token)) delete merged[kind];
+      }
+      for (const [kind, p] of pendingJobs) {
+        const h = merged[kind];
+        const sameToken = h && Number(h.token) === Number(p.token);
+        const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled");
+        const expired = Date.now() - p.at > PENDING_MS;
+        if (terminal) { pendingJobs.delete(kind); continue; }
+        if (expired) {
+          pendingJobs.delete(kind);
+          abandonedJobs.set(kind, p.token);
+          // 宿主没回话（可能刚被 magpie 重启、或这次动作没被读到）：给出明确结论，
+          // 不再让按钮和提示永远停在「进行中」。
+          merged[kind] = { phase: "timeout", token: p.token, error: "宿主没有回应这次操作，可能刚重启过；再点一次就会重试" };
+          continue;
+        }
+        merged[kind] = { ...(h || {}), phase: "running", token: p.token, local: true };
+      }
+      state.jobs = merged;
     } catch {}
     return state.jobs;
   }
@@ -1636,6 +1667,14 @@
     return false;
   }
   let jobPollTimer = 0;
+  // 每个任务按 token + phase 只弹一次结果提示。以前用一个字符串互相覆盖，
+  // 压缩规则和图片识别几乎同时结束时会来回冲掉标记、重复弹窗。
+  const seenNotices = new Set();
+  function seenNotice(key) {
+    if (seenNotices.has(key)) return true;
+    seenNotices.add(key);
+    return false;
+  }
   async function pollJobs() {
     clearTimeout(jobPollTimer);
     const before = JSON.stringify(state.jobs || {});
@@ -1644,48 +1683,41 @@
     if (before !== after) {
       if (state.tab === "settings") renderSettings();
       const g = state.jobs?.groups;
-      if (g && g.phase === "done" && state.jobNotice !== "g" + g.token) { state.jobNotice = "g" + g.token; toast("路由组已保存"); }
-      if (g && g.phase === "error" && state.jobNotice !== "g" + g.token) { state.jobNotice = "g" + g.token; toast(g.error || "路由组保存失败"); }
+      if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
+      if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
       const l = state.jobs?.library, lt = "l" + (l?.fetchedAt || l?.count || l?.phase);
-      if (l && l.phase === "done" && state.jobNotice !== lt) {
-        state.jobNotice = lt;
+      if (l && l.phase === "done" && !seenNotice(lt)) {
         toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型）" : ""));
       }
-      if (l && l.phase === "error" && state.jobNotice !== lt) {
-        state.jobNotice = lt;
+      if (l && l.phase === "error" && !seenNotice(lt)) {
         toast("模型库更新失败：" + (l.error || "未知错误"), "bad");
       }
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
-      if (ge && ge.phase === "done" && state.jobNotice !== get) {
-        state.jobNotice = get;
+      if (ge && ge.phase === "done" && !seenNotice(get)) {
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
         state.batchEdit = { routing: "", affinity: "", context: "", unlists: "", hidden: "", levels: "", match: "" };
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
       }
-      if (ge && ge.phase === "error" && state.jobNotice !== get) {
-        state.jobNotice = get;
+      if (ge && ge.phase === "error" && !seenNotice(get)) {
         toast(ge.error || "批量修改失败", "bad");
       }
       // 指纹测试：跑的时候更新进度，结束就读回历史记录。
       const f = state.jobs?.fingerprint, ft = "f" + (f?.token || 0) + (f?.phase || "");
-      if (f && f.phase === "done" && state.jobNotice !== ft) {
-        state.jobNotice = ft;
+      if (f && f.phase === "done" && !seenNotice(ft)) {
         state.fpBusy = false;
         fpState.cancelling = false;
         toast(f.decision === "scored" || f.decision === "partial" ? "指纹测试完成" : "指纹测试完成，但没有可比的模型", f.decision === "unscorable" || f.decision === "not_model" ? "bad" : "good");
         state.fpOpen = null;
         void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
       }
-      if (f && f.phase === "error" && state.jobNotice !== ft) {
-        state.jobNotice = ft;
+      if (f && f.phase === "error" && !seenNotice(ft)) {
         state.fpBusy = false;
         fpState.cancelling = false;
         toast("指纹测试失败：" + (f.error || "未知错误"), "bad");
         if (state.tab === "fingerprint") renderFingerprint();
       }
-      if (f && f.phase === "cancelled" && state.jobNotice !== ft) {
-        state.jobNotice = ft;
+      if (f && f.phase === "cancelled" && !seenNotice(ft)) {
         state.fpBusy = false;
         fpState.cancelling = false;
         toast("已取消指纹测试");
@@ -1694,49 +1726,53 @@
       if (f && f.phase === "running" && state.tab === "fingerprint") renderFingerprint();
       // 参考库更新是真正的下载请求，进度和结果都要说清。
       const fb = state.jobs?.fpbank, fbt = "fb" + (fb?.token || 0) + (fb?.phase || "");
-      if (fb && fb.phase === "done" && state.jobNotice !== fbt) {
-        state.jobNotice = fbt;
+      if (fb && fb.phase === "done" && !seenNotice(fbt)) {
         const when = fmtTime(fb.builtAt) || "";
         toast(fb.changed ? "参考库已更新" + (when ? "（" + when + "）" : "") : "参考库已是最新" + (when ? "（" + when + "）" : ""), "good");
         if (state.tab === "fingerprint") renderFingerprint();
         void refresh(true);
       }
-      if (fb && fb.phase === "error" && state.jobNotice !== fbt) {
-        state.jobNotice = fbt;
+      if (fb && fb.phase === "error" && !seenNotice(fbt)) {
         toast("参考库更新失败：" + (fb.error || "未知错误"), "bad");
         if (state.tab === "fingerprint") renderFingerprint();
       }
       if (fb && fb.phase === "running" && state.tab === "fingerprint") renderFingerprint();
       const cp = state.jobs?.compress, cpt = "cp" + (cp?.token || 0) + (cp?.phase || "");
-      if (cp && cp.phase === "done" && state.jobNotice !== cpt) {
-        state.jobNotice = cpt;
-        toast("压缩规则已写入 " + (cp.added || 0) + " 个路由组，撤掉 " + (cp.removed || 0) + " 条旧规则", cp.error ? "bad" : "good");
+      if (cp && cp.phase === "done" && !seenNotice(cpt)) {
+        const added = cp.added || 0, removed = cp.removed || 0;
+        if (added) toast("压缩规则已写入 " + added + " 个路由组" + (removed ? "，撤掉 " + removed + " 条旧规则" : ""), "good");
+        else if (removed) toast("已撤掉插件写过的 " + removed + " 条压缩规则", "good");
+        else toast("没有找到插件写过的压缩规则（可能已被 magpie 重启或手动改过），现在没有可撤的了", "good");
         if (state.tab === "settings") renderSettings();
       }
-      if (cp && cp.phase === "error" && state.jobNotice !== cpt) {
-        state.jobNotice = cpt;
+      if (cp && cp.phase === "error" && !seenNotice(cpt)) {
         toast("压缩规则写入失败：" + (cp.error || "未知错误"), "bad");
         if (state.tab === "settings") renderSettings();
       }
+      if (cp && cp.phase === "timeout" && !seenNotice(cpt)) {
+        toast(cp.error || "宿主没有回应这次操作", "bad");
+        if (state.tab === "settings") renderSettings();
+      }
       const im = state.jobs?.images, imt = "im" + (im?.token || 0) + (im?.phase || "");
-      if (im && im.phase === "done" && state.jobNotice !== imt) {
-        state.jobNotice = imt;
+      if (im && im.phase === "done" && !seenNotice(imt)) {
         toast("图片识别完成：新增 " + (im.added || 0) + " 张，共 " + (im.total || 0) + " 张" + (im.failed ? "，失败 " + im.failed + " 张" : ""), im.failed ? "bad" : "good");
         if (state.tab === "settings") renderSettings();
       }
-      if (im && im.phase === "error" && state.jobNotice !== imt) {
-        state.jobNotice = imt;
+      if (im && im.phase === "error" && !seenNotice(imt)) {
         toast("图片识别失败：" + (im.error || "未知错误"), "bad");
         if (state.tab === "settings") renderSettings();
       }
+      if (im && im.phase === "timeout" && !seenNotice(imt)) {
+        toast(im.error || "宿主没有回应这次操作", "bad");
+        if (state.tab === "settings") renderSettings();
+      }
       const fa = state.jobs?.fingerprints, fat = "fa" + (fa?.updatedAt || 0);
-      if (fa && fa.phase === "done" && state.jobNotice !== fat) {
-        state.jobNotice = fat;
+      if (fa && fa.phase === "done" && !seenNotice(fat)) {
         void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
       }
     }
     const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
-    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.images?.phase === "running";
+    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.images?.phase === "running" || pendingJobs.size > 0;
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
     if (active) jobPollTimer = setTimeout(pollJobs, 700);
   }
@@ -3075,7 +3111,7 @@
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）会先用这里勾选的模型：按续航从高到低尝试，全部失败再回到请求自己的模型。路由组里已经有 magpie 或第三方插件的压缩规则时不动它们。这一项对所有请求生效，不看是否用的本插件路由规则。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+
-      '<div class="set-actions"><span class="dim">'+(compressOrder||"还没勾选模型")+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?"写入中…":"写入路由组压缩规则")+'</button></div>'+
+      '<div class="set-actions"><span class="dim">'+(compressOrder||"还没勾选模型")+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?(compressOn?"正在写入…":"正在撤掉…"):(compressOn?"写入路由组压缩规则":"撤掉插件写过的压缩规则"))+'</button></div>'+
       '<p class="setting-note">写入前会备份 providers.json，只给还没有压缩规则的路由组加一条 compact 规则；关掉开关后再点一次写入，会撤掉插件加过的规则。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageRewrite" aria-label="图片重复发送"></button></div>'+
       '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一张图片只识别一次：识别结果存成文字，之后每个请求里这张图都换成这段文字，不再重复上传。识别只在新图片第一次出现时调用一次。</p>'+
@@ -3102,12 +3138,11 @@
       const endurance=(key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&x.account===acct);const m=r?(r.models||[]).find((x)=>x.id===mid):null;return m&&Number.isFinite(m.totalTokens)?m.totalTokens:0;};
       const models=picked.slice().sort((a,b)=>endurance(b)-endurance(a)).map((key)=>{const [pid,acct,mid]=String(key).split("|");return pid+"/"+mid;});
       if(on&&!models.length){toast("先勾选至少一个压缩模型");return;}
-      const ok=await confirmAction({title:"写入压缩规则",body:on?"给还没有压缩规则的路由组写入 "+models.length+" 个压缩模型？写入前会自动备份 providers.json。"
-
-:("撤掉插件给路由组写过的压缩规则？写入前会自动备份 providers.json。"),confirmLabel:on?"写入":"撤销",focus:"cancel"});
+      const ok = await confirmAction({ title: on ? "写入压缩规则" : "撤掉压缩规则", body: on ? "给还没有压缩规则的路由组写入 " + models.length + " 个压缩模型？写入前会自动备份 providers.json。" : "撤掉插件给路由组写过的压缩规则？写入前会自动备份 providers.json。", confirmLabel: on ? "写入" : "撤销", focus: "cancel" });
       if(!ok)return;
       const token=Date.now();
       state.options={...state.options,irCompressRule:{token,enabled:on,models}};
+      markPending("compress", token);
       state.jobs={...state.jobs,compress:{phase:"running",token}};
       await flushSave(false);
       toast(on?"正在把压缩规则写入路由组…":"正在撤掉插件写过的压缩规则…");
@@ -3118,6 +3153,7 @@
       if(!model){toast("先选一个识别模型");return;}
       const token=Date.now();
       state.options={...state.options,irImageScan:{token,model}};
+      markPending("images", token);
       state.jobs={...state.jobs,images:{phase:"running",token}};
       await flushSave(false);
       toast("正在识别最近请求里的图片…");

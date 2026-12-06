@@ -1336,13 +1336,34 @@ async function manageCompressRule(options, run) {
     const beforeText = await readFile(file, "utf8");
     const before = JSON.parse(beforeText);
     const prev = Array.isArray(st.compressRules) ? st.compressRules : [];
-    // 先撤掉插件上一次写的规则：按签名精确匹配，不碰用户或第三方写的规则。
+    const prevModels = Array.isArray(st.compressModels) ? st.compressModels.map(String) : [];
+    // 页面每次都会带上当前勾选的模型（关闭时也带着），状态丢了也能认出来。
+    const reqModels = Array.isArray(req.models) ? req.models.map(String).filter(Boolean) : [];
+    // 认出哪条规则是插件写的：
+    //   1. 签名表（group.id + use + more）里有 → 就是插件写的；
+    //   2. 签名表丢了（宿主重启、状态被清理）但记着上次写的模型 → 按模型集合认；
+    //   3. 都不满足 → 不动，留给用户或第三方插件。
+    const ours = (g, r) => {
+      if (!r || r.compact !== true) return false;
+      if (prev.includes(compressSig(g.id, r))) return true;
+      // 签名表都没了（宿主重启过、状态被清理过）：按模型集合认。优先用插件
+      // 上次写下的清单，其次用页面这次带来的勾选清单——两者都是插件自己写过的模型。
+      if (!prev.length) {
+        const pool = prevModels.length ? prevModels : reqModels;
+        if (pool.length) {
+          const use = String(r.use || "");
+          const more = Array.isArray(r.more) ? r.more.map(String) : [];
+          return pool.includes(use) && more.every((m) => pool.includes(m));
+        }
+      }
+      return false;
+    };
     let removed = 0;
     for (const g of before.groups || []) {
       if (!Array.isArray(g.rules)) continue;
       const keep = [];
       for (const r of g.rules) {
-        if (r && r.compact === true && prev.includes(compressSig(g.id, r))) { removed++; continue; }
+        if (ours(g, r)) { removed++; continue; }
         keep.push(r);
       }
       if (keep.length !== g.rules.length) g.rules = keep;
@@ -1364,6 +1385,8 @@ async function manageCompressRule(options, run) {
       }
     }
     st.compressRules = sigs;
+    // 记住写过的模型：签名表万一丢了，取消时还能按模型集合认出插件自己的规则。
+    if (req.enabled === true && models.length) st.compressModels = models;
     await saveState(st);
     if (removed || added) {
       await mkdir(join(DIR, "backups"), { recursive: true });
@@ -1371,7 +1394,7 @@ async function manageCompressRule(options, run) {
       await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
       clearFileCache();
     }
-    await updateJob("compress", { phase: "done", token, added, removed, error: "" });
+    await updateJob("compress", { phase: "done", token, added, removed, expected: prev.length, error: "" });
     if (added || removed) await run("manual", { forceSave: true });
   } catch (err) {
     await updateJob("compress", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
@@ -1432,8 +1455,22 @@ export default function IntelligentRoutingPlugin(input, options) {
   // 宿主是短命的：options.set 之后新起的宿主也要能处理手动刷新。
   // 先看 token 是否比上次处理过的新，是的话按 manual 算（这样即使数据没变，
   // 也会写 data-version.js，页面才知道刷新完成）。
+  // 待办任务与缓存新不新鲜无关：options.set 之后新起的宿主如果直接走
+  // bootQuickSkip 提前返回，页面就可能一直停在「正在取消 / 正在写入」。
+  // 这些函数都先比对 token，没有新动作时只多读一个小文件。
+  const runPendingTasks = async () => {
+    await manageGroupCommit(opts, run);
+    await manageGroupEdit(opts, run);
+    await manageFingerprint(opts, run);
+    await manageFingerprintAction(opts);
+    await manageFpBank(opts);
+    await manageCompressRule(opts, run);
+    await manageImageScan(opts, run);
+  };
   const boot = async () => {
     if (disposed) return;
+    // 先处理用户点过的动作（取消压缩规则、识别图片等），再判断缓存是否新鲜。
+    try { await runPendingTasks(); } catch (err) { log.warn("pending tasks failed", { msg: err?.message }); }
     // 没有新的用户动作、缓存仍新鲜：直接返回。这条路径只读几个小文件，
     // 不解析 usage / 模型库，也不重算 40 行 × 94 个模型。
     if (await bootQuickSkip(opts)) {
@@ -1450,13 +1487,7 @@ export default function IntelligentRoutingPlugin(input, options) {
       // 上一次都没算过（last=0）时按 boot 算；只有确实比上次新才当手动刷新
       manual = last > 0 && (num(opts.irRefreshAt) || 0) > last;
     } catch {}
-    await manageGroupCommit(opts, run);
-    await manageGroupEdit(opts, run);
-    await manageFingerprint(opts, run);
-    await manageFingerprintAction(opts);
-    await manageFpBank(opts);
-    await manageCompressRule(opts, run);
-    await manageImageScan(opts, run);
+    await runPendingTasks();
     const libraryToken = num(opts.irLibraryRefreshAt) || 0;
     const stAfter = await loadState();
     if (libraryToken > (num(stAfter.lastLibraryToken) || 0)) {
@@ -1480,13 +1511,7 @@ export default function IntelligentRoutingPlugin(input, options) {
       const mine = ownOptions(cur);
       if (!mine) return;
       applyOwnOptions(opts, mine, cfg);   // 让设置项改完就生效，不必等宿主重启
-      await manageGroupCommit(opts, run);
-      await manageGroupEdit(opts, run);
-      await manageFingerprint(opts, run);
-      await manageFingerprintAction(opts);
-      await manageFpBank(opts);
-      await manageCompressRule(opts, run);
-      await manageImageScan(opts, run);
+      await runPendingTasks();
       const libraryToken = num(mine.irLibraryRefreshAt) || 0;
       const jobState = await loadState();
       if (libraryToken > (num(jobState.lastLibraryToken) || 0)) {

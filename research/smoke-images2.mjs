@@ -12,7 +12,7 @@ const src = readFileSync(new URL("../routing.mjs", import.meta.url), "utf8");
 const url = "data:image/png;base64,AAAA";
 const h = imgHash(url);
 const patched = src.replace(
-  /"images":\s*\{"enabled":false,"descs":\{\}\}/,
+  /"images":\s*\{"enabled":(?:true|false),"descs":\{\}\}/,
   '"images":{"enabled":true,"descs":{"' + h + '":"一只橘猫坐在窗台上，看着外面的雨。"}}'
 );
 if (patched === src) throw new Error("DATA.images 注入失败：找不到占位符");
