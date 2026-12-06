@@ -26,6 +26,16 @@ bad.info("nope");
 await bad.flush();
 eq("bad path does not throw", true, true);
 
+const cappedFile = join(WORK, "audit.log");
+const capped = makeLogger(cappedFile, { mirror: false });
+for (let i = 0; i < 600; i++) capped.op("test.operation", { i, pad: "x".repeat(1900) });
+await capped.flush();
+const audit = readFileSync(cappedFile, "utf8");
+eq("audit is capped at 1 MiB", Buffer.byteLength(audit, "utf8") <= 1024 * 1024, true);
+eq("newest audit entry survives", audit.includes('"i":599'), true);
+eq("oldest audit entries were discarded", audit.includes('"i":0'), false);
+eq("every retained line is complete", audit.split("\n").filter(Boolean).every((line) => /^\d{4}-\d{2}-\d{2}T.* \[op\] test\.operation \{.*\}$/.test(line)), true);
+
 rmSync(WORK, { recursive: true, force: true });
 console.log("pass:", pass, "fail:", fail);
 process.exit(fail ? 1 : 0);

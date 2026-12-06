@@ -28,6 +28,10 @@ for (const page of ["endurance", "rules", "groups", "fingerprint", "settings"]) 
   const hook = '<script>window.__IR_TAB__="' + page + '";</script>\n</head>';
   writeFileSync(join(out, "page-" + page + ".html"), html.replace("</head>", hook));
 }
+// 路由预览：自动打开弹窗，核对 0 模型计数与已知模型名称。
+writeFileSync(join(out, "page-route-preview.html"),
+  html.replace("</head>", '<script>window.__IR_TAB__="rules";</script>\n</head>')
+    .replace("</body>", '<script>(function(){var n=0,t=setInterval(function(){var b=document.querySelector(\'[data-act="preview"]\');n++;if(b){b.click();clearInterval(t);setTimeout(function(){var g=document.querySelector(\'[data-rp="select"]\');if(g)g.click();},120);}else if(n>100)clearInterval(t);},30);})();</script>\n</body>'));
 // 展开全部账号的续航页：核对模型行的样本、近似值与续航口径。
 writeFileSync(join(out, "page-endurance-open.html"),
   html.replace("</head>", '<script>window.__IR_TAB__="endurance"; window.__IR_OPEN_ALL__=true;</script>\n</head>'));

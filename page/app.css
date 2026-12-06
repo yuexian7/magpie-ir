@@ -272,7 +272,6 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .badge.good { background: var(--good); }
 .badge.fair { background: var(--warn); }
 .badge.poor, .badge.none { background: var(--faint); }
-.stale { flex: none; font-size: 12px; color: var(--warn); }
 
 .bulk { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 8px 12px 8px 32px !important; background: var(--card-2); border-bottom: 1px solid var(--line-2); }
 .bulk .lbl { font-size: 12px; color: var(--muted); margin-right: 2px; }
@@ -436,17 +435,17 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .progress > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s linear; }
 .setting-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; max-width: 34em; }
 .warning-note { color: var(--warn); }
-/* 上下文压缩模型列表：按速度排列的多选行 */
+/* 半宽卡片固定两排：第一排供应商 + 模型，第二排其余数据。 */
 .compress-list { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; margin: 8px 0 4px; }
-.compress-row { display: grid; grid-template-columns: 20px minmax(90px, 1.2fr) minmax(120px, 1.4fr) minmax(70px, .8fr) minmax(70px, .8fr) minmax(60px, .6fr); gap: 8px; align-items: center; padding: 6px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+.compress-row { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 8px; row-gap: 4px; align-items: center; padding: 7px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; }
 .compress-row:hover { background: var(--card-2); }
-.compress-row input { width: 14px; height: 14px; margin: 0; }
-.compress-row .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compress-row .myc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compress-row .dim { font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compress-row input { grid-column: 1; grid-row: 1 / span 2; width: 14px; height: 14px; margin: 0; }
+.compress-ident { grid-column: 2; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; min-width: 0; }
+.compress-figures { grid-column: 2; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
+.compress-row .who, .compress-row .myc, .compress-row .dim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compress-row .dim { font-variant-numeric: tabular-nums; }
 .set-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 12px; }
 .set-actions .dim { min-width: 0; overflow-wrap: anywhere; }
-@media (max-width: 760px) { .compress-row { grid-template-columns: 20px 1fr 1fr; } .compress-row .dim:nth-of-type(n) { display: none; } }
 
 .keyword-add { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center; margin-top: 12px; font-size: 12px; }
 .keywords { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }

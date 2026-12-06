@@ -48,7 +48,6 @@ const MODEL_LIBRARY = join(DIR, ".ir-model-library.json");
 const JOBS = join(DIR, ".ir-jobs.json");
 const JOBS_JS = join(PAGE, "jobs.js");
 const ESTIMATES = join(DIR, ".ir-estimates.json");
-const IMAGES = join(DIR, ".ir-images.json");
 const FINGERPRINTS = join(DIR, ".ir-fingerprints.json");
 const FINGERPRINTS_JS = join(PAGE, "fingerprints.js");
 const FP_BANK = join(DIR, ".ir-fp-data.bin");
@@ -57,14 +56,14 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.2";
+const VERSION = "0.7.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
 const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（宿主是短命的）
 const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
 const FP_BANK_TRIES = 4;          // 「更新参考库」被宿主重启打断后，最多试几次
-const MANUAL_CANCEL_MS = 400;     // 运行中多久看一眼 plugins.json 里的取消意图
+const MANUAL_CANCEL_MS = 150;     // 运行中多久看一眼 plugins.json 里的取消意图
 
 const log = makeLogger(LOG_FILE);
 
@@ -76,7 +75,7 @@ function defaultConfigDir() {
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 // state 里这些键是「处理到哪个 token 了」的游标，只会往前走。
 const TOKEN_KEYS = ["lastRefreshAt", "lastFingerprint", "lastFpBankToken", "lastFpAction",
-  "lastLibraryToken", "lastGroupCommit", "lastGroupEdit", "lastCompressToken", "lastImageToken"];
+  "lastLibraryToken", "lastGroupCommit", "lastGroupEdit", "lastCompressToken"];
 
 // ---------------------------------------------------------------- 读 magpie 数据
 // 大文件（plugin-providers 1.2MB、quota-history 343KB）不是每次都变，
@@ -181,15 +180,13 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, images) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases) {
   return {
     v: VERSION,
     pools,
     providers,
     // 预览按模型逐条展示；运行时池子仍保持供应商级（Magpie 的限制）。
     modelInfo: modelInfo || {},
-    // 已识别图片的文字版：middleware 在 onRequest 里把同一张图换成这段文字。
-    images: images || { enabled: false, descs: {} },
     guard: guard || { enabled: false, keywords: [], limit: 100 },
     // 最近在报错的供应商 / 模型 → 避让到什么时候。策略把它们排到最后；
     // 模型级键是 provider|model，不牵连同供应商的其它模型。
@@ -240,47 +237,6 @@ for (var ai = 0; ai < (DATA.aliases || []).length; ai++) {
 }
 export function onUsage(row, options) { try { noteUsage(row); } catch (e) {} }
 
-// ---- 图片重复发送：同一张图第二次出现时，请求里只带识别出来的文字 ----
-const IMG = DATA.images || { enabled: false, descs: {} };
-function imgHash(str) {
-  var h = 0x811c9dc5 >>> 0;
-  for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
-  return h.toString(16) + ":" + str.length;
-}
-function imgUrlOf(part) {
-  if (!part || typeof part !== "object") return "";
-  if (typeof part.image_url === "string") return part.image_url;
-  if (part.image_url && typeof part.image_url.url === "string") return part.image_url.url;
-  var src = part.source || part;
-  if (src && typeof src.data === "string") return (src.media_type ? "data:" + src.media_type + ";" : "") + src.data;
-  if (src && typeof src.url === "string") return src.url;
-  if (typeof part.data === "string") return part.data;
-  if (typeof part.url === "string") return part.url;
-  return "";
-}
-function isImagePart(part) {
-  var t = part && part.type;
-  return t === "image_url" || t === "image" || t === "input_image" || (part && !!part.image_url);
-}
-export function onRequest(body, ctx) {
-  try {
-    if (!IMG.enabled || !body || typeof body !== "object") return body;
-    var msgs = Array.isArray(body.messages) ? body.messages : (Array.isArray(body.input) ? body.input : null);
-    if (!msgs) return body;
-    for (var i = 0; i < msgs.length; i++) {
-      var m = msgs[i];
-      if (!m || !Array.isArray(m.content)) continue;
-      for (var j = 0; j < m.content.length; j++) {
-        var p = m.content[j];
-        if (!isImagePart(p)) continue;
-        var url = imgUrlOf(p);
-        var desc = url ? IMG.descs[imgHash(url)] : "";
-        if (desc) m.content[j] = { type: "text", text: "[图片内容（此前已识别，不再重复上传图片）：" + desc + "]" };
-      }
-    }
-    return body;
-  } catch (e) { return body; }
-}
 ` + hooks;
 }
 
@@ -309,7 +265,30 @@ function enrichProviderMetadata(rows, pluginProviders) {
 // providers.json 里启用的内置/API key 供应商不一定有 plugin-providers.json
 // 条目（例如 zhipu/google/deepseek/opencode-zen）。补一份最小元数据后，
 // collect 就不会把它们整行丢掉；价格/能力仍由模型库在后面补。
-function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary) {
+const LEGACY_PROVIDER_DISPLAY = Object.freeze({
+  // 这两个旧插件 ID 实际承载的是 QwenWork 登录。只改显示名，不改配置键，
+  // 否则已有用量、计费覆盖和路由组会全部失配。
+  "qoder-cn-plugin": "qwenwork",
+  "qoder-plugin": "qwenwork",
+});
+function syntheticAccountId(pid, quota, creditsDaily, ix) {
+  const weight = new Map();
+  const add = (id, n) => { const v = String(id || ""); if (v) weight.set(v, (weight.get(v) || 0) + n); };
+  for (const key of Object.keys(quota || {})) {
+    if (key.toLowerCase().startsWith(pid.toLowerCase() + "/")) add(key.slice(pid.length + 1), 5);
+  }
+  for (const key of Object.keys(creditsDaily || {})) {
+    const parts = key.split("|");
+    if (parts[0] === pid && parts[1]) add(parts[1], 3);
+  }
+  for (const [key, cell] of Object.entries(ix?.all || {})) {
+    if (!key.startsWith(pid + "|")) continue;
+    const account = key.slice(pid.length + 1).split("|")[0];
+    add(account, 1 + (Number(cell?.reqs) || 0));
+  }
+  return [...weight.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] || "";
+}
+function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, quota, creditsDaily, ix) {
   const byId = new Map();
   for (const p of pluginProviders || []) byId.set(String(p.id), p);
   const index = createModelIndex(modelLibrary);
@@ -330,7 +309,9 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary) {
       models.push(m);
     }
     if (!models.length) continue;
-    const pp = { id: pid, name: p.name || pid, accounts: [{ accountId: "", key: "" }], models };
+    const canonical = byId.get(LEGACY_PROVIDER_DISPLAY[pid]);
+    const accountId = syntheticAccountId(pid, quota, creditsDaily, ix);
+    const pp = { id: pid, name: p.name || canonical?.name || pid, accounts: [{ accountId, key: accountId }], models };
     pluginProviders.push(pp);
     byId.set(pid, pp);
     added.push(pid);
@@ -573,6 +554,7 @@ async function bootFresh(options, knownState) {
   const st = knownState || (await loadState());
   const token = num(options?.irRefreshAt) || 0;
   if (token > (num(st.lastRefreshAt) || 0)) return false;       // 有新的手动刷新
+  if (st.pluginVersion !== VERSION) return false;               // 升级后强制重建旧产物
   if (st.lastKey !== routingKey(options)) return false;          // 路由配置变了
   if (st.lastConfigKey !== routingKey(options)) return false;    // 配置尚未完整刷新过
   // 额度是路由判断的输入：quota 文件更新过就必须重算，不能等 15 分钟。
@@ -624,9 +606,6 @@ async function refresh(options, reason, readOpts = {}) {
   const modelLibrary = await readModelLibrary(MODEL_LIBRARY);
   // 供应商没给模型倍率时，先按模型库缓存读取价格补一个可比倍率，
   // 让「模型倍率」列始终有数据；这必须在 collect 之前完成。
-  ensureProviderMetadata(providersJson, pluginProviders, modelLibrary);
-  applyLibraryRates(pluginProviders, modelLibrary);
-
   const accountOf = (pid) => {
     const p = pluginProviders.find((x) => x.id === pid);
     return p?.accounts?.[0]?.accountId || "";
@@ -639,6 +618,10 @@ async function refresh(options, reason, readOpts = {}) {
     log.error("usage index failed", { msg: err?.message });
     ix = { offset: 0, days: {}, all: {} };
   }
+  // 等用量索引读完再补合成供应商：旧插件供应商的账号只能从 quota / usage
+  // 反推。过早补一个空账号会把真实样本全部归到另一行，页面自然没有 token。
+  ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, quota, creditsDaily, ix);
+  applyLibraryRates(pluginProviders, modelLibrary);
 
   const st = await loadState();
   const stored = options || {};
@@ -718,7 +701,6 @@ async function refresh(options, reason, readOpts = {}) {
 
   // 路由组的池子与「预览路由顺序」都要用，先算好，payload 和 routing.mjs 共用同一份。
   let routingData = null;
-  const imageCacheAll = await readImageCache();
   try {
     const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
     const avoid = await recentProviderAvoid(join(cfg, "usage.jsonl"), t0);
@@ -733,11 +715,6 @@ async function refresh(options, reason, readOpts = {}) {
       // 运行时查得到，路由方式选择器不会多出一个 IR/Smart。
       if ((slug === "endurance" || slug === "smart") && !served.has(slug)) aliases.push(slug);
     }
-    const imageDescs = {};
-    for (const [h, it] of Object.entries(stored.settings?.imageRewrite === true ? imageCacheAll : {})) {
-      const text = String(it?.desc || "").trim();
-      if (text) imageDescs[h] = text.slice(0, 240);
-    }
     routingData = buildRoutingData(schemes, pools, provs, {
       enabled: stored.settings?.upstreamGuard === true,
       keywords: Array.isArray(stored.settings?.upstreamKeywords) ? stored.settings.upstreamKeywords : ["API不可调用"],
@@ -748,7 +725,7 @@ async function refresh(options, reason, readOpts = {}) {
       messageEnabled: stored.settings?.messageGuard === true,
       messageKeywords: Array.isArray(stored.settings?.messageKeywords) ? stored.settings.messageKeywords : [],
       messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
-    }, avoid, modelInfo, [...new Set(aliases)], { enabled: stored.settings?.imageRewrite === true, descs: imageDescs });
+    }, avoid, modelInfo, [...new Set(aliases)]);
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
   }
@@ -780,9 +757,8 @@ async function refresh(options, reason, readOpts = {}) {
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
     previewGroups: previewGroups(visibleGroups),
     modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
-    imageCount: Object.values(imageCacheAll).filter((x) => x && x.desc).length,
-    // ttft 只给路由策略用，页面不显示；不进 data.js，缓存才不会被
-    // 每次请求的一点点延迟变化弄脏。
+    // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
+    // 都从上面的 routingData.modelInfo 读取 magpie 已计算的平均首字延迟。
     rows: data.rows.map((r) => ({
       ...r,
       models: r.models.map((m) => {
@@ -825,7 +801,8 @@ async function refresh(options, reason, readOpts = {}) {
     if (routingSaved) {
       st.lastKey = key;
       st.lastConfigKey = key;
-      await mutateState((s) => { s.lastKey = key; s.lastConfigKey = key; });
+      st.pluginVersion = VERSION;
+      await mutateState((s) => { s.lastKey = key; s.lastConfigKey = key; s.pluginVersion = VERSION; });
     }
   } catch (err) { log.warn("state write failed", { msg: err?.message }); }
 
@@ -884,6 +861,56 @@ function applyOwnOptions(target, source, configDir) {
   target.configDir = configDir;
 }
 
+const USER_ACTIONS = Object.freeze({
+  irFingerprint: "fingerprint.start", irFingerprintCancel: "fingerprint.cancel",
+  irRefreshAt: "data.refresh", irFpBankRefreshAt: "fingerprint.bank.refresh",
+  irLibraryRefreshAt: "model-library.refresh", irGroupCommit: "route-groups.save",
+  irGroupEdit: "route-groups.edit", irCompressRule: "compression.save",
+  schemes: "routing-schemes.save", settings: "setting.change",
+  typeOverrides: "billing-type.change", perUnitDefaults: "estimate-default.change",
+  quotaPicks: "quota-window.change", scopes: "quota-scope.change", groupPlans: "route-plan.change",
+});
+function canonicalOption(value) {
+  if (Array.isArray(value)) return value.map(canonicalOption);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalOption(value[key]);
+    return out;
+  }
+  return value;
+}
+function optionDigest(value) {
+  let text = "";
+  try { text = JSON.stringify(canonicalOption(value)); } catch {}
+  return createHash("sha256").update(String(text)).digest("hex").slice(0, 16);
+}
+function optionAuditMap(options) {
+  const out = {};
+  for (const [key, value] of Object.entries(options || {})) {
+    if (key === "configDir" || key === "irResumeAt" || key.endsWith("PollMs")) continue;
+    // 设置与逐模型覆盖展开到第二级，日志能直接指出哪个开关 / 模型变了；
+    // 只保存散列和键名，不写任何选项值、图片、密钥或正文。
+    if (["settings", "typeOverrides", "perUnitDefaults", "quotaPicks", "scopes"].includes(key) && value && typeof value === "object" && !Array.isArray(value)) {
+      for (const [sub, v] of Object.entries(value)) out[key + "." + sub] = optionDigest(v);
+    } else out[key] = optionDigest(value);
+  }
+  return out;
+}
+async function auditOptions(options) {
+  const st = await loadState();
+  const next = optionAuditMap(options);
+  const prev = st.optionAudit;
+  if (prev && typeof prev === "object") {
+    const keys = [...new Set([...Object.keys(prev), ...Object.keys(next)])].filter((key) => prev[key] !== next[key]);
+    for (const key of keys.slice(0, 30)) {
+      const root = key.split(".")[0];
+      log.op(USER_ACTIONS[root] || "option.change", { key });
+    }
+    if (keys.length > 30) log.op("option.change", { count: keys.length - 30, more: true });
+  }
+  if (JSON.stringify(prev || {}) !== JSON.stringify(next)) await mutateState((s) => { s.optionAudit = next; });
+}
+
 async function cleanTempFiles() {
   const stale = Date.now() - TMP_MAX_AGE_MS;
   for (const dir of [DIR, PAGE]) {
@@ -905,11 +932,16 @@ async function cleanTempFiles() {
 // ---------------------------------------------------------------- 页面任务状态
 let jobsCache = null;
 let jobQueue = Promise.resolve();
-function updateJob(kind, patch) {
+function updateJob(kind, patch, epoch = null) {
   jobQueue = jobQueue.then(async () => {
-    if (pluginDisposed) return;
+    if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
     if (!jobsCache) jobsCache = readJSON(JOBS) || {};
-    jobsCache[kind] = { ...(jobsCache[kind] || {}), ...patch, updatedAt: Date.now() };
+    const previous = jobsCache[kind] || {};
+    jobsCache[kind] = { ...previous, ...patch, updatedAt: Date.now() };
+    if (patch.phase && patch.phase !== previous.phase) {
+      log.op("job." + kind, { phase: patch.phase, token: patch.token ?? previous.token ?? null,
+        providerId: patch.providerId || previous.providerId || "", modelId: patch.modelId || previous.modelId || "" });
+    }
     await writeAtomic(JOBS, JSON.stringify(jobsCache, null, 1));
     await writeIfChanged(JOBS_JS, "window.__IR_JOBS__ = " + JSON.stringify(jobsCache).replace(/</g, "\\u003c") + ";\n");
   }).catch((err) => log.warn("job status failed", { msg: err?.message }));
@@ -1104,6 +1136,7 @@ async function manageFingerprintAction(options) {
 // 醒来后不能再写 state / job / 页面数据，否则下一个宿主（或测试里手写
 // 的 state）会被这份迟到的旧快照盖掉。
 let pluginDisposed = false;
+let activeHostEpoch = 0;
 
 let stateQueue = Promise.resolve();
 // 读一次 state、改完再写回：后台任务与刷新同时写 state 时不会互相覆盖。
@@ -1127,38 +1160,48 @@ function cancelTokenOf(options) {
 }
 
 // 只有拿到终局才把 token 记成「已处理」：中途被打断时下一次宿主还要接着跑。
-function markFingerprintDone(token) {
-  return mutateState((st) => { if ((num(st.lastFingerprint) || 0) < token) st.lastFingerprint = token; });
+function markFingerprintDone(token, epoch = null) {
+  if (epoch != null && epoch !== activeHostEpoch) return Promise.resolve();
+  return mutateState((st) => {
+    if (epoch != null && epoch !== activeHostEpoch) return;
+    if ((num(st.lastFingerprint) || 0) < token) st.lastFingerprint = token;
+  });
 }
 
 // 运行中轮询 plugins.json：页面点「取消」只是写一个选项，宿主这边可能
 // 正 await 着请求，只能自己看一眼。signal abort 即中断在飞的请求。
-function fingerprintCancelWatch(configDir, token) {
+function fingerprintCancelWatch(configDir, token, parentSignal) {
   const controller = new AbortController();
-  let last = 0;
-  const timer = setInterval(async () => {
-    if (controller.signal.aborted) return;
-    const now = Date.now();
-    if (now - last < MANUAL_CANCEL_MS) return;
-    last = now;
+  let checking = false;
+  const onParentAbort = () => controller.abort(parentSignal?.reason || "restart");
+  if (parentSignal?.aborted) onParentAbort();
+  else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const check = async () => {
+    if (checking || controller.signal.aborted) return;
+    checking = true;
     try {
       const mine = ownOptions(await readJSONFile(join(configDir, "plugins.json")));
-      if (cancelTokenOf(mine) === token) controller.abort();
-    } catch {}
-  }, 250);
+      if (cancelTokenOf(mine) === token) controller.abort("cancel");
+    } catch {} finally { checking = false; }
+  };
+  void check();
+  const timer = setInterval(check, Math.max(100, MANUAL_CANCEL_MS));
   if (timer.unref) timer.unref();
-  return { signal: controller.signal, stop: () => clearInterval(timer) };
+  return { signal: controller.signal, stop: () => {
+    clearInterval(timer);
+    parentSignal?.removeEventListener?.("abort", onParentAbort);
+  } };
 }
 
 // 任务心跳：单条请求最长 90 秒，中间没有样本落盘；每 5 秒写一次 job，
 // 页面据此知道「它还在跑」，不会误判成宿主已经死了。
 // 只补一个 beat，不碰 phase：任务已经收尾时心跳什么也不做（否则会把
 // 刚写好的 done/error 又翻回 running）。
-function jobHeartbeat(kind, token) {
+function jobHeartbeat(kind, token, epoch = null) {
   const timer = setInterval(() => {
     const cur = jobsCache && jobsCache[kind];
     if (!cur || Number(cur.token) !== token || cur.phase !== "running") return;
-    void updateJob(kind, { beat: Date.now() });
+    void updateJob(kind, { beat: Date.now() }, epoch);
   }, 5000);
   if (timer.unref) timer.unref();
   return () => clearInterval(timer);
@@ -1166,29 +1209,58 @@ function jobHeartbeat(kind, token) {
 
 // 跑一次指纹测试：准备参考库 → 流式发题 → 逐条落盘 → 比对 → 写历史。
 // 宿主每被杀一次，下一次 boot 都会从运行文件接着跑，只补没拿到的那几条。
-async function fingerprintTask(options, run, info) {
+async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
   const { token, providerId, modelId, modelName, account, rounds } = info;
-  await updateJob("fingerprint", {
+  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  const refresh = (reason, opts) => current() ? run(reason, opts) : null;
+  await publish({
     phase: "running", token, error: "", round: 0, total: rounds, modelId, providerId, account,
-    stage: "bank", requestsDone: 0, requestsTotal: 0, roundDone: 0, roundTotal: 0, detail: "",
+    stage: "bank", bankCached: existsSync(FP_BANK), requestsDone: 0, requestsTotal: 0, roundDone: 0, roundTotal: 0, detail: "",
   });
-  // 只有真的开始测试才加载 SDK 与参考库（首次会下载约 6.7MB 并缓存）。
-  const fp = await import("./lib/fingerprint.mjs");
-  const bank = options.fpTestDetector
-    ? { detector: options.fpTestDetector, builtAt: "2027-01-01T00:00:00.000Z" }
-    : await fp.loadFpDetector(FP_BANK);
-  if (bank.builtAt) {
-    await mutateState((st) => {
-      if (!st.fpBank || st.fpBank.builtAt !== bank.builtAt) st.fpBank = { builtAt: bank.builtAt, at: Date.now() };
-    });
-  }
-  log.info("fingerprint bank ready", { builtAt: bank.builtAt, stub: !!options.fpTestDetector });
-  await updateJob("fingerprint", { phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
-  const cancel = fingerprintCancelWatch(options.configDir || "", token);
-  const stopBeat = jobHeartbeat("fingerprint", token);
+  // 取消监听必须在动态 import / 首次参考库下载之前建立，否则准备阶段没有取消消费者。
+  const cancel = fingerprintCancelWatch(options.configDir || "", token, hostSignal);
+  const stopBeat = jobHeartbeat("fingerprint", token, hostEpoch);
   const owner = newOwner(process.pid);
   let lastWrite = 0;
+  const earlyAbort = async () => {
+    if (cancel.signal.reason === "restart" || hostSignal.aborted || !current()) return;
+    await markFingerprintDone(token, hostEpoch);
+    await fpRunStore.clear();
+    await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
+    log.info("fingerprint cancelled while preparing", { token });
+  };
   try {
+    const fp = await import("./lib/fingerprint.mjs");
+    if (cancel.signal.aborted) { await earlyAbort(); return; }
+    let bank;
+    if (options.fpTestDetector) bank = { detector: options.fpTestDetector, builtAt: "2027-01-01T00:00:00.000Z" };
+    else {
+      // 首次下载无法注入 SDK 内部 signal；先让取消状态立即收尾，下载 promise
+      // 留在后台自行结束，绝不能等它返回后才发题或把取消改写成失败。
+      const loading = (options.fpTestBankLoader ? options.fpTestBankLoader(FP_BANK) : fp.loadFpDetector(FP_BANK)).then((value) => ({ value }), (error) => ({ error }));
+      let notify;
+      const aborted = new Promise((resolve) => {
+        notify = () => resolve("aborted");
+        if (cancel.signal.aborted) notify();
+        else cancel.signal.addEventListener("abort", notify, { once: true });
+      });
+      const loaded = await Promise.race([loading, aborted]);
+      cancel.signal.removeEventListener("abort", notify);
+      if (loaded === "aborted") { await earlyAbort(); return; }
+      if (loaded.error) throw loaded.error;
+      bank = loaded.value;
+    }
+    if (cancel.signal.aborted) { await earlyAbort(); return; }
+    if (!current()) return;
+    if (bank.builtAt) {
+      await mutateState((st) => {
+        if (!st.fpBank || st.fpBank.builtAt !== bank.builtAt) st.fpBank = { builtAt: bank.builtAt, at: Date.now() };
+      });
+    }
+    log.info("fingerprint bank ready", { builtAt: bank.builtAt, stub: !!options.fpTestDetector });
+    await publish({ phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
+    if (cancel.signal.aborted) { await earlyAbort(); return; }
     const out = await fp.runResumableFingerprint({
       store: fpRunStore, token, owner,
       meta: { providerId, modelId, modelName, account },
@@ -1202,7 +1274,7 @@ async function fingerprintTask(options, run, info) {
         const now = Date.now();
         if (p.stage === "sample" && now - lastWrite < 200) return;
         lastWrite = now;
-        void updateJob("fingerprint", {
+        void publish({
           phase: "running", token, stage: p.stage || "round", round: p.round || 0, total: p.total || rounds,
           requestsDone: p.requestsDone || 0, requestsTotal: p.requestsTotal || 0,
           roundDone: p.roundDone || 0, roundTotal: p.roundTotal || 0, failed: p.failed || 0, error: "", detail: "",
@@ -1210,28 +1282,38 @@ async function fingerprintTask(options, run, info) {
       },
     });
     if (!out.owned) { log.info("fingerprint owned by another host", { token }); return; }
+    if (out.restarted) {
+      // dispose 已中断在飞请求；释放心跳所有权，让新宿主不必等 12 秒 stale。
+      const latest = await fpRunStore.read().catch(() => null);
+      if (latest && latest.owner?.id === owner.id) {
+        latest.owner.at = 0;
+        latest.phase = "running";
+        latest.stage = "retry";
+        await fpRunStore.write(latest).catch(() => {});
+      }
+      log.info("fingerprint handed to next host", { token });
+      return;
+    }
+    if (!current()) return;
     if (out.cancelled) {
-      await markFingerprintDone(token);
+      await markFingerprintDone(token, hostEpoch);
       await fpRunStore.clear();
-      await updateJob("fingerprint", { phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
+      await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
       log.info("fingerprint cancelled", { token });
-      // 取消前已经发出的请求可能消耗了额度，一样重算一次。
-      await run("manual", { forceSave: true });
+      await refresh("manual", { forceSave: true });
       return;
     }
     if (out.interrupted) {
-      // 这一轮一条都没拿到（多半是宿主被杀、网关重启）：保留运行文件，
-      // 下一次 boot 或页面催促时接着跑；tries 用完后才会判失败。
-      await updateJob("fingerprint", { phase: "running", token, stage: "retry", detail: "宿主重启打断了这一轮，正在接着跑…", error: "" });
+      await publish({ phase: "running", token, stage: "retry", detail: "宿主重启打断了这一轮，正在接着跑…", error: "" });
       log.warn("fingerprint interrupted", { token });
       return;
     }
     if (out.error) {
-      await markFingerprintDone(token);
+      await markFingerprintDone(token, hostEpoch);
       await fpRunStore.clear();
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: out.error });
+      await publish({ phase: "error", token, stage: "", error: out.error });
       log.warn("fingerprint failed", { token, msg: out.error });
-      await run("manual", { forceSave: true });
+      await refresh("manual", { forceSave: true });
       return;
     }
     const record = fp.fingerprintRecord({
@@ -1240,18 +1322,19 @@ async function fingerprintTask(options, run, info) {
       results: out.results, samples: out.samples, bankAt: bank.builtAt,
     });
     const history = await readFingerprints();
+    if (!current()) return;
     history.unshift(record);
     await writeFingerprints(history);
-    // 先写 job 再记 token：万一只写成一半，下一次宿主按 job 的终局状态补齐记账。
-    await updateJob("fingerprint", {
+    if (!current()) return;
+    await publish({
       phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction,
       stage: "", requestsDone: out.samples?.length || 0, total: out.rounds || rounds, detail: "",
     });
-    await markFingerprintDone(token);
+    await markFingerprintDone(token, hostEpoch);
+    if (!current()) return;
     await fpRunStore.clear();
     log.info("fingerprint done", { token, decision: record.decision, prediction: record.prediction });
-    // 测试本身消耗了额度：立刻重算一次，样本和续航马上跟上。
-    await run("manual", { forceSave: true });
+    await refresh("manual", { forceSave: true });
   } finally {
     stopBeat();
     cancel.stop();
@@ -1260,7 +1343,9 @@ async function fingerprintTask(options, run, info) {
 
 // 运行文件已经跑到终局、只是收尾没写完（比如写完 job 就被杀）：
 // 直接从运行文件补记录，不再发请求。
-async function finishFromRunFile(token, runFile) {
+async function finishFromRunFile(token, runFile, hostEpoch, hostSignal) {
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
   if (runFile.phase === "done") {
     const fp = await import("./lib/fingerprint.mjs");
     const merged = fp.mergeAnalyses(runFile.rounds.map((r) => r.analysis).filter(Boolean));
@@ -1275,56 +1360,64 @@ async function finishFromRunFile(token, runFile) {
       results: merged.results, samples,
     });
     const history = await readFingerprints();
+    if (!current()) return;
     history.unshift(record);
     await writeFingerprints(history);
-    await updateJob("fingerprint", { phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction, stage: "", detail: "" });
+    if (!current()) return;
+    await publish({ phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction, stage: "", detail: "" });
   } else if (runFile.phase === "cancelled") {
-    await updateJob("fingerprint", { phase: "cancelled", token, stage: "", error: "", detail: "" });
+    await publish({ phase: "cancelled", token, stage: "", error: "", detail: "" });
   } else {
-    await updateJob("fingerprint", { phase: "error", token, stage: "", error: runFile.error || "测试失败" });
+    await publish({ phase: "error", token, stage: "", error: runFile.error || "测试失败" });
   }
-  await markFingerprintDone(token);
-  await fpRunStore.clear();
+  await markFingerprintDone(token, hostEpoch);
+  if (current()) await fpRunStore.clear();
 }
 
 // 决定要不要开始 / 接手一次指纹测试，然后把它丢到后台。
-async function manageFingerprint(options, run) {
+async function manageFingerprint(options, run, hostEpoch, hostSignal) {
   const req = options?.irFingerprint;
   const token = num(req?.token) || 0;
-  if (!token || fpTask) return;
+  if (!token || fpTask || hostEpoch !== activeHostEpoch || hostSignal.aborted) return;
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
+  const done = () => markFingerprintDone(token, hostEpoch);
+  const clearRun = async () => { if (current()) await fpRunStore.clear(); };
   const st = await loadState();
+  if (!current()) return;
   const last = num(st.lastFingerprint) || 0;
   const job = (readJSON(JOBS) || {}).fingerprint || {};
   const runFile = await readRun(FP_RUN);
+  if (!current()) return;
   const sameRun = !!runFile && Number(runFile.token) === token;
   const running = sameRun && runFile.phase === "running";
   if (job.token === token && ["done", "cancelled", "error"].includes(job.phase)) {
     // 收尾做完了，只差记 token。
-    await markFingerprintDone(token);
-    if (sameRun) await fpRunStore.clear();
+    await done();
+    await clearRun();
     return;
   }
   if (cancelTokenOf(options) === token) {
     // 页面点过取消：清掉运行文件、把 token 记成已处理，免得下一任宿主又跑起来。
-    if (sameRun) await fpRunStore.clear();
-    await markFingerprintDone(token);
-    await updateJob("fingerprint", { phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
+    await clearRun();
+    await done();
+    await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
     log.info("fingerprint cancelled before start", { token });
     return;
   }
-  if (sameRun && runFile.phase !== "running") { await finishFromRunFile(token, runFile); return; }
+  if (sameRun && runFile.phase !== "running") { await finishFromRunFile(token, runFile, hostEpoch, hostSignal); return; }
   if (!running && token <= last) {
     // 处理过、没有运行文件、job 却还挂着 running：上一个宿主死在收尾前。
     if (job.token === token && job.phase === "running") {
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "宿主重启打断了这次测试的收尾。重新点「开始测试」即可。" });
+      await publish({ phase: "error", token, stage: "", error: "宿主重启打断了这次测试的收尾。重新点「开始测试」即可。" });
     }
     return;
   }
   const providerId = String(req?.providerId || runFile?.providerId || "").trim();
   const modelId = String(req?.modelId || runFile?.modelId || "").trim();
   if (!providerId || !modelId) {
-    await markFingerprintDone(token);
-    await updateJob("fingerprint", { phase: "error", token, error: "请选择要测试的模型" });
+    await done();
+    await publish({ phase: "error", token, error: "请选择要测试的模型" });
     return;
   }
   const rounds = Math.max(1, Math.min(3, num(req?.rounds) || num(runFile?.rounds?.length) || 1));
@@ -1333,16 +1426,18 @@ async function manageFingerprint(options, run) {
     modelName: String(req?.modelName || runFile?.modelName || modelId),
     account: req?.account ? String(req.account) : "",
   };
-  fpTask = (async () => {
-    try { await fingerprintTask(options, run, info); }
+  const task = (async () => {
+    try { await fingerprintTask(options, run, info, hostEpoch, hostSignal); }
     catch (err) {
+      if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
       const message = String(err?.message || err || "测试失败").slice(0, 300);
       log.warn("fingerprint task failed", { msg: message });
-      await markFingerprintDone(token);
+      await markFingerprintDone(token, hostEpoch);
       await fpRunStore.clear();
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: message });
-    } finally { fpTask = null; }
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: message }, hostEpoch);
+    } finally { if (fpTask === task) fpTask = null; }
   })();
+  fpTask = task;
 }
 
 // 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
@@ -1402,138 +1497,6 @@ async function manageFpBank(options, run) {
       await consume({ phase: "error", stage: "", tries, error: String(err?.message || err || "下载失败").slice(0, 300) });
     } finally { stopBeat(); fpBankTask = null; }
   })();
-}
-
-// ---------------------------------------------------------------- 图片重复发送
-// 思路：agent 每轮都会重发同一张图。宿主读一次图片内容，把文字存进插件目录；
-// middleware 的 onRequest 按同一份哈希表把图片换成这段文字，之后所有请求都
-// 不再上传图片，也不再为同一张图重复花 token。
-const IMAGE_MAX = 300;
-function imgHash(str) {
-  let h = 0x811c9dc5 >>> 0;
-  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
-  return h.toString(16) + ":" + str.length;
-}
-function imageUrlOf(part) {
-  if (!part || typeof part !== "object") return "";
-  if (typeof part.image_url === "string") return part.image_url;
-  if (part.image_url && typeof part.image_url.url === "string") return part.image_url.url;
-  const src = part.source || part;
-  if (src && typeof src.data === "string") return (src.media_type ? "data:" + src.media_type + ";" : "") + src.data;
-  if (src && typeof src.url === "string") return src.url;
-  if (typeof part.data === "string") return part.data;
-  if (typeof part.url === "string") return part.url;
-  return "";
-}
-function isImagePart(part) {
-  const t = part && part.type;
-  return t === "image_url" || t === "image" || t === "input_image" || !!(part && part.image_url);
-}
-function collectImageUrls(node, out, depth) {
-  if (!node || typeof node !== "object" || (depth || 0) > 8) return out;
-  if (Array.isArray(node)) { for (const x of node) collectImageUrls(x, out, (depth || 0) + 1); return out; }
-  if (isImagePart(node)) {
-    const url = imageUrlOf(node);
-    if (url && url.length > 64) out.add(url);
-    return out;
-  }
-  for (const v of Object.values(node)) collectImageUrls(v, out, (depth || 0) + 1);
-  return out;
-}
-async function readImageCache() {
-  const d = readJSON(IMAGES);
-  return d && d.items && typeof d.items === "object" ? d.items : {};
-}
-async function saveImageCache(items) {
-  const keys = Object.keys(items);
-  if (keys.length > IMAGE_MAX) {
-    const drop = keys.sort((a, b) => (items[a].at || 0) - (items[b].at || 0)).slice(0, keys.length - IMAGE_MAX);
-    for (const k of drop) delete items[k];
-  }
-  await writeAtomic(IMAGES, JSON.stringify({ v: 1, at: Date.now(), items }));
-}
-// 用一次普通的 chat 请求让模型描述图片；模型由用户在本插件设置里选。
-async function describeImage(url, model, gateway) {
-  const body = {
-    model,
-    stream: false,
-    messages: [{ role: "user", content: [
-      { type: "text", text: "用中文简要描述这张图片的内容，只写对后续对话有用的信息（画面、文字、代码、界面要点），200 字以内。" },
-      { type: "image_url", image_url: { url } },
-    ] }],
-  };
-  const res = await fetch(gateway.replace(/\/$/, "") + "/v1/chat/completions", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    signal: AbortSignal.timeout(90000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
-  let data = null;
-  try { data = JSON.parse(text); } catch { throw new Error("回复不是 JSON：" + text.slice(0, 120)); }
-  const msg = data && data.choices && data.choices[0] && data.choices[0].message;
-  const content = msg ? (typeof msg.content === "string" ? msg.content : Array.isArray(msg.content) ? msg.content.map((x) => x && x.text || "").join(" ") : "") : "";
-  const desc = String(content || "").trim();
-  if (!desc) throw new Error("模型没有给出描述");
-  return desc.slice(0, 600);
-}
-async function archiveImageUrls(cfg, limit) {
-  const root = join(cfg, "request-archive");
-  const out = new Set();
-  let days = [];
-  try { days = (await readdir(root)).sort().reverse().slice(0, 3); } catch { return out; }
-  const files = [];
-  for (const day of days) {
-    try {
-      const names = await readdir(join(root, day));
-      for (const name of names) if (name.endsWith(".json")) files.push(join(root, day, name));
-    } catch {}
-  }
-  files.sort().reverse();
-  for (const file of files.slice(0, limit || 40)) {
-    let o = null;
-    try { o = JSON.parse(await readFile(file, "utf8")); } catch { continue; }
-    const req = o && (o.request || o.body || o.req);
-    if (req) collectImageUrls(req, out, 0);
-  }
-  return out;
-}
-let imageBusy = false;
-async function manageImageScan(options, run) {
-  const req = options && options.irImageScan;
-  const token = num(req && req.token) || 0;
-  if (!token) return;
-  const st = await loadState();
-  if (token <= (num(st.lastImageToken) || 0)) return;
-  if (imageBusy) return;
-  st.lastImageToken = token;
-  await mutateState((s) => { s.lastImageToken = token; });
-  imageBusy = true;
-  const model = String((req && req.model) || options.imageDescModel || "").trim();
-  await updateJob("images", { phase: "running", token, error: "" });
-  try {
-    if (!model) throw new Error("先在设置里选一个识别模型");
-    const cache = await readImageCache();
-    const urls = await archiveImageUrls(options.configDir, 30);
-    let added = 0, failed = 0;
-    for (const url of urls) {
-      if (added >= 12) break;
-      const h = imgHash(url);
-      if (cache[h] && cache[h].desc) continue;
-      try {
-        const desc = await describeImage(url, model, String(options.fingerprintGateway || FP_GATEWAY));
-        cache[h] = { desc, at: Date.now(), model };
-        added++;
-      } catch (err) {
-        failed++;
-        log.warn("image describe failed", { msg: String((err && err.message) || err).slice(0, 200) });
-      }
-    }
-    await saveImageCache(cache);
-    await updateJob("images", { phase: "done", token, added, failed, total: Object.keys(cache).length, error: "" });
-    if (added) await run("manual", { forceSave: true });
-  } catch (err) {
-    await updateJob("images", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
-  } finally { imageBusy = false; }
 }
 
 // ---------------------------------------------------------------- 上下文压缩
@@ -1630,6 +1593,8 @@ export default function IntelligentRoutingPlugin(input, options) {
   // 每建一个实例就重新开放写入：magpie 在同一个进程里先后建两个实例
   // （重启、测试里换一个宿主），上一个实例留下的 dispose 标记不能挡住新的。
   pluginDisposed = false;
+  const hostEpoch = ++activeHostEpoch;
+  const hostAbort = new AbortController();
   const cfg = input?.directory || input?.dir || defaultConfigDir();
   const opts = { ...(options || {}), configDir: cfg };
   // 自动化测试会给一个假参考库：真库要联网下载 6.7MB，测试不能碰网络。
@@ -1637,6 +1602,9 @@ export default function IntelligentRoutingPlugin(input, options) {
   // 页面和 plugins.json 也放不进函数，正常用户碰不到这条路径。
   if (options && typeof options.fpTestDetector === "object" && options.fpTestDetector) {
     Object.defineProperty(opts, "fpTestDetector", { value: options.fpTestDetector, enumerable: false, configurable: true, writable: true });
+  }
+  if (options && typeof options.fpTestBankLoader === "function") {
+    Object.defineProperty(opts, "fpTestBankLoader", { value: options.fpTestBankLoader, enumerable: false, configurable: true, writable: true });
   }
 
   let disposed = false;
@@ -1693,15 +1661,15 @@ export default function IntelligentRoutingPlugin(input, options) {
   // bootQuickSkip 提前返回，页面就可能一直停在「正在取消 / 正在写入」。
   // 这些函数都先比对 token，没有新动作时只多读一个小文件。
   const runPendingTasks = async () => {
+    await auditOptions(opts);
     await manageGroupCommit(opts, run);
     await manageGroupEdit(opts, run);
     // 指纹与参考库是分钟级的：manageFingerprint / manageFpBank 只做判断，
     // 真正的请求在后台跑，绝不 await 进 boot（否则版本文件不更新，页面一直转）。
-    await manageFingerprint(opts, run);
+    await manageFingerprint(opts, run, hostEpoch, hostAbort.signal);
     await manageFingerprintAction(opts);
     await manageFpBank(opts, run);
     await manageCompressRule(opts, run);
-    await manageImageScan(opts, run);
   };
   const boot = async () => {
     if (disposed) return;
@@ -1828,6 +1796,9 @@ export default function IntelligentRoutingPlugin(input, options) {
     async dispose() {
       disposed = true;
       pluginDisposed = true;
+      hostAbort.abort("restart");
+      const pendingFingerprint = fpTask;
+      if (pendingFingerprint) await Promise.race([pendingFingerprint, new Promise((resolve) => setTimeout(resolve, 2000))]);
       for (const t of timers) { clearTimeout(t); clearInterval(t); }
       timers.length = 0;
       try { await flushUsageIndex(USAGE_INDEX); } catch (err) { log.error("flush index failed", { msg: err?.message }); }

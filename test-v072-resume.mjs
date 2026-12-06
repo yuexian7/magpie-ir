@@ -339,6 +339,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   const plugin3 = (await import(pathToFileURL(join(WORK, "host.js")).href + "?v=3")).default({ directory: CFG }, options);
   const bankJob = await waitFor(() => { const j = jobsOf().fpbank; return j && j.token === T4 && j.phase === "error" ? j : null; }, "参考库收尾", 6000);
   ok("参考库失败有结论", !!bankJob && /中断|失败/.test(bankJob.error || ""));
+  await waitFor(() => (stateOf().lastFpBankToken === T4 ? true : null), "参考库 token 落盘");
   eq("参考库 token 被记下", stateOf().lastFpBankToken, T4);
   ok("没有真的去下载", !existsSync(join(WORK, ".ir-fp-data.bin")));
 

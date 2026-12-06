@@ -223,10 +223,13 @@ eq("未配置手动基线时不出现 manual", data.rows.flatMap(r=>r.models).ev
 // 回归 4：每单位 token 必须能反算出累计 token（同一份数据前后一致）
 const reverse2 = [];
 for (const r of data.rows) for (const m of r.models) {
+  // 与回归 1 同口径：paid / token 单位 / special 是固定换算，不是样本反算。
+  if (isSpecialUnit(r, m)) continue;
   if (m.perUnit == null || !(m.spend > 0) || !(m.tokens > 0)) continue;
   const dev = Math.abs((m.perUnit * m.spend) / m.tokens - 1);
-  if (dev > 0.05) reverse2.push(r.providerName + " " + m.id);
+  if (dev > 0.05) reverse2.push({ provider: r.providerName, id: m.id, perUnit: m.perUnit, spend: m.spend, tokens: m.tokens, source: m.perUnitSource, finalSource: m.perUnitFinalSource, type: m.type, unit: r.unit, deviation: dev });
 }
+if (reverse2.length) console.log("  反算明细:", reverse2.slice(0, 5));
 eq("每单位token可反算累计token", reverse2.length, 0);
 
 rmSync(WORK, { recursive: true, force: true });
