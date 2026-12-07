@@ -14,7 +14,10 @@ try {
   write("providers.json", { providers: [
     { id: "qoder-cn-plugin", name: "", models: ["qmodel_38max", "qfmodel"] },
     { id: "qoder-plugin", name: "", models: ["qfmodel"] },
-  ], groups: [{ id: "empty", name: "Empty", placed: [], members: [] }], groupOrder: ["empty"] });
+  ], groups: [
+    { id: "empty", name: "Empty", placed: [], members: [] },
+    { id: "all", name: "All", placed: [], members: [], match: ["*"] },
+  ], groupOrder: ["empty", "all"] });
   write("plugin-providers.json", [{ id: "qwenwork", name: "QwenWork", signedIn: true,
     accounts: [{ accountId: "phone" }], models: [{ id: "flash", name: "Flash", rate: 1 }] }]);
   write("quotas.json", { "qoder-cn-plugin/acct": { quota: { plan: "订阅", windows: [{ name: "通用", limit: 1000, amount: 1000, display: "1000 积分" }] } } });
@@ -43,7 +46,12 @@ try {
   const qf = cn.models.find((m) => m.id === "qfmodel");
   assert.ok(qf.tokens > 0, "usage tokens must reach the legacy account row");
   assert.equal(data.routingData.modelInfo["qoder-cn-plugin|qfmodel"].ttft, 400);
+  // 300 输出 token /（900ms - 400ms 首字）= 600 token/s
+  assert.equal(data.routingData.modelInfo["qoder-cn-plugin|qfmodel"].tps, 600);
   assert.equal(data.previewGroups.find((g) => g.id === "empty").models.length, 0);
+  const all = data.currentGroups.find((g) => g.id === "all");
+  assert.ok(all.modelCount > 0, "match: * 组必须显示真实模型数，而不是 0");
+  assert.equal(all.modelCount, data.previewGroups.find((g) => g.id === "all").models.length);
   const generated = readFileSync(join(WORK, "routing.mjs"), "utf8");
   assert.equal(generated.includes("图片内容（此前已识别"), false);
   assert.equal(generated.includes("DATA.images"), false);

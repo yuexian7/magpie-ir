@@ -467,6 +467,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-nm { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rp-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .rp-item.on .rp-meta { color: var(--accent); opacity: .8; }
+.rp-nm .rp-spin { margin-left: 6px; }
+.rp-progress { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.rp-spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
 .rp-detail { padding: 16px; overflow: auto; min-width: 0; }
 .rp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 12px; }
 .rp-head h3 { margin: 0; font-size: 16px; font-weight: 600; color: var(--fg); }
@@ -581,13 +584,28 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .btn.danger:hover { background: var(--bad); color: #fff; }
 
 /* ── 当前路由组：多选与批量编辑 ───────────────────── */
-.batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; background: var(--card); font-size: 12px; }
+.batch-bar { margin-bottom: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; background: var(--card); font-size: 12px; }
 .batch-bar.on { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
+.batch-head { display: flex; align-items: center; gap: 8px; }
+.batch-head .spacer { flex: 1; }
 .batch-bar .count { color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .batch-field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .batch-field select,
 .batch-field input { height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg-2); font-size: 12px; }
 .batch-field input { width: 108px; }
+.batch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+.batch-grid .batch-field { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.batch-grid .batch-field select,
+.batch-grid .batch-field input { width: 100%; min-width: 0; }
+.batch-more { margin-top: 10px; }
+.batch-more summary { cursor: pointer; color: var(--accent); font-weight: 600; outline: none; }
+.batch-more-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+.batch-more-grid .batch-field { display: flex; flex-direction: column; align-items: stretch; gap: 4px; color: var(--muted); }
+.batch-more-grid .batch-field select,
+.batch-more-grid .batch-field input,
+.batch-more-grid .batch-field textarea { width: 100%; min-width: 0; }
+.batch-more-grid .batch-field textarea { min-height: 46px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg-2); font: 12px/1.45 var(--mono, monospace); resize: vertical; }
+.batch-more-grid .batch-field.wide { grid-column: 1 / -1; }
 .group-tr.group-pick { grid-template-columns: 28px minmax(200px, 1fr) 80px 160px 100px 120px; }
 .group-tr.on { background: var(--accent-soft); }
 .group-tr .pick { display: grid; place-items: center; }

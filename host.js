@@ -56,7 +56,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.3";
+const VERSION = "0.7.4";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -352,6 +352,7 @@ function seatInfo(m) {
     id: m.id,
     apiId: m.apiId || m.id,
     ttft: q(m.ttft, 10),
+    tps: positive(m.tps),
     left,
   };
 }
@@ -660,13 +661,25 @@ async function refresh(options, reason, readOpts = {}) {
   // 配置指纹只在这里计算；完整产物落盘后才写进 state。
   const key = routingKey(stored);
 
-  // 每模型的平均首字延迟，路由「速度优先」用
+  // 每模型的平均首字延迟，路由「速度优先」用；t/s 是解码速度，压缩模型列表用。
+  // 解码窗口 = 总耗时 - 首字耗时；和 magpie 自己的 Speed() 同一口径。
   const ttft = new Map();
+  const tps = new Map();
   for (const [k, cell] of Object.entries(ix.all || {})) {
     if (cell.msN && cell.ttftN) ttft.set(k, cell.ttft / cell.ttftN);
+    const out = Number(cell.out || 0);
+    const window = Number(cell.ms || 0) - Number(cell.ttft || 0);
+    if (out > 0 && window > 100) {
+      const value = out / (window / 1000);
+      if (Number.isFinite(value) && value > 0 && value <= 50000) tps.set(k, value);
+    }
   }
   const ttftOf = (pid, mid) => {
     for (const k of [pid + "|" + accountOf(pid) + "|" + mid, pid + "||" + mid]) if (ttft.has(k)) return Math.round(ttft.get(k));
+    return null;
+  };
+  const tpsOf = (pid, mid) => {
+    for (const k of [pid + "|" + accountOf(pid) + "|" + mid, pid + "||" + mid]) if (tps.has(k)) return tps.get(k);
     return null;
   };
   const libraryIndex = createModelIndex(modelLibrary);
@@ -674,6 +687,7 @@ async function refresh(options, reason, readOpts = {}) {
   const actualModels = stored.actualModels && typeof stored.actualModels === "object" ? stored.actualModels : {};
   for (const r of data.rows) for (const m of r.models) {
     m.ttft = ttftOf(r.providerId, m.id) ?? ttftOf(r.providerId, m.apiId);
+    m.tps = tpsOf(r.providerId, m.id) ?? tpsOf(r.providerId, m.apiId);
     m.account = r.account;
     // 指纹按供应商测试，结论写的是 provider||model：所有账号共用这一条。
     const rep = actualModels[r.key + "|" + m.id] || actualModels[r.providerId + "||" + m.id] || null;
@@ -687,11 +701,26 @@ async function refresh(options, reason, readOpts = {}) {
     m.libraryId = metrics.libraryId;
   }
   const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
+  // 模型数必须按 magpie 的真实成员算：members 点名 + match 规则匹配，
+  // 不能只数 placed。placed 只是顺序；match 组以前全被显示成 0。
+  const resolvedPreview = previewGroups(visibleGroups, data.rows)
+    .map((g) => ({ ...g, modelCount: (g.models || []).length }));
+  const countByGroup = new Map(resolvedPreview.map((g) => [String(g.id), g.modelCount]));
   const publicGroups = visibleGroups.map((g) => ({
     id: g.id, name: g.name, hidden: false, match: g.match || [], placed: g.placed || [],
     members: g.members || [],
     routing: g.routing || "order", affinity: g.affinity || "", context: g.context || 0,
     levels: g.levels || [], unlists: g.unlists !== false,
+    modelCount: countByGroup.get(String(g.id)) || 0,
+    // 批量编辑要能看到并改回 magpie 路由组的其它设置；keys/accounts 是凭据，不公开。
+    note: g.note || "", sink: g.sink === true, noSink: g.noSink === true,
+    firstToken: g.firstToken || 0, patience: g.patience || 0, off: g.off || [],
+    pick: g.pick || "", review: g.review || "", rules: g.rules || [],
+    classifier: g.classifier || "", classifierMore: g.classifierMore || [],
+    classifyPrompt: g.classifyPrompt || "", classifyImage: g.classifyImage === true,
+    effort: g.effort || "", compact: g.compact || 0, fast: g.fast || [], ultra: g.ultra || [],
+    weights: g.weights || {}, effortMaps: g.effortMaps || {}, family: g.family || "",
+    redact: g.redact || "", template: g.template || "", disabled: g.disabled === true,
   }));
   const groupPlans = normalizeGroupPlans(stored.groupPlans).map((p) => ({
     ...p,
@@ -755,7 +784,7 @@ async function refresh(options, reason, readOpts = {}) {
     currentGroups: publicGroups,
     routingData,
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
-    previewGroups: previewGroups(visibleGroups),
+    previewGroups: resolvedPreview,
     modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
     // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
     // 都从上面的 routingData.modelInfo 读取 magpie 已计算的平均首字延迟。
@@ -1020,9 +1049,21 @@ async function manageGroupCommit(options, run) {
 
 let groupEditBusy = false;
 // 「当前 magpie 路由组」的批量编辑：只改选中的、未隐藏的组，写前备份并原子替换。
-// 批量编辑能改的设置项： Routing / 会话保持 / 上下文窗口 / 模型列表显示 /
-// 隐藏 / 匹配关键词 / 推理档位。其它字段（placed、members 等）是内容不是设置。
-const GROUP_EDIT_FIELDS = ["routing", "affinity", "context", "unlists", "hidden", "match", "levels"];
+// 设置项覆盖 magpie 路由组编辑器里能改的字段；placed / members 是成员内容，
+// keys / accounts 是凭据，不在这里批量改。
+const GROUP_EDIT_FIELDS = [
+  "routing", "affinity", "context", "unlists", "hidden", "match", "levels",
+  "note", "family", "effort", "classifier", "classifierMore", "classifyPrompt",
+  "pick", "review", "sink", "noSink", "firstToken", "patience", "classifyImage", "compact",
+  "off", "fast", "ultra", "disabled", "redact", "template",
+  "rules", "weights", "effortMaps",
+];
+const GROUP_LIST_FIELDS = new Set(["match", "levels", "off", "fast", "ultra", "classifierMore"]);
+const GROUP_INT_FIELDS = new Set(["context", "firstToken", "patience", "compact"]);
+const GROUP_BOOL_FIELDS = new Set(["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]);
+const GROUP_STRING_FIELDS = new Set(["routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
+const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
+const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
 async function manageGroupEdit(options, run) {
   const req = options?.irGroupEdit;
   const token = num(req?.token) || 0;
@@ -1045,19 +1086,43 @@ async function manageGroupEdit(options, run) {
       for (const field of GROUP_EDIT_FIELDS) {
         if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
         const value = patch[field];
-        if (field === "context") {
-          const n = num(value);
-          if (n == null || n < 0) continue;
-          g.context = Math.round(n);
-        } else if (field === "unlists" || field === "hidden") g[field] = value !== false;
-        else if (field === "match" || field === "levels") {
-          const list = Array.isArray(value) ? value : (typeof value === "string" ? value.split(",") : []);
+        if (GROUP_LIST_FIELDS.has(field)) {
+          const list = Array.isArray(value) ? value : (typeof value === "string" ? value.split(/[,\n]/) : []);
           const clean = list.map((x) => String(x).trim()).filter(Boolean);
           if (!clean.length) continue;
+          if (field === "match") {
+            const bad = clean.find((p) => !p.includes("*") && !/^(re|free):/.test(p));
+            if (bad) throw new Error("匹配规则必须含 *，或以 re: / free: 开头：" + bad);
+          }
           g[field] = clean;
-        } else if (typeof value === "string") {
-          if (!value.trim()) continue;
-          g[field] = value;
+        } else if (GROUP_INT_FIELDS.has(field)) {
+          const n = num(value);
+          if (n == null || n < 0) continue;
+          g[field] = Math.round(n);
+        } else if (GROUP_BOOL_FIELDS.has(field)) {
+          const on = value === true || value === "true";
+          const off = value === false || value === "false";
+          if (!on && !off) continue;
+          g[field] = on;
+          if (field === "sink" && on) g.noSink = false;
+          if (field === "noSink" && on) g.sink = false;
+        } else if (GROUP_STRING_FIELDS.has(field)) {
+          if (typeof value !== "string" || !value.trim()) continue;
+          const text = value.trim();
+          if (field === "affinity" && !GROUP_AFFINITIES.has(text)) throw new Error("未知的会话保持方式：" + text);
+          g[field] = text;
+        } else if (GROUP_JSON_FIELDS.has(field)) {
+          let parsed = value;
+          if (typeof value === "string") {
+            if (!value.trim()) continue;
+            try { parsed = JSON.parse(value); }
+            catch { throw new Error((GROUP_EDIT_FIELDS.includes(field) ? field : "字段") + " 不是合法 JSON"); }
+          }
+          if (field === "rules" && !Array.isArray(parsed)) throw new Error("rules 必须是 JSON 数组");
+          if ((field === "weights" || field === "effortMaps") && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+            throw new Error(field + " 必须是 JSON 对象");
+          }
+          g[field] = parsed;
         }
       }
       changed++;
@@ -1210,7 +1275,7 @@ function jobHeartbeat(kind, token, epoch = null) {
 // 跑一次指纹测试：准备参考库 → 流式发题 → 逐条落盘 → 比对 → 写历史。
 // 宿主每被杀一次，下一次 boot 都会从运行文件接着跑，只补没拿到的那几条。
 async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
-  const { token, providerId, modelId, modelName, account, rounds } = info;
+  const { token, providerId, modelId, modelApiId, modelName, account, rounds } = info;
   const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
   const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
   const refresh = (reason, opts) => current() ? run(reason, opts) : null;
@@ -1263,11 +1328,11 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
     if (cancel.signal.aborted) { await earlyAbort(); return; }
     const out = await fp.runResumableFingerprint({
       store: fpRunStore, token, owner,
-      meta: { providerId, modelId, modelName, account },
+      meta: { providerId, modelId, modelApiId: modelApiId || modelId, modelName, account },
       rounds,
       detector: bank.detector,
       url: String(options.fingerprintGateway || FP_GATEWAY),
-      model: providerId + "/" + modelId,
+      model: providerId + "/" + (modelApiId || modelId),
       account,
       signal: cancel.signal,
       onProgress: (p) => {
@@ -1423,6 +1488,7 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal) {
   const rounds = Math.max(1, Math.min(3, num(req?.rounds) || num(runFile?.rounds?.length) || 1));
   const info = {
     token, providerId, modelId, rounds,
+    modelApiId: String(req?.modelApiId || runFile?.modelApiId || modelId),
     modelName: String(req?.modelName || runFile?.modelName || modelId),
     account: req?.account ? String(req.account) : "",
   };

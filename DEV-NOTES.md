@@ -1,0 +1,96 @@
+# IR 插件开发笔记
+
+> 这不是 README。这里记录用户每次提出的问题、要求、规则与每次开发迭代的实际改动，
+> 避免后续开发遗漏。用户原话以引用块保留。
+
+## 项目约定
+
+- 删除文件或目录默认用 `trash <path>`（可恢复）；只有清理临时文件、构建产物且用户已确认时才用 `rm`。
+- 脚本、内联脚本和间接调用也优先使用可恢复删除；不得静默退回 `rm`。
+- 每次开发迭代都要更新本文件。
+- 每次发版都要提交 Git、更新 `package.json` 与 `host.js` 的版本号，并通过 `research/create-release.mjs` 创建 GitHub Release（标签 `vX.Y.Z`）。
+- 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
+- magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
+
+## 2026-12-07 用户反馈（0.7.4 修复目标）
+
+1. > “预览路由顺序还是只有第一个路由组才有模型，其它都是0个模型。这个预览路由顺序不需要提前算的，点开预览路由顺序的路由组的时候你再去计算顺序就行了，因为实际路由顺序也不可能是一模一样的，可能剩余额度稍微动一点顺序就会变，所以临时算预览顺序就行，结果没出来前用转动的小圈圈展示。”
+2. > “1额度约耗token为什么选择了近似值后选择框没了？请选择近似值，选择后就显示选择的近似值就行了，用户要改的依然可以点击修改啊。而且我说了如果有样本估算数据的话，就不需要显示和采用近似值了，即使之前选择过近似值。这个数据在每次刷新后都需要判断的，如果这次刷新读到足够的样本数据了能算出来就不需要采用近似值了。”
+3. > “上下文压缩模型列表里，我让你显示的是速度，多少token/s，不是首字耗时。”
+4. > “模型指纹取消测试还是取消不掉，我难以理解取消测试不就是直接499就行了吗？？？？取消后插件界面就可以恢复测试前的样子了啊。而且我明明模型能连通，不知道为什么每次发起测试都卡在路由中，然后失败了，你自己测试过吗？？为什么总是不成功？直接按API的请求方式就行了啊，magpie官方文档没有教你怎么请求吗？？？”
+5. > “当前magpie路由组的批量编辑面板中，为什么你就只把路由方式的选项补充齐全？其它的设置项你就不补齐吗？你做事情聪明一点吧。而且这界面下面列的路由组模型数也只有第一个路由组有，其他全是0，你读取magpie的数据绝对有问题。”
+
+## 根因与决策
+
+### 1. 路由组模型数为 0
+
+- 旧实现只把 `placed` / `members` 当成员清单；magpie 真实组的常用写法是
+  `match` 规则（如 `select` 的 `["*"]`），`placed` 只是用户拖出来的顺序。
+- 决策：新增共享的成员解析 `modelCatalog` + `resolveGroupIds`，
+  按 magpie 语义解析 glob / `re:` / `free:`，点名成员在前、匹配成员按目录顺序在后，
+  再用 `placed` 重排真实成员。
+- 预览与批量编辑的模型数都改用解析后的数量，不再数 `placed`。
+
+### 2. 近似值选择框消失 / 样本被覆盖
+
+- 旧实现只要所有模型都能算出值就收起选择框；手选近似值后立刻满足，选择框消失。
+- 决策：无样本时选择框常驻；已选近似值显示所选值并可继续点击修改。
+  有任意样本估算数据（measured/shared/cached/inferred）时，选择框收起且 manual/默认近似值完全不生效；每次刷新重新判断。
+
+### 3. 压缩模型速度
+
+- 旧显示是首字耗时 ms；用户要的是 token/s。
+- 决策：宿主从 usage 聚合输出 token 与解码窗口（总耗时 - 首字耗时）计算平均 t/s，
+  写入 `modelInfo` / 路由数据；压缩列表按 token/s 从快到慢排列，没有速度样本排最后。
+
+### 4. 指纹测试取消与失败
+
+- 取消信号写进 options 后，magpie 会重启宿主；旧实现等宿主回音才恢复界面。
+- 决策：点击取消立即丢弃本地运行态并恢复测试前界面，同时写取消选项；
+  旧 token 的结果被 abandoned 机制忽略，新宿主负责收尾。
+- 请求按官方 `POST /v1/chat/completions` + `Authorization: Bearer` 发送；
+  模型请求名优先使用 `apiId`。
+- 单条请求超时从 90 秒提高到 180 秒；半截答案（数字不足预期一半、超时/length）
+  记为失败并重试，不再当成成功样本。
+- 实测：`trustoken/deepseek-flash` 5.7s 返回 395/303 个数字；
+  `monkeycode-basic/deepseek-flash` 内部 id 与 apiId 都能连通，但耗时 28–37s。
+  失败多发生在慢模型/慢路由，不是请求格式错误。
+
+### 5. 批量编辑设置项不全
+
+- 旧只支持 routing/affinity/context/unlists/hidden/match/levels，affinity 缺 off/strict。
+- 决策：补齐 magpie 组设置字段：note、family、effort、classifier、classifierMore、
+  classifyPrompt、pick、review、sink、noSink、firstToken、patience、classifyImage、
+  compact、off、fast、ultra、disabled、redact、template，以及 rules / weights /
+  effortMaps 三个 JSON 结构字段。
+  页面增加「更多设置」折叠区；宿主按类型校验并原子写入，写前备份。
+- JSON 字段在页面先 `JSON.parse`，宿主再校验数组/对象类型；不合法直接报错，不写盘。
+
+## 0.7.4 改动清单
+
+- `lib/route-preview.mjs`：新增模型目录与 match 解析，支持 glob / `re:` / `free:`、别名归一化、嵌套组。
+- `host.js`：`previewGroups` 带 rows 解析；`publicGroups` 输出 `modelCount` 与完整组设置；批量编辑字段扩展；
+  usage 聚合 t/s；指纹 `modelApiId` 贯通。
+- `page/app.js`：预览点开时才计算并显示转圈；近似值选择框常驻与样本优先；压缩列表显示 token/s；
+  批量编辑补齐设置；取消指纹立即恢复界面。
+- `page/app.css`：预览转圈、批量「更多设置」网格。
+- `lib/fingerprint.mjs`：超时 180s；半截答案重试。
+- `lib/fp-run.mjs`：运行文件保存 `modelApiId`。
+- `DEV-NOTES.md`：新增并持续更新。
+
+## 0.7.4 验证结果
+
+- `node --check host.js / page/app.js / lib/*.mjs` 全部通过。
+- `for f in test-*.mjs; do node "$f"; done` 全绿：基础、路由、额度、宿主、UI、v0.7.2 续跑、v0.7.3 生命周期/参考库/模型库/供应商宿主全部通过。
+- `test-route-preview.mjs` 新增 match 解析回归：`select` 的 `["*"]` 解析出 46 个模型；`free:`、`re:`、`placed` 兜底、内部 id/apiId 归一化均通过。
+- 真实 magpie 配置的只读核对：`select 46`、`easy 24`、`design 15`、`code 34`、`write 14`、`vision 46`；旧 `previewGroups` 仍是 `41/0/0/0/0/0`，证明根因是旧宿主还没重建数据。
+- `test-v073-provider-host.mjs`：`match:["*"]` 组的 `modelCount > 0`，且与 `previewGroups` 数量一致；`tps=600` 写入 `modelInfo`。
+- `test-v07-features.mjs`：批量编辑 30 个字段（含 3 个 JSON 结构）全部落盘并通过断言。
+- 指纹实测：`trustoken/deepseek-flash` 5.7 秒返回 395 个数字；`monkeycode-basic/deepseek-flash` 内部 id 与 apiId 都连通（28–37 秒）。请求格式正确，失败来自慢路由/上游超时。
+- 离线预览截图确认批量编辑「更多设置」折叠区与常用设置网格不再挤成三行。
+
+## 已知限制
+
+- `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
+- 指纹测试速度取决于 magpie 路由与上游；插件只负责发标准 Chat Completions 请求、超时重试和可恢复取消。
+- 页面只读静态文件；新版本第一次刷新由宿主重建 `data.js`，旧数据里的 0 会在这之后消失。

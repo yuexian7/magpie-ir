@@ -314,7 +314,16 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
 // 批量编辑：一次改多个组的上下文窗口与路由方式。
 {
   const token = Date.now();
-  options = { ...options, irGroupEdit: { token, ids: ["g1", "g2"], patch: { context: 128000, routing: "IR/cheap" } } };
+  options = { ...options, irGroupEdit: { token, ids: ["g1", "g2"], patch: {
+    context: 128000, routing: "IR/cheap", affinity: "off",
+    note: "批量说明", family: "gpt", effort: "high", classifier: "group/code", pick: "p/m",
+    sink: true, noSink: false, firstToken: 1200, patience: 2, compact: 90000,
+    classifyImage: true, unlists: false, levels: ["low", "high"], match: ["*flash*"],
+    off: ["p/hidden-one"], fast: ["p/m"], ultra: ["p/m2"],
+    classifierMore: ["group/extra"], classifyPrompt: "分类说明", disabled: false,
+    redact: "secret", template: "tpl", rules: [{ when: "x", group: "g" }],
+    weights: { quality: 1 }, effortMaps: { high: "p/m" },
+  } } };
   publish();
   await new Promise((r) => setTimeout(r, 1600));
   const providers = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
@@ -323,6 +332,32 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
   const g3 = providers.groups.find((g) => g.id === "g3");
   eq("批量编辑写入路由方式", g1?.routing, "IR/cheap");
   eq("批量编辑写入上下文窗口", g1?.context, 128000);
+  eq("批量编辑写入会话保持", g1?.affinity, "off");
+  eq("批量编辑写入说明", g1?.note, "批量说明");
+  eq("批量编辑写入家族", g1?.family, "gpt");
+  eq("批量编辑写入推理强度", g1?.effort, "high");
+  eq("批量编辑写入分类器", g1?.classifier, "group/code");
+  eq("批量编辑写入首选模型", g1?.pick, "p/m");
+  eq("批量编辑写入承接压缩", g1?.sink, true);
+  eq("批量编辑清除不接压缩", g1?.noSink, false);
+  eq("批量编辑写入首字等待", g1?.firstToken, 1200);
+  eq("批量编辑写入耐心", g1?.patience, 2);
+  eq("批量编辑写入压缩阈值", g1?.compact, 90000);
+  eq("批量编辑写入图片分类", g1?.classifyImage, true);
+  eq("批量编辑写入模型列表显示", g1?.unlists, false);
+  eq("批量编辑写入推理档位", g1?.levels?.join(","), "low,high");
+  eq("批量编辑写入匹配规则", g1?.match?.join(","), "*flash*");
+  eq("批量编辑写入停用成员", g1?.off?.join(","), "p/hidden-one");
+  eq("批量编辑写入快速成员", g1?.fast?.join(","), "p/m");
+  eq("批量编辑写入极速成员", g1?.ultra?.join(","), "p/m2");
+  eq("批量编辑写入分类器追加", g1?.classifierMore?.join(","), "group/extra");
+  eq("批量编辑写入分类提示", g1?.classifyPrompt, "分类说明");
+  eq("批量编辑写入停用状态", g1?.disabled, false);
+  eq("批量编辑写入脱敏", g1?.redact, "secret");
+  eq("批量编辑写入模板", g1?.template, "tpl");
+  eq("批量编辑写入规则 JSON", g1?.rules?.[0]?.when, "x");
+  eq("批量编辑写入权重 JSON", g1?.weights?.quality, 1);
+  eq("批量编辑写入档位映射 JSON", g1?.effortMaps?.high, "p/m");
   eq("第二个组同样被改", g2?.context, 128000);
   eq("隐藏组不在批量范围内", g3?.context, undefined);
   ok("改前有备份", existsSync(join(WORK, "backups")) && readdirSync(join(WORK, "backups")).some((f) => f.startsWith("providers-")));

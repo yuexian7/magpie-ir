@@ -207,4 +207,29 @@ assert.equal(legacy.models[1].info.model, "m1");
 assert.equal(legacy.models[2].info.model, "other");
 assert.deepEqual(legacy.orders.intel.slice().sort((a, b) => a - b), [0, 1, 2]);
 
+// match 规则按当前模型目录解析：select 组的 "*" 不再只有第一个组有模型。
+const catalogRows = [
+  { providerId: "p", models: [{ id: "m1", type: "paid" }, { id: "m2", type: "free" }, { id: "m3" }] },
+  { providerId: "q", models: [{ id: "m4" }] },
+];
+const matchGroups = [
+  { id: "all", name: "全部", match: ["*"], placed: ["q/m4", "p/m1"] },
+  { id: "free", name: "免费", match: ["free:*"] },
+  { id: "regex", name: "正则", match: ["re:p/m[23]"] },
+  { id: "legacy", name: "旧数据", placed: ["p/m1"] },
+];
+const resolved = previewGroups(matchGroups, catalogRows);
+assert.deepEqual(resolved.map((g) => g.id), ["all", "free", "regex", "legacy"]);
+assert.deepEqual(resolved[0].models.map((m) => m.placed), ["q/m4", "p/m1", "p/m2", "p/m3"],
+  "match 组要包含全部模型，placed 只决定顺序");
+assert.deepEqual(resolved[1].models.map((m) => m.placed), ["p/m2"], "free: 只取目录标记免费的模型");
+assert.deepEqual(resolved[2].models.map((m) => m.placed), ["p/m2", "p/m3"], "re: 按完整 id 匹配");
+assert.deepEqual(resolved[3].models.map((m) => m.placed), ["p/m1"], "没有 match 时 placed 仍兜底");
+
+// 成员写内部 id、目录主键是 apiId 时归一化，不重复。
+const aliasRows = [{ providerId: "p", models: [{ id: "internal", apiId: "api-model" }] }];
+const aliasGroups = [{ id: "alias", members: ["p/internal:high"], match: ["p/*"] }];
+assert.deepEqual(previewGroups(aliasGroups, aliasRows).flatMap((g) => g.models).map((m) => m.placed), ["p/api-model"],
+  "内部 id 与 match 命中同一个模型时只出现一次");
+
 console.log("route-preview ok");

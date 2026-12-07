@@ -24,14 +24,37 @@ assert.ok(app.includes("cellNum(perUnitControl(r) || null"));
 
 assert.ok(app.includes("d?.routingData?.modelInfo"));
 assert.equal(app.includes("x.m.ttft"), false);
+assert.ok(app.includes('Math.round(tps) + " token/s"'), "压缩列表必须显示 token/s");
+assert.equal(app.includes('"首字 " + Math.round(ttft)'), false);
 assert.ok(app.includes("compress-ident") && app.includes("compress-figures"));
 assert.ok(css.includes(".compress-ident") && css.includes(".compress-figures"));
+
+// 路由预览只在点开组时计算，并先显示转圈。
+assert.ok(app.includes("previewState.loading") && app.includes("正在按当前额度"));
+assert.ok(css.includes(".rp-spin") && css.includes(".rp-progress"));
+assert.ok(app.includes("Number.isFinite(g.modelCount) ? g.modelCount : (g.models || []).length"));
+// 批量编辑补齐 magpie 组设置。
+for (const key of ["note", "family", "effort", "classifier", "classifierMore", "classifyPrompt", "pick", "review", "firstToken", "patience", "compact", "off", "fast", "ultra", "levels", "match", "redact", "template", "rules", "weights", "effortMaps"]) {
+  assert.ok(app.includes('data-batch="' + key + '"'), "批量编辑缺少 " + key);
+}
+for (const key of ["routing", "affinity", "unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]) {
+  assert.ok(app.includes('select("' + key + '"'), "批量编辑缺少 " + key);
+}
+assert.ok(host.includes('"rules", "weights", "effortMaps"') && host.includes("GROUP_JSON_FIELDS"));
+assert.ok(app.includes("更多设置（推理档位、匹配规则"));
+assert.ok(host.includes('"sink", "noSink", "firstToken", "patience", "classifyImage", "compact"'));
+assert.ok(host.includes('"redact", "template"') && host.includes('"classifierMore", "classifyPrompt"'));
 assert.equal(css.includes("minmax(90px, 1.2fr)"), false);
 assert.equal(css.includes(".stale {"), false);
 
 const start = app.indexOf("  async function fpStart()");
-const cancel = app.indexOf("  async function fpCancel()", start);
+const cancel = app.indexOf("  function fpCancel()", start);
 const fpStart = app.slice(start, cancel);
+const cancelBody = app.slice(cancel, app.indexOf("  async function fpBankRefresh()", cancel));
+assert.ok(cancel > start, "找不到 fpCancel");
+assert.ok(cancelBody.includes('abandonedJobs.set("fingerprint", token)'), "取消要立即丢弃本地运行态");
+assert.ok(cancelBody.includes("delete next.fingerprint"), "取消要立即移除运行中的任务");
+assert.equal(cancelBody.includes("fpState.cancelling = true"), false, "取消不能等宿主回音");
 assert.ok(fpStart.indexOf('markPending("fingerprint", token)') < fpStart.indexOf("await flushSave(false)"));
 assert.ok(fpStart.indexOf("renderFingerprint()") < fpStart.indexOf("await flushSave(false)"));
 assert.ok(app.includes("普通测试不会联网更新参考库"));

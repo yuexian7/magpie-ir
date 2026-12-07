@@ -124,7 +124,7 @@
     openPlans: new Set(),
     // 「当前 magpie 路由组」的多选与批量编辑草稿（页面本地，不写进配置）
     groupSelected: new Set(),
-    batchEdit: { routing: "", affinity: "", context: "", unlists: "", hidden: "", levels: "", match: "" },
+    batchEdit: {},
     // 指纹测试：实际模型映射写进配置，历史记录由宿主下发
     actualModels: {},
     fingerprints: [],
@@ -935,8 +935,9 @@
   function perUnitControl(r) {
     const models = (r.models || []).filter((m) => m.type !== "free");
     if (!models.length) return "";
-    // 只有整行都能算出时才收起选择框；不能因另一个模型有样本就隐藏。
-    if (models.every((m) => shownPerUnit(r, m) > 0)) return "";
+    // 有样本估算数据就完全不用近似值：选择框收起，旧的 manual 也不生效。
+    // 没有样本时，即使用户已选过近似值也保留选择框，显示所选值并可点击修改。
+    if (rowHasSample(r)) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
       return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约耗 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
@@ -1059,7 +1060,7 @@
   function perCell(r, m) {
     if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
     const fixed = fixedPerUnit(r, m) != null;
-    const chosen = Number(state.perUnitDefaults[r.key]);
+    const chosen = rowHasSample(r) ? NaN : Number(state.perUnitDefaults[r.key]);
     const hasChoice = finite(chosen) && chosen > 0;
     if (!fixed && !samplePerUnit(m) && !hasChoice) return UNESTIMABLE_ENDURANCE;
     const shown = shownPerUnit(r, m);
@@ -1743,7 +1744,7 @@
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
-        state.batchEdit = { routing: "", affinity: "", context: "", unlists: "", hidden: "", levels: "", match: "" };
+        state.batchEdit = {};
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
       }
@@ -2040,7 +2041,7 @@
   });
   // ── 预览路由顺序 ─────────────────────────────────────
   // 打开时只列组，不预选、不排序；点击后才在浏览器内按当前方案与本地覆盖计算。
-  const previewState = { scheme: null, group: null };
+  const previewState = { scheme: null, group: null, loading: false, timer: 0 };
   const hasOwn = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 
   function visiblePreviewGroups() {
@@ -2119,14 +2120,18 @@
         let perSource = model.perUnitSource || info.perUnitSource || "none";
         let perUnitMix = model.perUnitMix ?? perUnit;
         let perUnitFrom = info.perUnitFrom || model.perUnitFrom || null;
+        // 与额度页同一口径：这一行只要有任何样本估算数据，就不再采用手选
+        // 近似值或默认近似值；样本这次没读到，才回到近似值。
+        const rowSample = !!(row && Array.isArray(row.models) && row.models.some((x) => usablePerUnit(x) && SAMPLE_SOURCES.includes(x.perUnitSource)));
         const fixed = type === "paid" || tokenUnit(row) ? 1 : null;
-        const chosen = Number(overrides.perUnitDefaults?.[row.key]);
+        const chosen = rowSample ? NaN : Number(overrides.perUnitDefaults?.[row.key]);
         const sample = usablePerUnit(model) ? model.perUnit : null;
         const sampleSource = model.perUnitSource || info.perUnitSource || "none";
-        const keepSample = fixed == null && sample != null && ["measured", "shared"].includes(sampleSource);
+        const keepSample = fixed == null && sample != null && SAMPLE_SOURCES.includes(sampleSource) && sampleSource !== "special";
         const baseline = fixed != null ? fixed
           : keepSample ? null
-            : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
+            : rowSample ? null
+              : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
         if (type !== "free" && fixed != null) {
           perUnit = fixed; perUnitMix = fixed;
           perSource = "fixed"; perUnitFrom = null;
@@ -2405,10 +2410,12 @@
     const groups = visiblePreviewGroups();
     $("#rpScheme").textContent = s.name;
     list.innerHTML = groups.map((g) => {
-      const n = (g.models || []).length;
-      return '<button class="rp-item' + (previewState.group === g.id ? " on" : "") + '" type="button" data-rp="' + esc(g.id) + '" aria-pressed="' + (previewState.group === g.id) + '">' +
-        '<span class="rp-nm">' + esc(g.name || g.id) + "</span>" +
-        '<span class="rp-meta">' + n + " 个模型" + " · " + esc(routeDisplay(g.routing)) + "</span></button>";
+      const n = Number.isFinite(g.modelCount) ? g.modelCount : (g.models || []).length;
+      const on = previewState.group === g.id;
+      const busy = on && previewState.loading;
+      return '<button class="rp-item' + (on ? " on" : "") + (busy ? " loading" : "") + '" type="button" data-rp="' + esc(g.id) + '" aria-pressed="' + on + '">' +
+        '<span class="rp-nm">' + esc(g.name || g.id) + (busy ? '<span class="rp-spin" aria-hidden="true"></span>' : "") + "</span>" +
+        '<span class="rp-meta">' + n + " 个模型" + " · " + esc(routeDisplay(g.routing)) + (busy ? " · 计算中…" : "") + "</span></button>";
     }).join("");
     if (!groups.length) {
       det.innerHTML = '<div class="empty-card"><span class="t">还没有可预览的路由组</span><span class="d">在 magpie 里启用并显示路由组后，这里会列出它们。</span></div>';
@@ -2418,6 +2425,12 @@
     if (!raw) {
       det.innerHTML = '<div class="rp-instruction"><h3>选择一个路由组</h3><p>点击左侧的路由组，按当前方案、额度选择和手动覆盖计算完整模型顺序。</p>' +
         '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p></div>';
+      return;
+    }
+    // 顺序只在点开某个组时才临时计算；先用转圈把这一帧交还给页面，避免大组
+    // 卡住界面时看起来像没反应。
+    if (previewState.loading) {
+      det.innerHTML = '<div class="rp-instruction"><h3>' + esc(raw.name || raw.id) + '</h3><div class="rp-progress"><span class="rp-spin" aria-hidden="true"></span><span>正在按当前额度、路由规则和本地覆盖计算模型顺序…</span></div></div>';
       return;
     }
     const preview = computeGroupPreview(previewGroupContext(raw), s);
@@ -2480,19 +2493,36 @@
   }
 
   function openRoutePreview(scheme) {
+    clearTimeout(previewState.timer);
     previewState.scheme = scheme;
     previewState.group = null;
+    previewState.loading = false;
     $("#routePreview").hidden = false;
     renderRoutePreviewBody();
     $("#rpClose").focus({ preventScroll: true });
   }
-  function closeRoutePreview() { $("#routePreview").hidden = true; previewState.scheme = null; previewState.group = null; }
+  function closeRoutePreview() {
+    clearTimeout(previewState.timer);
+    $("#routePreview").hidden = true;
+    previewState.scheme = null;
+    previewState.group = null;
+    previewState.loading = false;
+  }
   $("#routePreview").addEventListener("click", (e) => {
     if (e.target === $("#routePreview") || e.target.closest("#rpClose")) { closeRoutePreview(); return; }
     const item = e.target.closest("[data-rp]");
     if (!item) return;
-    previewState.group = item.dataset.rp;
+    const id = item.dataset.rp;
+    if (previewState.group === id && !previewState.loading) return;
+    clearTimeout(previewState.timer);
+    previewState.group = id;
+    previewState.loading = true;
     renderRoutePreviewBody();
+    // 延迟一拍让 spinner 先绘制；真正顺序在回调里即时计算，不提前缓存结果。
+    previewState.timer = setTimeout(() => {
+      previewState.loading = false;
+      renderRoutePreviewBody();
+    }, 40);
   });
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#routePreview").hidden) { e.preventDefault(); closeRoutePreview(); }
@@ -2631,8 +2661,18 @@
     ["pace","周期续航"],["weight","按权重"],["free","免费优先"],["fast","最快优先"],
     ["cheap","最便宜优先"],["drain","先用快过期的"],
   ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
-  const BATCH_FIELD_NAMES = { routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏", match:"匹配关键词", levels:"推理档位" };
-  function affinityLabel(v) { return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : "自动"; }
+  const BATCH_FIELD_NAMES = {
+    routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏",
+    match:"匹配规则", levels:"推理档位", note:"说明", family:"家族", effort:"推理强度",
+    classifier:"分类器", classifierMore:"分类器追加", classifyPrompt:"分类提示",
+    pick:"首选模型", review:"复核模型", sink:"承接压缩", noSink:"不接压缩",
+    firstToken:"首字等待", patience:"耐心", classifyImage:"图片分类", compact:"压缩阈值",
+    off:"停用成员", fast:"快速成员", ultra:"极速成员",
+    disabled:"停用路由组", redact:"脱敏", template:"模板", rules:"规则", weights:"权重", effortMaps:"档位映射",
+  };
+  function affinityLabel(v) {
+    return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : v === "off" ? "关闭" : v === "strict" ? "严格绑定" : "自动";
+  }
   function renderCurrentGroups(box) {
     const groups = (state.data?.currentGroups || []).filter((g) => g.hidden !== true);
     // 已经不在 magpie 里的选中项直接丢掉，避免批量编辑打到不存在的组。
@@ -2650,7 +2690,7 @@
       return '<div class="group-tr group-pick' + (state.groupSelected.has(id) ? " on" : "") + '">' +
         '<label class="pick"><input type="checkbox" data-group-pick="'+esc(id)+'"'+(state.groupSelected.has(id)?" checked":"")+' aria-label="选择路由组 '+esc(g.name||g.id)+'"></label>' +
         '<span class="gname" title="'+esc(id)+'">'+esc(g.name||g.id)+'</span>' +
-        '<span>'+esc((g.placed||[]).length)+'</span>' +
+        '<span>'+esc(Number.isFinite(g.modelCount) ? g.modelCount : (g.placed||[]).length)+'</span>' +
         '<span>'+esc(routeDisplay(g.routing))+'</span>' +
         '<span>'+esc(affinityLabel(g.affinity))+'</span>' +
         '<span>'+esc(g.context ? String(g.context) : "自动")+'</span>' +
@@ -2659,16 +2699,43 @@
     const allOn = groups.length > 0 && groups.every((g) => state.groupSelected.has(String(g.id)));
     box.innerHTML =
       '<div class="batch-bar' + (state.groupSelected.size ? " on" : "") + '">' +
-        '<span class="count">已选 ' + state.groupSelected.size + ' 个</span>' +
-        '<label class="batch-field">路由方式' + select("routing", b.routing, routingOptions, "不修改") + '</label>' +
-        '<label class="batch-field">会话保持' + select("affinity", b.affinity, [["session","整个会话"],["turn","单轮内"]], "不修改") + '</label>' +
-        '<label class="batch-field">上下文窗口<input type="number" min="0" max="10000000" step="1000" data-batch="context" value="'+esc(b.context==null?"":b.context)+'" placeholder="不修改"></label>' +
-        '<label class="batch-field">模型列表显示' + select("unlists", b.unlists, [["true","以路由组显示"],["false","展开为模型"]], "不修改") + '</label>' +
-        '<label class="batch-field">隐藏' + select("hidden", b.hidden, [["true","隐藏"],["false","显示"]], "不修改") + '</label>' +
-        '<label class="batch-field">推理档位<input type="text" data-batch="levels" value="'+esc(b.levels==null?"":b.levels)+'" placeholder="不修改，如 none,low,high" spellcheck="false"></label>' +
-        '<label class="batch-field">匹配关键词<input type="text" data-batch="match" value="'+esc(b.match==null?"":b.match)+'" placeholder="不修改，逗号分隔" spellcheck="false"></label>' +
-        '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
-        '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button>' +
+        '<div class="batch-head"><span class="count">已选 ' + state.groupSelected.size + ' 个</span><span class="spacer"></span>' +
+          '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
+          '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button></div>' +
+        '<div class="batch-grid">' +
+          '<label class="batch-field">路由方式' + select("routing", b.routing, routingOptions, "不修改") + '</label>' +
+          '<label class="batch-field">会话保持' + select("affinity", b.affinity, [["session","整个会话"],["turn","单轮内"],["off","关闭"],["strict","严格绑定"]], "不修改") + '</label>' +
+          '<label class="batch-field">上下文窗口<input type="number" min="0" max="10000000" step="1000" data-batch="context" value="'+esc(b.context==null?"":b.context)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">模型列表显示' + select("unlists", b.unlists, [["true","以路由组显示"],["false","展开为模型"]], "不修改") + '</label>' +
+          '<label class="batch-field">隐藏' + select("hidden", b.hidden, [["true","隐藏"],["false","显示"]], "不修改") + '</label>' +
+        '</div>' +
+        '<details class="batch-more"><summary>更多设置（推理档位、匹配规则、说明、压缩…）</summary><div class="batch-more-grid">' +
+          '<label class="batch-field">推理档位<input type="text" data-batch="levels" value="'+esc(b.levels==null?"":b.levels)+'" placeholder="不修改，如 none,low,high" spellcheck="false"></label>' +
+          '<label class="batch-field">匹配规则<input type="text" data-batch="match" value="'+esc(b.match==null?"":b.match)+'" placeholder="不修改，如 *deepseek* 或 re:.*flash" spellcheck="false"></label>' +
+          '<label class="batch-field">说明<input type="text" maxlength="200" data-batch="note" value="'+esc(b.note==null?"":b.note)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">家族<input type="text" data-batch="family" value="'+esc(b.family==null?"":b.family)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">推理强度<input type="text" data-batch="effort" value="'+esc(b.effort==null?"":b.effort)+'" placeholder="不修改，如 low / high"></label>' +
+          '<label class="batch-field">分类器<input type="text" data-batch="classifier" value="'+esc(b.classifier==null?"":b.classifier)+'" placeholder="不修改，如 group/code"></label>' +
+          '<label class="batch-field">分类器追加<input type="text" data-batch="classifierMore" value="'+esc(b.classifierMore==null?"":b.classifierMore)+'" placeholder="不修改，逗号分隔"></label>' +
+          '<label class="batch-field">分类提示<input type="text" data-batch="classifyPrompt" value="'+esc(b.classifyPrompt==null?"":b.classifyPrompt)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">首选模型<input type="text" data-batch="pick" value="'+esc(b.pick==null?"":b.pick)+'" placeholder="不修改，如 provider/model"></label>' +
+          '<label class="batch-field">复核模型<input type="text" data-batch="review" value="'+esc(b.review==null?"":b.review)+'" placeholder="不修改，如 provider/model"></label>' +
+          '<label class="batch-field">承接压缩' + select("sink", b.sink, [["true","是"],["false","否"]], "不修改") + '</label>' +
+          '<label class="batch-field">不接压缩' + select("noSink", b.noSink, [["true","是"],["false","否"]], "不修改") + '</label>' +
+          '<label class="batch-field">图片分类' + select("classifyImage", b.classifyImage, [["true","开启"],["false","关闭"]], "不修改") + '</label>' +
+          '<label class="batch-field">停用路由组' + select("disabled", b.disabled, [["true","停用"],["false","启用"]], "不修改") + '</label>' +
+          '<label class="batch-field">首字等待<input type="number" min="0" step="100" data-batch="firstToken" value="'+esc(b.firstToken==null?"":b.firstToken)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">耐心<input type="number" min="0" step="1" data-batch="patience" value="'+esc(b.patience==null?"":b.patience)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">压缩阈值<input type="number" min="0" step="1000" data-batch="compact" value="'+esc(b.compact==null?"":b.compact)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">停用成员<input type="text" data-batch="off" value="'+esc(b.off==null?"":b.off)+'" placeholder="不修改，逗号分隔"></label>' +
+          '<label class="batch-field">快速成员<input type="text" data-batch="fast" value="'+esc(b.fast==null?"":b.fast)+'" placeholder="不修改，逗号分隔"></label>' +
+          '<label class="batch-field">极速成员<input type="text" data-batch="ultra" value="'+esc(b.ultra==null?"":b.ultra)+'" placeholder="不修改，逗号分隔"></label>' +
+          '<label class="batch-field">脱敏<input type="text" data-batch="redact" value="'+esc(b.redact==null?"":b.redact)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field">模板<input type="text" data-batch="template" value="'+esc(b.template==null?"":b.template)+'" placeholder="不修改"></label>' +
+          '<label class="batch-field wide">规则 JSON<textarea rows="2" data-batch="rules" placeholder="不修改；必须是 JSON 数组">'+esc(b.rules==null?"":b.rules)+'</textarea></label>' +
+          '<label class="batch-field wide">权重 JSON<textarea rows="2" data-batch="weights" placeholder="不修改；必须是 JSON 对象">'+esc(b.weights==null?"":b.weights)+'</textarea></label>' +
+          '<label class="batch-field wide">档位映射 JSON<textarea rows="2" data-batch="effortMaps" placeholder="不修改；必须是 JSON 对象">'+esc(b.effortMaps==null?"":b.effortMaps)+'</textarea></label>' +
+        '</div></details>' +
       '</div>' +
       '<div class="group-table">' +
         '<div class="group-tr group-th group-pick"><span class="pick"><input type="checkbox" data-group-pick-all'+(allOn?" checked":"")+(groups.length?"":" disabled")+' aria-label="全选路由组"></span><span>路由组</span><span>模型数</span><span>路由方式</span><span>会话保持</span><span>上下文窗口</span></div>' +
@@ -2681,15 +2748,26 @@
     const ids = Array.from(state.groupSelected);
     if (!ids.length) { toast("请先勾选路由组"); return; }
     const b = state.batchEdit, patch = {};
-    if (b.routing) patch.routing = b.routing;
-    if (b.affinity) patch.affinity = b.affinity;
-    if (b.context !== "" && b.context != null && Number.isFinite(Number(b.context)) && Number(b.context) >= 0) patch.context = Math.round(Number(b.context));
-    if (b.unlists === "true") patch.unlists = true;
-    if (b.unlists === "false") patch.unlists = false;
-    if (b.hidden === "true") patch.hidden = true;
-    if (b.hidden === "false") patch.hidden = false;
-    if (String(b.levels || "").trim()) patch.levels = String(b.levels).split(",").map((x) => x.trim()).filter(Boolean);
-    if (String(b.match || "").trim()) patch.match = String(b.match).split(",").map((x) => x.trim()).filter(Boolean);
+    for (const key of ["routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]) {
+      if (String(b[key] || "").trim()) patch[key] = String(b[key]).trim();
+    }
+    for (const key of ["context", "firstToken", "patience", "compact"]) {
+      if (b[key] !== "" && b[key] != null && Number.isFinite(Number(b[key])) && Number(b[key]) >= 0) patch[key] = Math.round(Number(b[key]));
+    }
+    for (const key of ["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]) {
+      if (b[key] === "true") patch[key] = true;
+      if (b[key] === "false") patch[key] = false;
+    }
+    for (const key of ["levels", "match", "off", "fast", "ultra", "classifierMore"]) {
+      const text = Array.isArray(b[key]) ? b[key].join(",") : String(b[key] || "");
+      if (text.trim()) patch[key] = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+    }
+    for (const key of ["rules", "weights", "effortMaps"]) {
+      const text = String(b[key] || "").trim();
+      if (!text) continue;
+      try { patch[key] = JSON.parse(text); }
+      catch { toast((BATCH_FIELD_NAMES[key] || key) + " 不是合法 JSON，请检查后再应用", "bad"); return; }
+    }
     if (!Object.keys(patch).length) { toast("还没有选择要修改的设置项"); return; }
     const names = Object.keys(patch).map((k) => BATCH_FIELD_NAMES[k] || k).join("、");
     const ok = await confirmAction({ title: "批量修改路由组", body: "把所选 " + ids.length + " 个路由组的" + names + "写入 magpie？写入前会自动备份 providers.json。", confirmLabel: "应用", focus: "cancel" });
@@ -2861,6 +2939,7 @@
     const rows = fpProviderRows(fpState.providerId);
     const model = fpModels().find((m) => m.id === fpState.modelId);
     if (!rows.length || !model) { toast("请先选择供应商和模型"); return; }
+    const apiModel = model.apiId || model.id;
     // 按供应商测试：不钉账号，magpie 在这个供应商的账号里自己挑一个。
     // 指纹只回答「这个供应商的模型是什么」，账号不影响结论。
     const row = rows[0];
@@ -2873,7 +2952,7 @@
     if (!ok) return;
     const token = Date.now();
     fpState.cancelling = false;
-    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: "", modelId: model.id, modelName: model.name, rounds: fpState.rounds } };
+    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: "", modelId: model.id, modelApiId: apiModel, modelName: model.name, rounds: fpState.rounds } };
     state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 1, total: fpState.rounds, roundDone: 0, roundTotal: 3, requestsDone: 0, requestsTotal: fpState.rounds * 3, stage: "start", beat: Date.now() } };
     state.fpBusy = true;
     markPending("fingerprint", token);
@@ -2888,34 +2967,28 @@
     pollJobs();
     renderFingerprint();
   }
-  // 取消正在跑的测试：宿主那边正 await 着，所以只能把取消意图写进 options，
-  // 由它自己轮询 plugins.json 看到后中断本轮请求。
-  async function fpCancel() {
+  // 取消正在跑的测试：页面立即恢复测试前的样子，取消意图同时写进 options。
+  // 宿主可能正 await 着，magpie 也会因为 options.set 重启宿主；新宿主看到
+  // 取消 token 会把这次测试按「已取消」收尾，旧宿主在飞的请求随 dispose 中断。
+  function fpCancel() {
     const job = state.jobs?.fingerprint || {};
     if (job.phase !== "running" || !job.token) return;
-    // 立即把按钮切到「正在取消…」：宿主那边要等下一次轮询才看得到取消意图，
-    // 页面不能等它，否则点了没反应。
-    fpState.cancelling = true;
-    markPending("fingerprint", Number(job.token));
-    renderFingerprint();
-    state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: Number(job.token) } };
-    const saving = flushSave(false);
-    clearTimeout(jobPollTimer);
-    pollJobs();
-    await saving;
-    toast("正在取消，已发出的请求会尽快中断…");
-    // 宿主可能根本没起来：8 秒还没变成终局就把按钮放开，页面继续自动催促，
-    // 不让「正在取消…」永远转下去。
+    const token = Number(job.token);
+    // 本地立刻丢弃这次运行：宿主之后补写的同一 token 结果也会被 abandoned
+    // 机制忽略，界面不会再被一条迟到的「正在运行」拉回测试中。
+    abandonedJobs.set("fingerprint", token);
+    pendingJobs.delete("fingerprint");
+    const next = { ...state.jobs };
+    delete next.fingerprint;
+    state.jobs = next;
+    state.fpBusy = false;
+    fpState.cancelling = false;
     clearTimeout(fpState.cancelTimer);
-    fpState.cancelTimer = setTimeout(() => {
-      if (!fpState.cancelling) return;
-      fpState.cancelling = false;
-      const now = state.jobs?.fingerprint || {};
-      if (now.phase === "running") toast("取消信号已发出，但宿主还没有回音；页面会继续自动催促恢复", "bad");
-      if (state.tab === "fingerprint") renderFingerprint();
-    }, 8000);
     clearTimeout(jobPollTimer);
-    pollJobs();
+    renderFingerprint();
+    state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: token } };
+    void flushSave(false).then(() => { pollJobs(); });
+    toast("已取消指纹测试，已发出的请求会尽快中断", "good");
   }
   // 手动更新参考库：下载到临时文件再替换，失败不动旧缓存。
   async function fpBankRefresh() {
@@ -3119,19 +3192,23 @@
     const compressPicked = new Set(Array.isArray(state.compressModels) ? state.compressModels : []);
     const allModels = [];
     for (const r of (state.data?.rows || [])) for (const m of (r.models || [])) allModels.push({ r, m, key: r.providerId + "|" + r.account + "|" + m.id });
-    // magpie 已根据 usage.jsonl 的 ttft_ms 算好平均值；路由数据已带同一份值，
-    // 页面直接读取，不在浏览器里重新估算速度。
-    const magpieTtft = (r, m) => {
+    // 宿主已根据 usage.jsonl 的耗时和输出 token 算好平均解码速度（token/s）；
+    // 路由数据已带同一份值，页面直接读取，不在浏览器里重新估算。
+    const magpieTps = (r, m) => {
       const infos = d?.routingData?.modelInfo || {};
       const info = infos[r.providerId + "|" + m.id] || infos[r.providerId + "|" + (m.apiId || m.id)];
-      return Number.isFinite(info?.ttft) && info.ttft > 0 ? info.ttft : Infinity;
+      return Number.isFinite(info?.tps) && info.tps > 0 ? info.tps : null;
     };
-    const speedOf = (x) => magpieTtft(x.r, x.m);
+    // 速度从快到慢：没有速度样本的模型排在后面。
+    const speedOf = (x) => {
+      const v = magpieTps(x.r, x.m);
+      return v == null ? Infinity : -v;
+    };
     const enduranceOf = (x) => (Number.isFinite(x.m.totalTokens) && x.m.totalTokens > 0 ? x.m.totalTokens : 0);
     const list = allModels.slice().sort((a, b) => speedOf(a) - speedOf(b));
     const compressRows = list.map((x) => {
-      const ttft = magpieTtft(x.r, x.m);
-      const speed = Number.isFinite(ttft) ? "首字 " + Math.round(ttft) + " ms" : "首字 —";
+      const tps = magpieTps(x.r, x.m);
+      const speed = tps == null ? "速度 —" : Math.round(tps) + " token/s";
       return '<label class="compress-row"><input type="checkbox" data-compress="' + esc(x.key) + '"' + (compressPicked.has(x.key) ? " checked" : "") + ' aria-label="把 ' + esc(x.m.name || x.m.id) + ' 用于上下文压缩">' +
         '<span class="compress-ident"><span class="who">' + esc(x.r.providerName || x.r.providerId) + (x.r.account ? '<span class="dim"> · ' + esc(x.r.account) + "</span>" : "") + '</span>' +
         '<span class="mono myc">' + esc(x.m.name || x.m.id) + '</span></span>' +
