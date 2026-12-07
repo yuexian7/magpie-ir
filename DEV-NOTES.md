@@ -89,6 +89,12 @@
 - 指纹实测：`trustoken/deepseek-flash` 5.7 秒返回 395 个数字；`monkeycode-basic/deepseek-flash` 内部 id 与 apiId 都连通（28–37 秒）。请求格式正确，失败来自慢路由/上游超时。
 - 离线预览截图确认批量编辑「更多设置」折叠区与常用设置网格不再挤成三行。
 
+## 发布记录
+
+- 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
+- 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
+- 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.4`。
+
 ## 已知限制
 
 - `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
