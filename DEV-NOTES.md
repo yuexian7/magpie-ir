@@ -199,9 +199,13 @@
 
 ## 发布记录
 
-- 0.7.5：压缩勾选不再重画 / 写配置，摘要只显示数量，页面加载自动勾选 magpie 现有 compact 规则；
-  指纹测试改为「preflight + 账号 pin + 响应模型校验」，reroute 立即停轮，同进程新宿主立即接手；
-  页面只显示已启用供应商与 LLM 模型，旧任务提示不再补弹。版本号 `package.json` / `host.js` 同步为 0.7.5。
+- 0.7.5：提交 `c6558bb`，标签 `v0.7.5`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.5
+  发布前验证：`node --check` 全通过；test-v05-* / test-v07* / test-v075-* 全绿；
+  真实 magpie 账号目录只读核对 preflight 正常；离线界面探针确认勾选不重画、不写 options。
+  推送时发现本机 git 代理（127.0.0.1:7890）未启动，直连 GitHub 成功，未改动任何系统设置。
+- 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
+- 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
+- 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.5`。
 - 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
 - 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
 - 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.4`。
