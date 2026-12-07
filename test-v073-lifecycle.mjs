@@ -19,13 +19,22 @@ const waitFor = async (fn, ms = 8000) => {
   throw new Error("waitFor timeout");
 };
 let hits = 0, delay = 0;
+const pins = [];
+// 0.7.5：指纹先查 /v1/magpie/accounts 拿账号 pin，再带 X-Magpie-Account
+// 发题。只有 POST 才算「发了一道题」；GET 是核对，不计入 hits。
 const server = createServer((req, res) => {
+  if (req.method === "GET" && String(req.url || "").startsWith("/v1/magpie/accounts")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ provider: "p", id: "a1", pin: "p/a1", label: "a", user: "a", on: true, models: [{ id: "p/m" }] }] }));
+    return;
+  }
   req.resume(); req.on("end", () => {
     hits++;
+    pins.push(req.headers["x-magpie-account"]);
     setTimeout(() => {
       if (res.destroyed) return;
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write("data: " + JSON.stringify({ model: "p/m-up", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
+      res.write("data: " + JSON.stringify({ model: "p/m", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
       res.write("data: [DONE]\n\n"); res.end();
     }, delay);
   });
@@ -95,6 +104,9 @@ try {
     const host = (await import(pathToFileURL(join(work, "host.js")).href)).default;
     const first = host({ directory: cfg }, options);
     await waitFor(() => hits >= 3 ? true : null);
+    // 每个请求都必须带账号 pin（URL 编码后的 “p/a1”），否则 magpie 会自己路由。
+    assert.equal(pins.length, 3);
+    assert.equal(pins.every((p) => decodeURIComponent(String(p || "")) === "p/a1"), true);
     await first.dispose();
     const handoff = readJson(join(work, ".ir-fp-run.json"));
     assert.equal(handoff.phase, "running");

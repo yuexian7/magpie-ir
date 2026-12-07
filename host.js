@@ -56,12 +56,13 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.4";
+const VERSION = "0.7.5";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
 const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（宿主是短命的）
 const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
+const PROVIDERS_POLL_MS = 8_000;  // 只 stat providers.json：用户在 magpie 里停用供应商/模型后尽快从页面消失
 const FP_BANK_TRIES = 4;          // 「更新参考库」被宿主重启打断后，最多试几次
 const MANUAL_CANCEL_MS = 150;     // 运行中多久看一眼 plugins.json 里的取消意图
 
@@ -294,7 +295,10 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
   const index = createModelIndex(modelLibrary);
   const added = [];
   for (const p of providersJson?.providers || []) {
-    if (p.off === true) continue;
+    if (p.off === true || p.hidden === true) continue;
+    // 纯用量供应商（noModels）没有任何可路由模型；不必为它合成元数据，
+    // 更不能让它进入路由池或任何列表。
+    if (p.noModels === true) continue;
     const pid = String(p?.id || "");
     if (!pid || byId.has(pid)) continue;
     const models = [];
@@ -1238,6 +1242,7 @@ function markFingerprintDone(token, epoch = null) {
 function fingerprintCancelWatch(configDir, token, parentSignal) {
   const controller = new AbortController();
   let checking = false;
+  let sig = "";
   const onParentAbort = () => controller.abort(parentSignal?.reason || "restart");
   if (parentSignal?.aborted) onParentAbort();
   else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
@@ -1245,7 +1250,14 @@ function fingerprintCancelWatch(configDir, token, parentSignal) {
     if (checking || controller.signal.aborted) return;
     checking = true;
     try {
-      const mine = ownOptions(await readJSONFile(join(configDir, "plugins.json")));
+      const file = join(configDir, "plugins.json");
+      // 之前每 150ms 读一遍并 parse 整份 options（可能带几十个路由组草稿）。
+      // 取消意图只能通过重写这个文件表达，所以 mtime/size 没变就不必解析。
+      const s = await stat(file).catch(() => null);
+      const next = s ? s.mtimeMs + ":" + s.size : "-";
+      if (next === sig) return;
+      const mine = ownOptions(await readJSONFile(file));
+      sig = next;
       if (cancelTokenOf(mine) === token) controller.abort("cancel");
     } catch {} finally { checking = false; }
   };
@@ -1298,6 +1310,31 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
   try {
     const fp = await import("./lib/fingerprint.mjs");
     if (cancel.signal.aborted) { await earlyAbort(); return; }
+    const gateway = String(options.fingerprintGateway || FP_GATEWAY);
+    // 新测试先核对账号与模型；接手的旧运行已经有 pin，就直接沿用，
+    // 不重新挑账号（账号在重启期间被改名/停用也不会换人）。
+    let pin = String(info.accountPin || "");
+    let targetModel = providerId + "/" + (modelApiId || modelId);
+    let targetAccount = account;
+    if (!pin) {
+      // 在加载 6.7MB 参考库之前先核对账号与模型：目标写错、账号没开、
+      // 模型不在目录里时当场失败，不花额度也不做无用的解析。
+      await publish({ phase: "running", token, stage: "preflight", detail: "正在核对账号与模型…" });
+      const pre = await fp.preflightFingerprint({
+        url: gateway, providerId, modelApiId: modelApiId || modelId, account,
+      });
+      if (!pre.ok) throw new Error(pre.error);
+      if (cancel.signal.aborted) { await earlyAbort(); return; }
+      pin = String(pre.pin || "");
+      targetModel = pre.model;
+      // 历史与实际模型映射用页面传的账号标识（和 rows 一致）；只有页面
+      // 没给账号（单账号供应商）时才退回账号接口的显示名。
+      targetAccount = account || pre.account;
+      log.info("fingerprint target pinned", { providerId, model: targetModel, account: targetAccount });
+    } else {
+      log.info("fingerprint resumed with saved pin", { providerId, model: targetModel, account });
+    }
+    await publish({ phase: "running", token, stage: "bank", pinnedAccount: targetAccount, accountMatched: true });
     let bank;
     if (options.fpTestDetector) bank = { detector: options.fpTestDetector, builtAt: "2027-01-01T00:00:00.000Z" };
     else {
@@ -1328,12 +1365,15 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
     if (cancel.signal.aborted) { await earlyAbort(); return; }
     const out = await fp.runResumableFingerprint({
       store: fpRunStore, token, owner,
-      meta: { providerId, modelId, modelApiId: modelApiId || modelId, modelName, account },
+      meta: { providerId, modelId, modelApiId: modelApiId || modelId, modelName, account: targetAccount, accountPin: pin },
       rounds,
       detector: bank.detector,
-      url: String(options.fingerprintGateway || FP_GATEWAY),
-      model: providerId + "/" + (modelApiId || modelId),
-      account,
+      url: gateway,
+      // 用账号接口返回的规范 id（<供应商>/<模型>）；接手续跑时沿用运行文件里的。
+      model: targetModel,
+      account: targetAccount,
+      accountPin: pin,
+      requirePin: true,
       signal: cancel.signal,
       onProgress: (p) => {
         const now = Date.now();
@@ -1490,7 +1530,10 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal) {
     token, providerId, modelId, rounds,
     modelApiId: String(req?.modelApiId || runFile?.modelApiId || modelId),
     modelName: String(req?.modelName || runFile?.modelName || modelId),
-    account: req?.account ? String(req.account) : "",
+    // 接手旧运行时，页面这次没带账号就沿用运行文件里的账号；
+    // 已拿到的 pin 也一并沿用：宿主重启不该把测试换到另一个账号。
+    account: req?.account ? String(req.account) : String(runFile?.account || ""),
+    accountPin: sameRun && runFile ? String(runFile.accountPin || "") : "",
   };
   const task = (async () => {
     try { await fingerprintTask(options, run, info, hostEpoch, hostSignal); }
@@ -1831,6 +1874,32 @@ export default function IntelligentRoutingPlugin(input, options) {
   }, configPollMs);
   if (configWatch.unref) configWatch.unref();
   timers.push(configWatch);
+
+  // 供应商目录新鲜度：providers.json 是「已启用供应商 + 已启用模型」的唯一
+  // 来源。以前只在配置/quota 变化时重读，用户在 magpie 里停用供应商或模型后，
+  // 页面还会继续显示旧行（以及它的额度与续航）。这里每 8 秒只 stat 两个文件，
+  // 内容真的变了才重算；没有变化时零解析、零写入。
+  let lastProviderSig = null;
+  const providerWatch = setInterval(async () => {
+    if (disposed || busy) return;
+    try {
+      const parts = [];
+      for (const f of ["providers.json", "plugin-providers.json"]) {
+        try {
+          const s = await stat(join(cfg, f));
+          parts.push(f + ":" + s.mtimeMs + ":" + s.size);
+        } catch { parts.push(f + ":-"); }
+      }
+      const sig = parts.join("|");
+      if (lastProviderSig == null) { lastProviderSig = sig; return; }
+      if (sig === lastProviderSig) return;
+      lastProviderSig = sig;
+      log.info("providers changed", { sig });
+      await run("config", { forceSave: true });
+    } catch (err) { log.warn("provider watch failed", { msg: err?.message }); }
+  }, PROVIDERS_POLL_MS);
+  if (providerWatch.unref) providerWatch.unref();
+  timers.push(providerWatch);
 
   // 额度新鲜度（0.5.1）：路由规则要按额度挑模型，额度晚 15 分钟就会选错。
   // 这里每 15 秒只 stat 一下 quotas.json（magpie 每次刷新额度都会重写它），

@@ -43,7 +43,7 @@ const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8"))
       if (mode === "sse") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         const frame = (obj) => res.write("data: " + JSON.stringify(obj) + "\n\n");
-        frame({ model: "p/up", choices: [{ delta: { content: "答案" } }] });
+        frame({ model: "p/m", choices: [{ delta: { content: "答案" } }] });
         setTimeout(() => {
           frame({ choices: [{ delta: { content: "是 42 和 7。" } }] });
           res.write("data: [DONE]\n\n");
@@ -79,7 +79,7 @@ const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8"))
   eq("流式请求成功", sse.ok, true);
   eq("增量拼成完整回答", sse.text, "答案是 42 和 7。");
   ok("回答里有可数的数字", sse.numbers >= 1);
-  eq("带回上游实际模型", sse.response_model, "p/up");
+  eq("带回上游实际模型", sse.response_model, "p/m");
   ok("请求体要求流式", seen[0] && seen[0].body.stream === true);
   ok("请求头接收事件流", String(seen[0] && seen[0].accept).includes("text/event-stream"));
 
@@ -208,16 +208,25 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   writeFileSync(join(CFG, "usage.jsonl"), "", "utf8");
 
   // 假网关：回答一段带数字的 SSE；慢速模式下先拖一会儿，方便测取消。
+  // 0.7.5 起宿主会先 GET /v1/magpie/accounts 拿 pin，再带 pin 发题；
+  // 这里只把 POST 计进 hits（「发了几道题」）。
   let hits = 0, delay = 0;
+  const pins = [];
   const server = createServer((req, res) => {
+    if (req.method === "GET" && String(req.url || "").startsWith("/v1/magpie/accounts")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ provider: "p", id: "a1", pin: "p/a1", label: "a", user: "a", on: true, models: [{ id: "p/m" }] }] }));
+      return;
+    }
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
       hits++;
+      pins.push(req.headers["x-magpie-account"]);
       setTimeout(() => {
         if (res.destroyed) return;
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write("data: " + JSON.stringify({ model: "p/m-up", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
+        res.write("data: " + JSON.stringify({ model: "p/m", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
         res.write("data: [DONE]\n\n");
         res.end();
       }, delay);
@@ -291,6 +300,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   const doneJob = await waitFor(() => { const j = jobsOf().fingerprint; return j && j.phase === "done" ? j : null; }, "指纹任务完成");
   eq("接手后任务写完成", doneJob && doneJob.token, T1);
   eq("只发了没拿到的那两条", hits, 2);
+  ok("续跑的请求也带账号 pin", pins.length === 2 && pins.every((p) => decodeURIComponent(String(p || "")) === "p/a1"));
   // job 写成 done 之后才清运行文件、记 token，等这两步也走完再断言。
   await waitFor(() => (!existsSync(join(WORK, ".ir-fp-run.json")) ? true : null), "运行文件清掉");
   await waitFor(() => (stateOf().lastFingerprint === T1 ? true : null), "token 记下");

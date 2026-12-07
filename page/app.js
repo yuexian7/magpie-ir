@@ -109,6 +109,9 @@
     expirePicks: store.get("expirePicks", {}),
     // 上下文压缩要用的模型（页面本地选择，写成规则时才写回宿主）
     compressModels: store.get("compressModels", []),
+    // 每次加载只从 magpie 现有压缩规则里预勾选一次，之后以用户勾选为准
+    compressPrefilled: false,
+    compressPrefill: null,
     // 账号级「每单位 token」近似值；宿主用它派生各模型当前值与倍率值。
     perUnitDefaults: store.get("perUnitDefaults", {}),
     typeOverrides: {},
@@ -616,6 +619,10 @@
     }
     state.loaded = true;
     applyOverridesToRows();
+    // 只做一次：把 magpie 各路由组现有的 compact 规则读回来预勾选。
+    // 读取失败或没有规则时保持用户上次的本地选择。
+    pruneCompressModels();
+    prefillCompressFromRules();
     return true;
   }
 
@@ -1682,6 +1689,27 @@
     seenNotices.add(key);
     return false;
   }
+  // 页面启动时先把「已经结束的旧任务」标记成已读：否则第一次 pollJobs 会把
+  // 上一次压缩规则写入、模型库更新之类的旧结果当成刚发生，弹在指纹测试旁边。
+  // 仍在 running 的任务不标记，等它真的结束再提示。
+  function primeSeenNotices() {
+    const j = state.jobs || {};
+    const add = (key) => { if (key) seenNotices.add(key); };
+    const g = j.groups;
+    if (g && (g.phase === "done" || g.phase === "error")) add("g" + g.token);
+    const l = j.library;
+    if (l && (l.phase === "done" || l.phase === "error")) add("l" + (l.fetchedAt || l.count || l.phase));
+    const ge = j.groupsEdit;
+    if (ge && (ge.phase === "done" || ge.phase === "error")) add("ge" + (ge.token || 0) + (ge.phase || ""));
+    const f = j.fingerprint;
+    if (f && ["done", "error", "cancelled"].includes(f.phase)) add("f" + (f.token || 0) + (f.phase || ""));
+    const fb = j.fpbank;
+    if (fb && (fb.phase === "done" || fb.phase === "error")) add("fb" + (fb.token || 0) + (fb.phase || ""));
+    const cp = j.compress;
+    if (cp && ["done", "error", "timeout"].includes(cp.phase)) add("cp" + (cp.token || 0) + (cp.phase || ""));
+    const fa = j.fingerprints;
+    if (fa && fa.phase === "done") add("fa" + (fa.updatedAt || 0));
+  }
   // 长任务卡住时页面自救：宿主被 magpie 重启后可能压根没再起来（页面只读静态
   // 文件、没人叫它就不跑）。页面写一个 irResumeAt 选项，magpie 因此启动宿主，
   // 新宿主的 boot 会从运行文件接着跑。任务在跑时宿主每 5 秒写一次心跳，
@@ -1726,11 +1754,14 @@
   async function pollJobs() {
     clearTimeout(jobPollTimer);
     const before = JSON.stringify(state.jobs || {});
+    const settingsBefore = JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null]);
     await loadJobs();
     maybeResumeStaleJobs();
     const after = JSON.stringify(state.jobs || {});
     if (before !== after) {
-      if (state.tab === "settings") renderSettings();
+      // 设置页只关心压缩/模型库这两个任务；指纹在后台跑时不必每 700ms
+      // 重画整页（会打断用户正在勾选的压缩模型列表）。
+      if (state.tab === "settings" && settingsBefore !== JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null])) renderSettings();
       const g = state.jobs?.groups;
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
@@ -2866,19 +2897,32 @@
   const fpState = {
     providerId: store.get("fp.provider", ""),
     modelId: store.get("fp.model", ""),
+    account: store.get("fp.account", ""),
     rounds: Number(store.get("fp.rounds", 1)) || 1,
     open: null,
     loading: false,
     cancelling: false,
   };
-  // 指纹按供应商选择：同一供应商的账号共用一套模型目录，选账号没有意义。
   const fpProviderRows = (pid) => (state.data?.rows || []).filter((r) => r.providerId === pid);
+  // 多账号供应商允许选具体账号：宿主会把这个账号的 pin 发给 magpie，
+  // 请求只走这一个账号（不路由、不切换）。单账号供应商不显示这个下拉。
+  const fpAccounts = () => {
+    const seen = new Map();
+    for (const r of fpProviderRows(fpState.providerId)) {
+      const key = String(r.account || "");
+      if (!seen.has(key)) seen.set(key, { account: key, label: r.account || r.providerId });
+    }
+    return [...seen.values()];
+  };
   const fpProviders = () => {
     const seen = new Map();
     for (const r of (state.data?.rows || [])) {
       if (!seen.has(r.providerId)) seen.set(r.providerId, r.providerName || r.providerId);
     }
-    return [...seen].map(([id, name]) => ({ id, name }));
+    // 两个旧插件 ID 都显示成 QwenWork 时，用 id 区分，避免用户以为重复了。
+    const count = {};
+    for (const name of seen.values()) count[name] = (count[name] || 0) + 1;
+    return [...seen].map(([id, name]) => ({ id, name: count[name] > 1 ? name + " · " + id : name }));
   };
   const fpModels = () => {
     const models = new Map();
@@ -2940,19 +2984,20 @@
     const model = fpModels().find((m) => m.id === fpState.modelId);
     if (!rows.length || !model) { toast("请先选择供应商和模型"); return; }
     const apiModel = model.apiId || model.id;
-    // 按供应商测试：不钉账号，magpie 在这个供应商的账号里自己挑一个。
-    // 指纹只回答「这个供应商的模型是什么」，账号不影响结论。
-    const row = rows[0];
+    // 有账号选择时按选中的账号测；宿主会把它换成 magpie 的账号 pin，
+    // 请求只走这个账号，不路由也不切换。
+    const row = rows.find((r) => String(r.account || "") === String(fpState.account || ""));
+    if (!row) { toast("这个账号已经不在可选列表里，请重新选择供应商和账号"); renderFingerprint(); return; }
     const ok = await confirmAction({
       title: "开始指纹测试",
-      body: "将对 " + (row.providerName || row.providerId) + " 的「" + (model.name || model.id) + "」发 " + fpState.rounds + " 轮、每轮 3 个请求。测试会真实经过 magpie 并消耗额度。",
+      body: "将对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + fpState.rounds + " 轮、每轮 3 个请求。测试会真实经过 magpie 并消耗额度；请求会钉死在这个账号上。",
       confirmLabel: "开始测试",
       focus: "cancel",
     });
     if (!ok) return;
     const token = Date.now();
     fpState.cancelling = false;
-    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: "", modelId: model.id, modelApiId: apiModel, modelName: model.name, rounds: fpState.rounds } };
+    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: String(row.account || ""), modelId: model.id, modelApiId: apiModel, modelName: model.name, rounds: fpState.rounds } };
     state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 1, total: fpState.rounds, roundDone: 0, roundTotal: 3, requestsDone: 0, requestsTotal: fpState.rounds * 3, stage: "start", beat: Date.now() } };
     state.fpBusy = true;
     markPending("fingerprint", token);
@@ -3022,6 +3067,11 @@
     }
     const models = fpModels();
     if (models.length && !models.some((m) => m.id === fpState.modelId)) fpState.modelId = models[0].id;
+    const accounts = fpAccounts();
+    if (accounts.length && !accounts.some((a) => a.account === fpState.account)) {
+      fpState.account = accounts[0].account;
+      store.set("fp.account", fpState.account);
+    }
     const job = state.jobs?.fingerprint || {};
     const bankJob = state.jobs?.fpbank || {};
     const bankBusy = bankJob.phase === "running";
@@ -3029,6 +3079,9 @@
     const records = state.fingerprints || [];
     const providerOptions = fpProviders().map((p) => '<option value="' + esc(p.id) + '"' + (p.id === fpState.providerId ? " selected" : "") + '>' + esc(p.name) + '</option>').join("");
     const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
+    const accountField = accounts.length > 1
+      ? '<label class="fp-field">账号<select id="fpAccount" title="测试会钉死在这个账号上">' + accounts.map((a) => '<option value="' + esc(a.account) + '"' + (a.account === fpState.account ? " selected" : "") + '>' + esc(a.label) + '</option>').join("") + '</select></label>'
+      : "";
     const jobModel = job.modelId ? rows.flatMap((r) => r.models || []).find((m) => m.id === job.modelId) : null;
     const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
     // 这里拼的是纯文本，最后由 esc(progressText()) 统一转义，别重复转义。
@@ -3044,6 +3097,7 @@
     const progressText = () => {
       if (fpState.cancelling) return "正在取消，已发出的请求会尽快中断…";
       if (job.stage === "start") return "正在启动指纹测试…";
+      if (job.stage === "preflight") return "正在向 magpie 核对账号和模型…";
       if (job.stage === "bank") return (job.bankCached || fpBankLabel())
         ? "正在读取本地参考库缓存；普通测试不会联网更新参考库。"
         : "首次测试需要下载约 6.7 MB 的参考库，之后只走本地缓存；手动点“更新参考库”才会联网更新。";
@@ -3068,10 +3122,11 @@
           '<div class="fp-head-side"><span class="fp-bank">参考库 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + '</span>' +
           '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考库" : "下载最新的参考库并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考库") + '</button></div>' +
         '</div>' +
-        '<p class="setting-note">选一个已启用供应商里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。按供应商选择：同一供应商的账号共用一套模型目录，测哪个账号结论都一样。</p>' +
+        '<p class="setting-note">选一个已启用供应商里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。测试前会向 magpie 核对账号和模型，并把请求钉死在这个账号上：不路由、不切换；响应里的模型与请求不一致时会立即停止，不会把别的模型当成指纹。</p>' +
         '<div class="fp-controls">' +
           '<label class="fp-field">供应商<select id="fpProvider">' + providerOptions + '</select></label>' +
           '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +
+          accountField +
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
           (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
@@ -3125,12 +3180,15 @@
     if (prov) {
       fpState.providerId = prov.value;
       fpState.modelId = fpModels()[0]?.id || "";
-      store.set("fp.provider", fpState.providerId); store.set("fp.model", fpState.modelId);
+      fpState.account = fpAccounts()[0]?.account || "";
+      store.set("fp.provider", fpState.providerId); store.set("fp.model", fpState.modelId); store.set("fp.account", fpState.account);
       renderFingerprint();
       return;
     }
     const model = e.target.closest("#fpModel");
     if (model) { fpState.modelId = model.value; store.set("fp.model", model.value); renderFingerprint(); return; }
+    const account = e.target.closest("#fpAccount");
+    if (account) { fpState.account = account.value; store.set("fp.account", fpState.account); renderFingerprint(); return; }
     const rounds = e.target.closest("#fpRounds");
     if (rounds) { fpState.rounds = Number(rounds.value) || 1; store.set("fp.rounds", fpState.rounds); }
   });
@@ -3181,10 +3239,84 @@
     }
   });
 
+  // ── 上下文压缩：预勾选与摘要 ─────────────────────────
+  // 把 magpie 规则里的模型串（"provider/model"、"magpie/provider/model"，
+  // 可能带 :high 推理后缀）换算成压缩列表的勾选键。已停用的供应商/模型在
+  // rows 里没有对应行，自然不会被预勾选。
+  function compressKeyOfRule(value) {
+    let s = String(value || "").trim().replace(/^magpie\//, "");
+    if (!s || s.startsWith("group/")) return null;
+    s = s.replace(/:(none|minimal|low|medium|high|xhigh|max)$/i, "");
+    const i = s.indexOf("/");
+    if (i < 1) return null;
+    const pid = s.slice(0, i), mid = s.slice(i + 1);
+    for (const r of state.data?.rows || []) {
+      if (r.providerId !== pid) continue;
+      const m = (r.models || []).find((x) => x.id === mid || x.apiId === mid);
+      if (m) return r.providerId + "|" + String(r.account || "") + "|" + m.id;
+    }
+    return null;
+  }
+  // 本地勾选可能包含后来被停用的供应商/模型：写入前必须按当前目录剪掉，
+  // 否则页面显示「已勾选 5 个」而实际只写了 3 个。rows 为空时（数据还没到）
+  // 不剪，避免把用户的选择误清空。
+  function pruneCompressModels() {
+    const list = Array.isArray(state.compressModels) ? state.compressModels : [];
+    const rows = state.data?.rows || [];
+    if (!list.length || !rows.length) return;
+    const keep = list.filter((key) => {
+      const [pid, acct, mid] = String(key).split("|");
+      const row = rows.find((r) => r.providerId === pid && String(r.account || "") === String(acct || ""));
+      return !!(row && (row.models || []).some((m) => m.id === mid));
+    });
+    if (keep.length !== list.length) {
+      state.compressModels = keep;
+      store.set("compressModels", keep);
+    }
+  }
+  // 页面每次加载只读一次 magpie 当前的 compact 规则：用户不必在两个页面
+  // 之间来回对照勾选。规则写的是模型，列表勾的是「供应商|账号|模型」，
+  // 所以按当前启用目录换算；换算不到（已停用）就跳过。
+  function prefillCompressFromRules() {
+    if (state.compressPrefilled || !state.data) return;
+    state.compressPrefilled = true;
+    const keys = new Set(Array.isArray(state.compressModels) ? state.compressModels : []);
+    const before = keys.size;
+    const groups = new Set();
+    for (const g of state.data.currentGroups || []) {
+      if (!g || g.hidden === true) continue;
+      for (const rule of Array.isArray(g.rules) ? g.rules : []) {
+        if (!rule || rule.compact !== true) continue;
+        for (const raw of [rule.use, ...(Array.isArray(rule.more) ? rule.more : [])]) {
+          const key = compressKeyOfRule(raw);
+          if (key) { keys.add(key); groups.add(String(g.id || g.name || "")); }
+        }
+      }
+    }
+    state.compressPrefill = { added: keys.size - before, total: keys.size, groups: groups.size };
+    if (keys.size !== before) {
+      state.compressModels = [...keys];
+      store.set("compressModels", state.compressModels);
+    }
+  }
+  // 操作行只显示数量；顺序说明固定跟在后面，不再把模型名挤成一长串。
+  function compressSummaryText() {
+    const n = Array.isArray(state.compressModels) ? state.compressModels.length : 0;
+    return (n ? "已勾选 " + n + " 个模型" : "还没勾选模型") + " · 写入时按续航从多到少添加";
+  }
+  function updateCompressSummary() {
+    const el = $("#compressSummary");
+    if (el) el.textContent = compressSummaryText();
+  }
+
   // ── 设置 ────────────────────────────────────────────
   // 只做一次：把「跟随 upstreamGuard」的老配置补成显式的 messageGuard。
   let guardMigrated = false;
-  function renderSettings() {
+  function renderSettings(focusKey) {
+    // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
+    // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
+    const pageEl = $("#page-settings");
+    const scrollTop = pageEl ? pageEl.scrollTop : 0;
     const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
     // 上下文压缩模型：按速度从快到慢列出来；勾选后按续航从高到低使用。
     const compressOn = state.settings.compressOn === true;
@@ -3204,7 +3336,6 @@
       const v = magpieTps(x.r, x.m);
       return v == null ? Infinity : -v;
     };
-    const enduranceOf = (x) => (Number.isFinite(x.m.totalTokens) && x.m.totalTokens > 0 ? x.m.totalTokens : 0);
     const list = allModels.slice().sort((a, b) => speedOf(a) - speedOf(b));
     const compressRows = list.map((x) => {
       const tps = magpieTps(x.r, x.m);
@@ -3216,8 +3347,11 @@
         '<span class="dim">续航 ' + modelEndurance(x.r, x.m) + '</span>' +
         '<span class="dim num-sp">' + speed + '</span></span></label>';
     }).join("");
-    const pickList = list.filter((x) => compressPicked.has(x.key)).sort((a, b) => enduranceOf(b) - enduranceOf(a));
-    const compressOrder = pickList.length ? "使用顺序：" + pickList.map((x) => esc(x.m.name || x.m.id)).join(" → ") : "";
+    // 操作行只给数量与固定说明；具体使用顺序由写入时按续航排序决定，
+    // 不把模型名铺在按钮旁边（会把右侧按钮挤到换行）。
+    const compressNote = state.compressPrefill && state.compressPrefill.groups
+      ? '<p class="setting-note">已从 magpie 当前 ' + state.compressPrefill.groups + " 个路由组的压缩规则读取并预勾选模型；勾选结果保存在本机页面，点「写入」才会改动 magpie。</p>"
+      : "";
     // 只去掉同一 session 后续请求中重复附带的图片；识图仍完全由 magpie 负责。
     const imgOn = state.settings.imageDedupe !== false;
     // 九行平铺在大屏上右侧全空，读不出分组。拆成三张卡片：显示、数据、写入（R18）。
@@ -3277,12 +3411,22 @@
       '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。magpie 自己也只在 429/5xx 时换下一个候选，400 会把上游原文直接交给 agent。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）会先用这里勾选的模型：按续航从高到低尝试，全部失败再回到请求自己的模型。路由组里已经有 magpie 或第三方插件的压缩规则时不动它们。这一项对所有请求生效，不看是否用的本插件路由规则。</p>'+
-      '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+
-      '<div class="set-actions"><span class="dim">'+(compressOrder||"还没勾选模型")+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?(compressOn?"正在写入…":"正在撤掉…"):(compressOn?"写入路由组压缩规则":"撤掉插件写过的压缩规则"))+'</button></div>'+
-      '<p class="setting-note">写入前会备份 providers.json，只给还没有压缩规则的路由组加一条 compact 规则；关掉开关后再点一次写入，会撤掉插件加过的规则。</p></div></section>'+
+      '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
+      '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?(compressOn?"正在写入…":"正在撤掉…"):(compressOn?"写入路由组压缩规则":"撤掉插件写过的压缩规则"))+'</button></div>'+
+      '<p class="setting-note">写入前会备份 providers.json，只给还没有压缩规则的路由组加一条 compact 规则；关掉开关后再点一次写入，会撤掉插件加过的规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复发送"></button></div>'+
       '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
       '<p class="setting-note">插件不选择或更换识图模型，也不把图片转成文字。识图模型、识别结果缓存与下一轮的结果附接全部由 magpie 自己负责；远程 URL 图片不去重，宿主重启后内存去重记录会重新建立。</p></div></section>';
+    // 重画完成后把滚动位置放回去。下一帧只在「确实被布局夹回 0」时补一次：
+    // 不能无条件写回，否则用户在这一帧里滚到别处也会被拽回旧位置。
+    if (pageEl) {
+      pageEl.scrollTop = scrollTop;
+      requestAnimationFrame(() => { if (pageEl.scrollTop === 0 && scrollTop > 0) pageEl.scrollTop = scrollTop; });
+    }
+    if (focusKey) {
+      const btn = document.querySelector('[data-set="' + focusKey + '"]');
+      if (btn) btn.focus({ preventScroll: true });
+    }
   }
   $("#settings").addEventListener("click",async(e)=>{
     if(e.target.closest("[data-library-refresh]")){
@@ -3301,7 +3445,13 @@
       const on=state.settings.compressOn===true;
       const rows=state.data?.rows||[];
       const endurance=(key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&x.account===acct);const m=r?(r.models||[]).find((x)=>x.id===mid):null;return m&&Number.isFinite(m.totalTokens)?m.totalTokens:0;};
-      const models=picked.slice().sort((a,b)=>endurance(b)-endurance(a)).map((key)=>{const [pid,acct,mid]=String(key).split("|");return pid+"/"+mid;});
+      // 只写当前仍启用的行，并按 model id 去重：多账号供应商的同一模型
+      // 只应出现一次，否则 more 里会重复，magpie 会白试一遍。
+      const seen=new Set();
+      const models=picked.filter((key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&String(x.account||"")===String(acct||""));return !!(r&&(r.models||[]).some((x)=>x.id===mid));})
+        .sort((a,b)=>endurance(b)-endurance(a))
+        .map((key)=>{const [pid,,mid]=String(key).split("|");const id=pid+"/"+mid;if(seen.has(id))return "";seen.add(id);return id;})
+        .filter(Boolean);
       if(on&&!models.length){toast("先勾选至少一个压缩模型");return;}
       const ok = await confirmAction({ title: on ? "写入压缩规则" : "撤掉压缩规则", body: on ? "给还没有压缩规则的路由组写入 " + models.length + " 个压缩模型？写入前会自动备份 providers.json。" : "撤掉插件给路由组写过的压缩规则？写入前会自动备份 providers.json。", confirmLabel: on ? "写入" : "撤销", focus: "cancel" });
       if(!ok)return;
@@ -3341,7 +3491,7 @@
     state.settings={...state.settings,[k]:!previous};
     b.classList.toggle("on", state.settings[k]===true);touchConfig();
     if(k==="hideEmpty")renderEndurance();
-    if(k==="upstreamGuard"||k==="messageGuard"||k==="compressOn"||k==="imageDedupe")renderSettings();
+    if(k==="upstreamGuard"||k==="messageGuard"||k==="compressOn"||k==="imageDedupe")renderSettings(k);
     const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额兜底探测",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送"};
     const on=state.settings[k]===true;
     toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
@@ -3349,11 +3499,14 @@
   $("#settings").addEventListener("change",(e)=>{
     const pick=e.target.closest("[data-compress]");
     if(pick){
+      // 只改本地勾选和计数：这里不重画设置页（否则长列表会被拉回顶部），
+      // 也不写 options（没必要为一次勾选重启 magpie 宿主，指纹测试会被打断）。
+      // compressModels 只在点「写入」时随 irCompressRule 一起写回宿主。
       const key=pick.dataset.compress;
       const cur=Array.isArray(state.compressModels)?state.compressModels.slice():[];
       const i=cur.indexOf(key);
       if(pick.checked&&i<0)cur.push(key);else if(!pick.checked&&i>=0)cur.splice(i,1);
-      state.compressModels=cur;store.set("compressModels",cur);touchConfig();renderSettings();return;
+      state.compressModels=cur;store.set("compressModels",cur);updateCompressSummary();return;
     }
     const inp=e.target.closest("input[data-set]");if(!inp)return;
     const k=inp.dataset.set;let v=Number(inp.value);const min=Number(inp.min),max=Number(inp.max);
@@ -3491,6 +3644,8 @@
       if (valid.length) { state.open = new Set(valid); renderEndurance(); }
     }
     await loadJobs();
+    // 先给旧结果「销账」，第一次 pollJobs 只负责显示，不再补弹旧提示。
+    primeSeenNotices();
     pollJobs();
     // 页面要离开时，把没落盘的配置写完
     addEventListener("beforeunload", () => { if (saveTimer) { clearTimeout(saveTimer); flushSave(false); } });

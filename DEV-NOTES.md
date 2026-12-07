@@ -89,8 +89,119 @@
 - 指纹实测：`trustoken/deepseek-flash` 5.7 秒返回 395 个数字；`monkeycode-basic/deepseek-flash` 内部 id 与 apiId 都连通（28–37 秒）。请求格式正确，失败来自慢路由/上游超时。
 - 离线预览截图确认批量编辑「更多设置」折叠区与常用设置网格不再挤成三行。
 
+## 2026-12-07 用户反馈（0.7.5 修复目标）
+
+1. > “上下文压缩设置的模型列表里面为什么每次选择一个模型后就跳到顶部？修复掉”
+2. > “压缩规则按钮旁边只显示已勾选模型数量，不要列模型名。”
+3. > “每次加载插件页面都读取 magpie 各路由组现有压缩规则并预勾选；提示写入时按续航从多到少添加。”
+4. > “所有标签页只显示已启用供应商与已启用 LLM 模型，纯用量供应商、决策 / 图像 / 视频模型不显示也不参与计算。”
+5. > “指纹测试时不要出现『写入路由组上下文压缩规则』之类的无关提示。”
+6. > “重做指纹测试：不能悄悄测到别的模型 / 供应商，不能长时间挂起或在宿主重启时反复取消。”
+7. > “审查并优化插件对 magpie 与主机性能的影响。”
+8. > “README 面向用户重写，技术细节放开发笔记；完成后推送 GitHub 并发布。”
+
+## 0.7.5 根因与决策
+
+### 1. 勾选压缩模型跳回顶部
+
+- 根因：压缩勾选的 change 事件直接调用 renderSettings()，整块替换设置页 DOM，
+  新容器的 scrollTop 自然是 0；同时它还调用 touchConfig() → options.set，
+  这会重启 magpie 插件宿主（正在跑的指纹测试会被打断一次）。
+- 决策：勾选只改 state.compressModels + localStorage，并原地更新 #compressSummary；
+  不重画、不写 options。compressModels 只在点「写入」时随 irCompressRule 一起提交。
+- renderSettings 仍保留滚动位置（开关类操作需要整块重画），但下一帧只在新位置
+  确实是 0 时补写，不会把用户刚滚到的新位置拽回去。
+
+### 2. 操作行只显示数量
+
+- 删除 compressOrder（把所有已勾选模型名拼成一长串），改为
+  「已勾选 N 个模型 · 写入时按续航从多到少添加」，按钮不再被挤到换行。
+
+### 3. 从 magpie 现有 compact 规则预勾选
+
+- 页面每次加载（applyData 成功后）执行一次 prefillCompressFromRules()：
+  遍历 currentGroups 的 rules，取 compact:true 的 use + more，
+  去掉 magpie/ 前缀与 :high 之类推理后缀，按 providerId + 模型 id/apiId 换算成
+  「供应商|账号|模型」勾选键；隐藏组与已停用模型跳过。
+- 同时 pruneCompressModels() 把本地残留的、已不在当前目录的键剪掉，
+  避免「显示勾选 5 个、实际只写 3 个」。写入时再按当前行过滤并按 model id 去重
+  （多账号供应商的同一模型只写一次）。
+- 预勾选只在每次页面加载做一次，之后完全以用户勾选为准。
+
+### 4. 指纹测试钉死账号与模型
+
+- 根因（实测日志）：旧实现请求不带账号 pin，opc/kimi-k3 被 magpie 路由到
+  opencode-zen-free，随后只剩 499 取消；页面又没有账号可选。
+- 决策：新增 preflightFingerprint()。发题前 GET
+  /v1/magpie/accounts?provider=<id>&models=full，确认「这个账号确实能请求这个模型」
+  并取 pin；请求头带 X-Magpie-Account: encodeURIComponent(pin)，按 magpie 文档
+  带.pin 的请求只试这一个账号，不路由、不切换。
+- 用户明确选了账号时绝不换号：账号不能请求该模型或已停用都直接报错并列出可用账号。
+- 响应 model 与请求不一致（含供应商前缀不同，如 opencode-zen-free/kimi-k3）判 reroute：
+  整轮立即停止、不重试、不把别的模型写进指纹；运行文件记 phase=error 并给出明确文案。
+- 半截答案阈值与 lmfpd 对齐：max(80, ceil(expected × 0.55))，超时/length 截断不再算成功样本。
+- pin 与账号写入 .ir-fp-run.json；宿主重启接手时沿用原 pin，不重新挑账号。
+- claimRun 允许「同 pid、不同实例 id」的新宿主立即接手（magpie 所有插件宿主都在
+  同一个进程里，旧实例销毁后新实例不该再等 12 秒 stale 窗口）；跨进程仍按 stale 等待。
+- 指纹页为多账号供应商增加账号下拉；同名供应商（两个旧 QwenWork ID）在名称后附 id 区分。
+
+### 5. 无关的「写入压缩规则」提示
+
+- 根因：页面每次加载后的第一次 pollJobs 会把上一次已经结束的压缩 / 模型库任务
+  当成「刚发生」并补弹提示；指纹测试跑动时设置页还会每 700ms 整块重画。
+- 决策：新增 primeSeenNotices()，加载后先把已终止的旧任务标记为已读（仍在 running
+  的不标记，等它真的结束再提示）；pollJobs 只在压缩 / 模型库任务变化时才重画设置页。
+
+### 6. 只显示已启用供应商与 LLM 模型
+
+- ensureProviderMetadata 与 buildRows 同时跳过 off / hidden / noModels 的供应商；
+  合成元数据时沿用 nonLlmModel / decisionModel 过滤，决策、图像、视频、音频模型不进任何列表。
+- 新增 providers.json / plugin-providers.json 的 8 秒 stat 监视：用户在 magpie 里停用
+  供应商或模型后，页面最多几秒内自动消失，不必手动刷新整页。
+
+### 7. 性能审查结论
+
+- 已有：bootQuickSkip（缓存新鲜时不解析 400KB 模型库 / usage）、usage 增量索引、
+  大 JSON 按 mtime+size 缓存、quotas.json 只 stat、指纹 SDK 与 6.7MB 参考库按需加载、
+  参考库解析结果按文件签名复用（避免重复 parse）。
+- 本次优化：指纹取消监视从「每 150ms 读并 parse 整份 plugins.json」改为先 stat，
+  文件没变就不解析；providers 监视同样只 stat。
+- 保持不变：CONFIG_POLL_MS 1s / QUOTA_POLL_MS 15s 都只 stat，未加任何周期性重算或联网。
+
+## 0.7.5 改动清单
+
+- page/app.js：压缩勾选原地更新、摘要只显示数量、compact 规则预勾选与失效键剪除、
+  设置页滚动保留、旧任务提示销账、设置页按需重画、指纹账号选择与严格账号校验。
+- lib/fingerprint.mjs：preflightFingerprint、pin 请求头、reroute 判定（含供应商前缀）、
+  半截答案阈值、SSE usage 记录、无 pin 不发请求。
+- lib/fp-run.mjs：运行文件保存 accountPin、reroute 立即停轮、同进程新宿主立即接手、
+  心跳归零交接。
+- host.js：发题前 preflight、沿用已保存 pin、取消监视按 stat 短路、providers 监视、
+  noModels/hidden 过滤。
+- lib/endurance.mjs：buildRows 跳过纯用量供应商。
+- README.md：面向用户重写；技术细节移入本文件。
+- 测试：新增 test-v075-ui.mjs、test-v075-fingerprint.mjs；
+  更新 test-v072-resume.mjs、test-v073-lifecycle.mjs 的假网关（accounts + pin 断言）。
+
+## 0.7.5 验证结果
+
+- node --check：host.js / page/app.js / lib/fingerprint.mjs / lib/fp-run.mjs / lib/endurance.mjs 全通过。
+- 回归全绿：test-v05-*（109/33/49/34/28/74）、test-v07-features 99、test-v072-resume 57、
+  test-v073-fingerprint-cache 17、image-dedupe 14、lifecycle、model-library、provider-host、ui、
+  test-v075-fingerprint、test-v075-ui。
+- 真实账号目录只读核对：51 个有账号的供应商里，账号 id 与 /v1/magpie/accounts 的
+  label/user/id 全部能对上（3 个供应商在 accounts 接口返回空，属 magpie 侧未登记，不影响其他供应商）。
+- preflight 实测（只读，不发题）：zcode/GLM-5.4 自动选中 ZCode 并拿到 pin；
+  trae-cn 指定 yuexian7 命中 Trae CN；错误账号返回「不能请求 …；可用账号：Trae CN」；
+  不存在的模型返回「账号列表里没有能请求 …」。
+- 离线界面探针（真实 data.js）：勾选压缩模型后原 input 节点仍连接（未整页重画）、
+  options.set 调用 0 次、摘要只显示「已勾选 N 个模型」不含模型名、预勾选说明存在。
+
 ## 发布记录
 
+- 0.7.5：压缩勾选不再重画 / 写配置，摘要只显示数量，页面加载自动勾选 magpie 现有 compact 规则；
+  指纹测试改为「preflight + 账号 pin + 响应模型校验」，reroute 立即停轮，同进程新宿主立即接手；
+  页面只显示已启用供应商与 LLM 模型，旧任务提示不再补弹。版本号 `package.json` / `host.js` 同步为 0.7.5。
 - 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
 - 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
 - 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.4`。
@@ -98,5 +209,7 @@
 ## 已知限制
 
 - `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
-- 指纹测试速度取决于 magpie 路由与上游；插件只负责发标准 Chat Completions 请求、超时重试和可恢复取消。
+- 指纹测试速度取决于上游；插件负责钉账号、发标准 Chat Completions 请求、超时重试和可恢复取消。
+  preflight 需要 magpie 提供 `/v1/magpie/accounts`；旧版本 magpie 返回 404 时会提示升级，不会退化成自由路由。
 - 页面只读静态文件；新版本第一次刷新由宿主重建 `data.js`，旧数据里的 0 会在这之后消失。
+- 压缩规则的预勾选只认当前仍启用的模型；规则里引用了已停用模型时不会预勾选，也不会在写入时带上。
