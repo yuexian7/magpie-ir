@@ -129,6 +129,10 @@
     batchEdit: {},
     // 指纹测试：实际模型映射写进配置，历史记录由宿主下发
     actualModels: {},
+    // 人工能力指数（provider|apiId）及模型库依赖；停用供应商时不删除。
+    abilityScores: {},
+    // 200/200 等无方向等额比例的「反算修正」：键为 provider|account|quotaId。
+    quotaFlips: {},
     fingerprints: [],
     fpBusy: false,
     settings: {},
@@ -139,6 +143,8 @@
       quotaPicks: new Set(),
       perUnitDefaults: new Set(),
       actualModels: new Set(),
+      abilityScores: new Set(),
+      quotaFlips: new Set(),
     },
     editRevision: 0,
     savedRevision: -1,
@@ -346,11 +352,16 @@
       if (it.custom) {
         const wrap = document.createElement("div");
         wrap.className = "menu-custom";
+        const spec = it.custom && typeof it.custom === "object" ? it.custom : {};
         const input = document.createElement("input");
-        input.type = "number"; input.min = "1"; input.step = "any";
-        input.placeholder = it.placeholder || "自定义数值";
+        input.type = "number";
+        input.min = String(spec.min != null ? spec.min : 1);
+        input.max = spec.max != null ? String(spec.max) : "";
+        input.step = String(spec.step != null ? spec.step : "any");
+        if (spec.value != null && spec.value !== "") input.value = String(spec.value);
+        input.placeholder = spec.placeholder || it.placeholder || "自定义数值";
         const ok = document.createElement("button");
-        ok.type = "button"; ok.className = "btn"; ok.textContent = "使用";
+        ok.type = "button"; ok.className = "btn"; ok.textContent = spec.okLabel || "使用";
         ok.addEventListener("click", (ev) => {
           ev.stopPropagation();
           closeMenu();
@@ -396,7 +407,7 @@
   // magpie.options.set 会整份替换 options 并重启宿主。写入必须串行，
   // 每次真正调用 set 前都重新克隆一份快照，确保排队的保存也写最新草稿。
   const clone = (v) => JSON.parse(JSON.stringify(v));
-  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "perUnitDefaults", "actualModels"];
+  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores"];
   let saveTimer = 0;
   let saveChain = Promise.resolve();
 
@@ -451,6 +462,8 @@
       quotaPicks: state.quotaPicks || {},
       perUnitDefaults: state.perUnitDefaults || {},
       actualModels: state.actualModels || {},
+      abilityScores: state.abilityScores || {},
+      quotaFlips: state.quotaFlips || {},
       settings: state.settings || {},
     });
   }
@@ -600,6 +613,8 @@
       reconcileOverrideMap("quotaPicks", d.quotaPicks, true);
       reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults, true);
       reconcileOverrideMap("actualModels", d.actualModels, true);
+      reconcileOverrideMap("abilityScores", d.abilityScores, true);
+      reconcileOverrideMap("quotaFlips", d.quotaFlips, true);
       state.settings = asMap(d.settings);
       state.irConfigChangedAt = Number(d.irConfigChangedAt) || 0;
       state.refreshAt = Number(d.irRefreshAt) || state.refreshAt;
@@ -612,6 +627,10 @@
       reconcileOverrideMap("quotaPicks", d.quotaPicks ?? state.options.quotaPicks, false);
       reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults ?? state.options.perUnitDefaults, false);
       reconcileOverrideMap("actualModels", d.actualModels ?? state.options.actualModels, false);
+      // 宿主会按最新模型库依赖换算人工能力值；这里是只读快照，用户下次
+      // 保存任一项配置时一并落盘，后台刷新不会自己重启宿主打断指纹测试。
+      reconcileOverrideMap("abilityScores", d.abilityScores ?? state.options.abilityScores, false);
+      reconcileOverrideMap("quotaFlips", d.quotaFlips ?? state.options.quotaFlips, false);
       if (d.settings && typeof d.settings === "object") state.settings = clone(d.settings);
       const stamp = Number(d.irConfigChangedAt ?? state.options.irConfigChangedAt) || 0;
       if (stamp > state.irConfigChangedAt) state.irConfigChangedAt = stamp;
@@ -735,15 +754,15 @@
   const usablePerUnit = (m) => !!m && m.type !== "free" && finite(m.perUnit) && m.perUnit > 0;
   const tokenUnit = (r) => /^tokens?$/i.test(String(r?.unit || "").trim());
   // 样本来源：实测、共享分摊，以及沿用上一次刷新存下来的估算。
+  // “inferred” 是按同行倍率折算；它优先于页面手动近似值，不是最终手动值。
   const SAMPLE_SOURCES = ["measured", "shared", "cached", "inferred", "special"];
   const samplePerUnit = (m) => usablePerUnit(m) && SAMPLE_SOURCES.includes(m.perUnitSource);
   const rowHasSample = (r) => (r?.models || []).some((m) => samplePerUnit(m));
   const hasQuotaData = (r) => !!r && (finite(r.totalLeft) || (Array.isArray(r.quotas) && r.quotas.length > 0));
-  // 硬性口径：按量付费和 token 计价的供应商固定按 1 额度 = 1 token，
-  // 样本/手动近似值都不能覆盖；其余情况才按「样本 → 手选近似值 → 默认 10000」。
+  // 只有额度单位本来就是 token 时才固定 1:1。按量付费并不等于 1 额度=1 token：
+  // 很多供应商的“额度”是积分/美元，必须跟套餐一样先样本、再手动近似值。
   function fixedPerUnit(r, m) {
     if (!m || m.type === "free") return null;
-    if (m.type === "paid") return 1;
     if (tokenUnit(r)) return 1;
     return null;
   }
@@ -925,7 +944,9 @@
     const q = list.find((x) => x.id === r.quotaPick) || null;
     if (!finite(r.totalLeft)) return "";
     const unitText = String((q ? q.unit : "") || r.unit || "").trim();
-    const manual = state.quotaPicks[r.key] ? " manual" : "";
+    // 用户手选的额度恰好就是自动默认那一份时，它仍然是“自动”，不能显示成手动金色。
+    const autoId = r.quotaAuto || (list.find((x) => x.isDefault) || list[0] || {}).id || null;
+    const manual = state.quotaPicks[r.key] && state.quotaPicks[r.key] !== autoId ? " manual" : "";
     const numHtml = '<b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (unitText ? '<span class="amt-unit">' + esc(unitText) + "</span>" : "");
     if (list.length < 2) {
       // 没有可切换的明细就不装选择框：直接报数。
@@ -986,10 +1007,11 @@
         "</button></div>" +
         cellNum(total, quota, "", "r", " balance", "total") +
         cellNum(providerExpiryCell(r), null, null, "l", " group-start", "expiry") +
+        cellNum(perUnit || null, null, null, "l", " group-start", "perUnit") +
+        '<div class="num" role="cell"></div>' +
         '<div class="num group-start" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
-        cellNum(perUnit || null, null, null, "l", " group-start", "perUnit") +
         cellNum(finite(r.totalTokens) && (r.totalTokens > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtTok(r.totalTokens, cn)) + "</span>" : null, null, null, "r") +
         cellNum(finite(r.totalSpend) && (r.totalSpend > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtNum(r.totalSpend, cn)) + "</span>" : null, null, null, "r") +
       "</div>"
@@ -1041,17 +1063,21 @@
     if (!m || m.type === "free") return null;
     const fixed = fixedPerUnit(r, m);
     if (fixed != null) return fixed;
-    const base = basePerUnit(r);
-    if (base != null) return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
-    // 只剩实测/共享/沿用的样本；宿主按默认近似档算出来的 perUnit 不算「能估算」，
-    // 页面一律报「未知」，等用户选近似值或攒到样本。
-    return samplePerUnit(m) ? perMix(m) : null;
+    // 宿主已经给出最终来源：样本 / 缓存 / 折算 / 手动近似，页面只负责显示。
+    // 只有宿主用兜底近似档（approx）时，才让用户在供应商行选近似值覆盖。
+    if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);
+    if (m.perUnitSource === "approx") {
+      const base = Number(state.perUnitDefaults[r.key]);
+      if (finite(base) && base > 0) return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
+    }
+    return null;
   }
   function shownPerUnitTitle(r, m) {
     const fixed = fixedPerUnit(r, m);
-    if (fixed != null) return m.type === "paid" ? "按量付费固定按 1 额度 ≈ 1 token 计算" : "额度单位就是 token，固定按 1 额度 ≈ 1 token 计算";
-    const base = basePerUnit(r);
-    if (base == null || m.type === "free") return perMixTitle(m);
+    if (fixed != null) return "额度单位就是 token，固定按 1 额度 ≈ 1 token 计算";
+    if (m.perUnitSource !== "approx") return perMixTitle(m);
+    const base = Number(state.perUnitDefaults[r.key]);
+    if (!(base > 0)) return perMixTitle(m);
     const rate = finite(m.rate) && m.rate > 0 ? "×" + (+m.rate.toFixed(3)) : "×1（没有倍率）";
     const kind = state.perUnitDefaults[r.key] > 0 ? "当前近似值" : "默认近似值";
     return "按供应商基线 " + fmtTok(base, cnUnits()) + " token / 额度（" + kind + "）× 倍率 " + rate + " 折算" +
@@ -1088,11 +1114,75 @@
     if (fixed) return num;
     if (samplePerUnit(m) && m.perUnitSource === "measured") return num;
     // 折算值要带上来源说明，星号提醒它不是实测。
-    const source = m.perUnitSource === "cached" ? "cached" : hasChoice && !samplePerUnit(m) ? "manual" : m.perUnitSource;
+    // 倍率折算与缓存值都按自己的来源说明；只有宿主标记 manual 的才写成手动近似。
+    const source = m.perUnitSource;
     return '<span class="perv">' + num + manualStar(manualSourceTitle(source)) + "</span>";
   }
   function perColumn(r, m) {
     return cellNum(perCell(r, m), null, null, "l", " group-start", "perUnit");
+  }
+
+  // 能力指数（R12）：人工填 0–100 后，模型库刷新会按依赖比例同步；没填时直接
+  // 显示模型库成绩。只有人工值才挂“可编辑”样式，避免把库值也误读成手动。
+  const fmtAbility = (v) => {
+    if (!finite(v)) return "无";
+    const n = +v.toFixed(1);
+    return String(Number.isInteger(n) ? n : n.toFixed(1));
+  };
+  function abilityCell(r, m) {
+    const key = modelKeyOf(r, m);
+    const cfg = state.abilityScores[key];
+    const manual = !!(cfg && finite(Number(cfg.value)));
+    const value = manual ? Number(cfg.value) : Number(m.intelligence);
+    if (!finite(value)) return '<span class="dim">无</span>';
+    const title = manual
+      ? "人工能力指数 " + fmtAbility(value) + "；依赖模型库 " + esc(cfg.depKey || "无") + "（" + fmtAbility(cfg.depScore) + "）。模型库更新时按依赖比例同步，点按修改"
+      : "模型库能力指数 " + fmtAbility(value) + "。点按可填写 0–100 的人工值，并选择最接近的模型库依赖";
+    return '<button class="ability' + (manual ? " manual" : "") + '" type="button" data-ability="' + esc(modelDomValue(r, m)) + '"' +
+      ' aria-label="能力指数：' + esc(fmtAbility(value)) + '，点击修改" title="' + esc(title) + '">' +
+      '<span class="mono">' + esc(fmtAbility(value)) + "</span>" + (manual ? manualStar("人工能力指数，模型库更新时按依赖比例同步") : "") + "</button>";
+  }
+
+  function setAbility(r, m, value) {
+    const key = modelKeyOf(r, m);
+    state.abilityScores = asMap(state.abilityScores);
+    if (value == null || value === "" || !finite(Number(value))) {
+      delete state.abilityScores[key];
+      m.intelligence = finite(m.libraryAbility) ? m.libraryAbility : null;
+      m.abilitySource = finite(m.libraryAbility) ? "library" : "";
+    } else {
+      const score = Math.max(0, Math.min(100, Math.round(Number(value))));
+      state.abilityScores[key] = {
+        value: score,
+        providerId: r.providerId,
+        modelId: m.id,
+        depKey: "",
+        depScore: null,
+        at: Date.now(),
+      };
+      m.intelligence = score;
+      m.abilitySource = "manual";
+    }
+    state.dirtyKeys.abilityScores.add(key);
+    touchConfig();
+    const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
+    if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+    toast(value == null || value === "" || !finite(Number(value)) ? "已恢复模型库能力指数" : "能力指数已保存为" + Math.max(0, Math.min(100, Math.round(Number(value)))));
+  }
+
+  function abilityMenu(chip, r, m) {
+    const cfg = state.abilityScores[modelKeyOf(r, m)];
+    const items = [{
+      custom: {
+        value: cfg && finite(Number(cfg.value)) ? cfg.value : "",
+        min: 0, max: 100, step: 1, okLabel: "保存",
+        placeholder: "0–100 能力指数",
+        pick: (v) => setAbility(r, m, v),
+      },
+    }];
+    items.push({ sep: true });
+    items.push({ label: "恢复模型库值", on: !(cfg && finite(Number(cfg.value))), pick: () => setAbility(r, m, null) });
+    openMenu(chip, items);
   }
 
   function typeChip(r, m) {
@@ -1101,7 +1191,7 @@
     return '<button class="chip' + cls + (manual ? " manual" : "") + '" type="button" data-type="' +
       esc(modelDomValue(r, m)) + '" aria-label="计费方式：' + esc(typeName(m.type)) + '，点击修改" title="' +
       esc("消耗类型：" + typeName(m.type) + (manual ? "（手动指定）" : "（自动判断）")) + '，点击修改">' +
-      esc(typeName(m.type)) + (manual ? '<span class="auto">手动</span>' : "") + "</button>";
+      esc(typeName(m.type)) + "</button>";
   }
 
   // 模型倍率：供应商给的倍率直接用；供应商没给时由模型库缓存读取价推出
@@ -1138,10 +1228,11 @@
           '<span class="nm" title="' + esc(m.name) + '">' + esc(m.name) + "</span>" + freeTag + poorFlag + actualTag +
         '</div><div class="id">' + esc(m.apiId || m.id) + "</div></div></div>" +
         total + cellNum(modelExpiryCell(r, m), null, null, "l", " group-start", "expiry") +
+        perColumn(r, m) + cellNum(abilityCell(r, m), null, null, "r", " group-start", "ability") +
         '<div class="num group-start" role="cell">' + typeChip(r, m) + "</div>" +
         '<div class="num" role="cell">' + scopeChip(r, m) + "</div>" +
         cellNum(rateCell(m), null, null, "r") +
-        perColumn(r, m) + cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
+        cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
       "</div>"
     );
   }
@@ -1167,19 +1258,8 @@
   // 把本地覆盖映射回行数据，供表格与预览共用。
   function applyOverridesToRows() {
     for (const r of (state.data?.rows || [])) {
-      // 存着的限时/专属选择已经没有对应窗口了：这条配置是死的，清掉它，
-      // 模型才不会停在「显示成专属、又改不动」的状态（百智云反馈）。
-      for (const m of r.models || []) {
-        const key = modelKeyOf(r, m);
-        const cfg = state.scopes[key];
-        const scope = cfg && cfg.scope;
-        if (scope !== "timed" && scope !== "limited") continue;
-        const pool = scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
-        if (pool.length) continue;
-        delete state.scopes[key];
-        state.dirtyKeys.scopes.add(key);
-        touchConfig();
-      }
+      // 限时/专属额度暂时不在列表里时，配置只显示“已失效”，绝不删除：
+      // 供应商或账户恢复后，完全相同的窗口 ID 要能直接重新生效。
       for (const m of r.models || []) {
         const key = modelKeyOf(r, m);
         const type = state.typeOverrides[key]?.type;
@@ -1363,6 +1443,36 @@
     for (const m of r.models || []) recomputeScope(r, m);
   }
 
+  // 「额度反算修正」：200/200 没有方向，宿主按同账号的其它额度推断读法；
+  // 推断错了就由用户按住这一条，把这条额度的已用/剩余反过来读。
+  function setQuotaFlip(r, q, on) {
+    const key = q.flipKey || (r.providerId + "|" + r.account + "|" + q.id);
+    state.quotaFlips = asMap(state.quotaFlips);
+    if (on) state.quotaFlips[key] = true;
+    else delete state.quotaFlips[key];
+    state.dirtyKeys.quotaFlips.add(key);
+    // 本地立刻反转数字与到期金额，下一次宿主刷新按同一份配置重算。
+    if (finite(q.left) && finite(q.used)) {
+      const left = q.left; q.left = q.used; q.used = left;
+      q.flipped = !q.flipped;
+      const raw = q.ambiguousRatio;
+      if (raw) {
+        const tmp = raw.leftIfRemaining; raw.leftIfRemaining = raw.leftIfConsumed; raw.leftIfConsumed = tmp;
+        const tu = raw.usedIfRemaining; raw.usedIfRemaining = raw.usedIfConsumed; raw.usedIfConsumed = tu;
+      }
+      for (const ev of r.expiringEvents || []) if (ev.quotaId === q.id) ev.amount = q.left;
+      r.totalLeft = q.left;
+      r.totalUsed = q.used;
+      for (const m of r.models || []) recomputeScope(r, m);
+      renderEndurance();
+      touchConfig();
+      toast(on ? "已按反向读数重算这条额度" : "已取消反算修正");
+      return;
+    }
+    touchConfig();
+    toast("已记录，刷新后生效");
+  }
+
   function setQuota(r, qid) {
     if (qid) state.quotaPicks[r.key] = qid;
     else delete state.quotaPicks[r.key];
@@ -1393,6 +1503,17 @@
       on: q.id === r.quotaPick,
       pick: () => setQuota(r, q.id),
     }));
+    // 选中的正是 200/200 这类无方向等额比例时，在“恢复默认”上方给出反算入口。
+    const picked = (r.quotas || []).find((x) => x.id === r.quotaPick) || null;
+    if (picked && (picked.ratioAmbiguous || picked.flipAvailable)) {
+      items.push({ sep: true });
+      const active = !!(state.quotaFlips[picked.flipKey] || picked.flipActive);
+      items.push({
+        label: active ? "取消额度反算修正" : "额度反算修正",
+        on: active,
+        pick: () => setQuotaFlip(r, picked, !active),
+      });
+    }
     items.push({ sep: true });
     items.push({ label: "恢复默认", on: !state.quotaPicks[r.key], pick: () => setQuota(r, r.quotaAuto || null) });
     openMenu(c, items);
@@ -1518,6 +1639,16 @@
   });
 
   // 计费方式：修改立即作用于数据、免费标和整个展开区。
+  document.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-ability]");
+    if (!chip) return;
+    e.stopPropagation();
+    const r = findRowByDomKey(chip.dataset.ability);
+    const m = r && findModelDom(r, chip.dataset.ability);
+    if (!r || !m) return;
+    abilityMenu(chip, r, m);
+  });
+
   document.addEventListener("click", (e) => {
     const chip = e.target.closest("[data-type]");
     if (!chip) return;
@@ -1815,7 +1946,10 @@
         toast("已取消指纹测试");
         if (state.tab === "fingerprint") renderFingerprint();
       }
-      if (f && f.phase === "running" && state.tab === "fingerprint") renderFingerprint();
+      if (f && f.phase === "running" && state.tab === "fingerprint") {
+        // 逐条样本事件：完成数与每条样本状态立即重画；纯心跳不改变数字，不必重画。
+        renderFingerprint();
+      }
       // 参考库更新是真正的下载请求，进度和结果都要说清。
       const fb = state.jobs?.fpbank, fbt = "fb" + (fb?.token || 0) + (fb?.phase || "");
       if (fb && fb.phase === "done" && !seenNotice(fbt)) {
@@ -2463,8 +2597,8 @@
       const on = previewState.group === g.id;
       const busy = on && previewState.loading;
       return '<button class="rp-item' + (on ? " on" : "") + (busy ? " loading" : "") + '" type="button" data-rp="' + esc(g.id) + '" aria-pressed="' + on + '">' +
-        '<span class="rp-nm">' + esc(g.name || g.id) + (busy ? '<span class="rp-spin" aria-hidden="true"></span>' : "") + "</span>" +
-        '<span class="rp-meta">' + n + " 个模型" + " · " + esc(routeDisplay(g.routing)) + (busy ? " · 计算中…" : "") + "</span></button>";
+        '<span class="rp-nm"><span class="rp-name">' + esc(g.name || g.id) + '</span><span class="rp-count" title="' + n + ' 个模型">' + n + "</span>" + (busy ? '<span class="rp-spin" aria-hidden="true"></span>' : "") + "</span>" +
+        '<span class="rp-meta">' + esc(routeDisplay(g.routing)) + (busy ? " · 计算中…" : "") + "</span></button>";
     }).join("");
     if (!groups.length) {
       det.innerHTML = '<div class="empty-card"><span class="t">还没有可预览的路由组</span><span class="d">在 magpie 里启用并显示路由组后，这里会列出它们。</span></div>';
@@ -3071,6 +3205,10 @@
     if (b && b.builtAt) return fmtTime(b.builtAt) || String(b.builtAt);
     return "";
   }
+  const fpBankCount = () => {
+    const n = Number(state.data?.fpBank?.count ?? state.data?.fpBank?.models);
+    return Number.isFinite(n) && n > 0 ? n : "";
+  };
   function renderFingerprint() {
     const box = $("#fingerprint");
     if (!box) return;
@@ -3086,10 +3224,9 @@
     const models = fpModels();
     if (models.length && !models.some((m) => m.id === fpState.modelId)) fpState.modelId = models[0].id;
     const accounts = fpAccounts();
-    if (accounts.length && !accounts.some((a) => a.account === fpState.account)) {
-      fpState.account = accounts[0].account;
-      store.set("fp.account", fpState.account);
-    }
+    // 只做临时回退，不写回 fp.account：用户保存的账号可能只是暂时停用，
+    // 恢复后要重新选中它，不能被一次渲染悄悄改成第一个账号。
+    if (accounts.length && !accounts.some((a) => a.account === fpState.account)) fpState.account = accounts[0].account;
     const job = state.jobs?.fingerprint || {};
     const bankJob = state.jobs?.fpbank || {};
     const bankBusy = bankJob.phase === "running";
@@ -3119,12 +3256,18 @@
       if (job.stage === "bank") return (job.bankCached || fpBankLabel())
         ? "正在读取本地参考库缓存；普通测试不会联网更新参考库。"
         : "首次测试需要下载约 6.7 MB 的参考库，之后只走本地缓存；手动点“更新参考库”才会联网更新。";
-      if (job.stage === "retry" || job.detail) return job.detail || "宿主重启打断了这一轮，正在接着跑…";
+      if (job.stage === "retry" || (job.detail && job.stage !== "sample")) return job.detail || "宿主重启打断了这一轮，正在接着跑…";
+      const states = { pending: "排队", queued: "排队", running: "请求中", done: "已返回", failed: "失败", cancelled: "已取消" };
+      const sampleNote = job.stage === "sample" && job.sample
+        ? " · 第 " + Number(job.sample) + " 条" + (states[job.sampleState] || "") +
+          (Number(job.attempt) > 1 ? "（第 " + Number(job.attempt) + " 次尝试）" : "") : "";
       return "正在测试" + (jobLabel ? "：" + jobLabel : "") +
         " · 第 " + roundNow + " / " + roundTotal + " 轮" +
         " · 本轮 " + Math.min(roundDone, roundSize) + " / " + roundSize + " 已返回" +
         " · 累计 " + answered + " / " + asked + " 个请求" +
-        (Number(job.failed) ? "（" + Number(job.failed) + " 个失败，正在重试）" : "") +
+        sampleNote +
+        (Number(job.failed) ? "（" + Number(job.failed) + " 条失败）" : "") +
+        (Number(job.retryDelayMs) > 0 ? " · " + Math.ceil(Number(job.retryDelayMs) / 1000) + " 秒后重试" : "") +
         (job.bankAt ? " · 参考库 " + (fmtTime(job.bankAt) || "") : "");
     };
     const progress = running
@@ -3137,7 +3280,7 @@
     box.innerHTML =
       '<section class="fp-card">' +
         '<div class="fp-head"><h2>模型指纹</h2>' +
-          '<div class="fp-head-side"><span class="fp-bank">参考库 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + '</span>' +
+          '<div class="fp-head-side"><span class="fp-bank">参考库 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
           '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考库" : "下载最新的参考库并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考库") + '</button></div>' +
         '</div>' +
         '<p class="setting-note">选一个已启用供应商里的模型，发数选择题挑战并与参考库比对。测试会真实经过 magpie 并消耗额度；不测试就不会有任何影响。测试前会向 magpie 核对账号和模型，并把请求钉死在这个账号上：不路由、不切换；响应里的模型与请求不一致时会立即停止，不会把别的模型当成指纹。</p>' +
@@ -3340,6 +3483,7 @@
       : "";
     // 只去掉同一 session 后续请求中重复附带的图片；识图仍完全由 magpie 负责。
     const imgOn = state.settings.imageDedupe !== false;
+    const normalizeOn = state.settings.imageNormalize === true;
     // 九行平铺在大屏上右侧全空，读不出分组。拆成三张卡片：显示、数据、写入（R18）。
     const groups=[
       {t:"显示",rows:[
@@ -3384,7 +3528,8 @@
       groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
       '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></div>"+
       '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
-      '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p></div></section>'+
+      '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
+      '<p class="setting-note"><b>能力指数</b>：续航页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当依赖；之后每次刷新模型库，按 新依赖分 ÷ 旧依赖分 × 原值（四舍五入、夹在 0–100）同步，并重新挑依赖。例：A=60，依赖 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上游回复（content）异常时跳过</h2><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
       '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
       '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
@@ -3394,7 +3539,8 @@
       '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于错误包装，和上一张卡的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的避让。400/403/404/422 是硬拒绝：出现一次就避让 15 分钟，下次请求不再先撞同一个模型。</p>'+
       '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。magpie 自己也只在 429/5xx 时换下一个候选，400 会把上游原文直接交给 agent。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>'+
+      '<div class="set-row"><div class="lbl"><b>重发时自动换模型</b><span>agent 把同一条请求原样重发时，改到同路由组没报错的模型</span></div><button class="switch'+(st.retryRoute!==false?" on":"")+'" type="button" role="switch" aria-checked="'+(st.retryRoute!==false?"true":"false")+'" data-set="retryRoute" aria-label="重发时自动换模型"></button></div>'+
+      '<p class="setting-note">原理：magpie 的 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；400 会把上游原文直接交给 agent，agent 通常会把同一条请求原样再发一遍。中间件的 <code>onRequest</code> 能改写模型，插件就在这一刻把它改到同组另一个没报错的模型（只认路由组请求、同一请求体、5 分钟窗口）。普通新消息不换模型，组里全部候选都报过错的就交回 magpie 自己的候选循环。路由组策略本身也会把异常模型排到队尾，两层一起生效。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按续航从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
@@ -3402,7 +3548,8 @@
       '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复发送"></button></div>'+
       '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
-      '<p class="setting-note">插件不选择或更换识图模型，也不把图片转成文字。识图模型、识别结果缓存与下一轮的结果附接全部由 magpie 自己负责；远程 URL 图片不去重，宿主重启后内存去重记录会重新建立。</p></div></section>';
+      '<div class="set-row"><div class="lbl"><b>JPEG 标准化</b><span>发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改</span></div><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
+      '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></section>';
     // 重画完成后把滚动位置放回去。下一帧只在「确实被布局夹回 0」时补一次：
     // 不能无条件写回，否则用户在这一帧里滚到别处也会被拽回旧位置。
     if (pageEl) {
@@ -3478,7 +3625,7 @@
     const k=b.dataset.set;
     // 每个开关只写自己那一个键：上游正文检测（upstreamGuard）与错误处理
     // （messageGuard）互不牵连，想只开一个就只开一个。
-    const previous = k === "imageDedupe" ? state.settings[k] !== false : state.settings[k] === true;
+    const previous = (k === "imageDedupe"||k === "retryRoute") ? state.settings[k] !== false : state.settings[k] === true;
     state.settings={...state.settings,[k]:!previous};
     b.classList.toggle("on", state.settings[k]===true);
     // 压缩开关也是草稿：只改本地，点「保存」才写宿主；避免勾一下就跑一次刷新。
@@ -3489,8 +3636,8 @@
     }
     touchConfig();
     if(k==="hideEmpty")renderEndurance();
-    if(k==="upstreamGuard"||k==="messageGuard"||k==="imageDedupe")renderSettings(k);
-    const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额兜底探测",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送"};
+    if(k==="upstreamGuard"||k==="messageGuard"||k==="imageDedupe"||k==="imageNormalize"||k==="retryRoute")renderSettings(k);
+    const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额兜底探测",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送",imageNormalize:"JPEG 标准化",retryRoute:"重发时自动换模型"};
     const on=state.settings[k]===true;
     toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
   });
@@ -3604,6 +3751,9 @@
         if (opts.scopes && typeof opts.scopes === "object") state.scopes = clone(opts.scopes);
         if (opts.quotaPicks && typeof opts.quotaPicks === "object") state.quotaPicks = clone(opts.quotaPicks);
         if (opts.perUnitDefaults && typeof opts.perUnitDefaults === "object") state.perUnitDefaults = clone(opts.perUnitDefaults);
+        if (opts.actualModels && typeof opts.actualModels === "object") state.actualModels = clone(opts.actualModels);
+        if (opts.abilityScores && typeof opts.abilityScores === "object") state.abilityScores = clone(opts.abilityScores);
+        if (opts.quotaFlips && typeof opts.quotaFlips === "object") state.quotaFlips = clone(opts.quotaFlips);
         if (opts.settings && typeof opts.settings === "object") state.settings = clone(opts.settings);
         state.refreshAt = Math.max(Number(opts.irRefreshAt) || 0, state.refreshAt);
         state.irConfigChangedAt = Math.max(Number(opts.irConfigChangedAt) || 0, state.irConfigChangedAt);

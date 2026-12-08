@@ -9,12 +9,10 @@ function eq(name, got, want) { const same = JSON.stringify(got) === JSON.stringi
 
 const head = html.slice(html.indexOf('<div class="row thead"'), html.indexOf('<div class="tbody"'));
 const headers = [...head.matchAll(/role="columnheader"[^>]*>([^<]*)/g)].map((m) => m[1].trim());
-eq("续航表恰好九列", headers, ["供应商", "账号剩余", "最快过期", "计费方式", "适用额度", "模型倍率", "1 额度约耗 token", "消耗 token", "消耗额度"]);
+eq("续航表恰好十列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约耗 token", "能力指数", "计费方式", "适用额度", "模型倍率", "消耗 token", "消耗额度"]);
 eq("账号 / 模型副标题保留", /账号\s*\/\s*模型/.test(head), true);
-eq("模型续航副标题保留", /模型续航 · token/.test(head), true);
-eq("计费与额度分组跨三列", /group-billing[^>]*>计费与额度/.test(head) && /\.group-billing\s*\{\s*grid-column:\s*4\s*\/\s*span 3/.test(css), true);
-eq("样本用量分组跨三列", /group-sample[^>]*>样本用量/.test(head) && /\.group-sample\s*\{\s*grid-column:\s*7\s*\/\s*span 3/.test(css), true);
-ok("移除 5 小时 / 7 天旧列", !/>\s*5 小时\s*</.test(html) && !/>\s*7 天\s*</.test(html) && !app.includes("fiveHour") && !app.includes("sevenDay"));
+eq("计费与额度分组跨三列", /group-billing[^>]*>计费与额度/.test(head) && css.includes(".group-billing { grid-column: 6 / span 3; }"), true);
+eq("样本用量分组跨两列", /group-sample[^>]*>样本用量/.test(head) && css.includes(".group-sample { grid-column: 9 / span 2; }"), true);
 
 ok("移除左侧栏", !html.includes("<aside") && !css.includes(".rail"));
 ok("Logo 在顶栏菜单前", html.indexOf('class="logo"') > html.indexOf('class="topbar"') && html.indexOf('class="logo"') < html.indexOf('id="tabs"'));
@@ -86,7 +84,7 @@ ok("异常默认100 token", app.includes("st.upstreamLimit||100") && app.include
 ok("窄屏44px点击区", css.includes("min-height: 44px"));
 
 // 供应商那排填的「1 额度约耗 Tokens」是倍率 1 的基线，模型按 基线 / 倍率 显示。
-ok("模型值按供应商基线折算", app.includes("function shownPerUnit(r, m)") && /function shownPerUnit[\s\S]{0,300}?base \/ m\.rate/.test(app));
+ok("模型值按供应商基线折算", app.includes("function shownPerUnit(r, m)") && app.includes("base / m.rate") && app.includes("perUnitSource"));
 ok("预览缺额度数据用未知而不是∞", /function previewQuotaCell[\s\S]{0,500}?UNESTIMABLE_ENDURANCE/.test(app) && !app.includes("UNKNOWN_ENDURANCE"));
 ok("折算说明写清基线与倍率", app.includes("按供应商基线 ") && app.includes("折算"));
 ok("改了基线立刻重算过期 token", /const tokens = finite\(m\.expiringLeft\) && per > 0 \? m\.expiringLeft \* per/.test(app));

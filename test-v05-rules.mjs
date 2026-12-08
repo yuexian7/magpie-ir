@@ -18,8 +18,9 @@ eq("内置优先级",builtin.steps.map(s=>[s.billing,s.account,s.filter,s.sort])
 ]);
 eq("内置名称不可被语言或草稿改写",normalizeSchemes([{...BUILTIN,name:"Smart IR"}])[0].name,"Smart");
 eq("四列规则",RULE_COLUMNS.map(c=>c.key),["billing","account","filter","sort"]);
-ok("免费续航冲突",validateScheme({name:"x",steps:[{billing:"free",account:"any",filter:"any",sort:"totalEnduranceMost"}]}).length>0);
-ok("免费到期冲突",validateScheme({name:"x",steps:[{billing:"free",account:"any",filter:"expiring24h",sort:"soonest"}]}).length>0);
+// 免费模型参与四条到期筛选，排序时按不过期垫底，因此不再禁止这些组合。
+eq("免费续航合法",validateScheme({name:"x",steps:[{billing:"free",account:"any",filter:"any",sort:"totalEnduranceMost"}]}),[]);
+eq("免费到期合法",validateScheme({name:"x",steps:[{billing:"free",account:"any",filter:"expiring24h",sort:"soonest"}]}),[]);
 eq("免费最聪明合法",validateScheme({name:"x",steps:[{billing:"free",account:"any",filter:"any",sort:"smartest"}]}),[]);
 eq("空名称非法",validateScheme({name:"",steps:[{}]}).length>0,true);
 eq("旧规则迁移",normalizeSchemes([{id:"x",name:"旧",steps:[{main:"paid",sub:"soon24h"}]}]).find(s=>s.id==="x").steps[0],{billing:"paid",account:"any",filter:"expiring24h",sort:"soonest"});

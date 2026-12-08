@@ -103,16 +103,29 @@ export function make(DATA) {
     return null;
   }
   function hasExpiry(x) {
-    return !!(x && finite(x.expireAt) && x.expireAt > Date.now() && (!finite(x.expireLeft) || x.expireLeft > 0) && (x.expireLeft == null || x.expireLeft > 0));
+    // 免费模型没有套餐额度，即使上游给了 expireAt 也不参与“最快过期”；
+    // 它必须作为不过期的兜底排在后面。
+    if (!x || x.type === "free") return false;
+    return !!(finite(x.expireAt) && x.expireAt > Date.now() && (!finite(x.expireLeft) || x.expireLeft > 0) && (x.expireLeft == null || x.expireLeft > 0));
   }
   function matchBilling(rule, info) {
-    return rule === "any" || !!(info && info.type === rule);
+    if (rule === "any") return true;
+    if (!info) return false;
+    // 规则 1 的组合计费：只匹配列出的类型，不把它们误当成一个真实 type。
+    if (rule === "freeAndFreePlan") return info.type === "free" || info.type === "freePlan";
+    if (rule === "freePlanAndPlan") return info.type === "freePlan" || info.type === "plan";
+    return info.type === rule;
   }
   function matchFilter(rule, info) {
     if (rule === "any") return true;
     if (!info) return false;
     if (rule === "contextOver272k") return finite(info.context) && info.context > 272000;
     if (rule === "contextMax272k") return finite(info.context) && info.context <= 272000;
+    // 四条额度时间筛选都包含免费模型；免费没有到期时间，仍属于“有额度”的
+    // 候选，只是规则 4 排序时按不过期放到最后。
+    var expiryRule = rule === "expiring" || rule === "expiring24h" || rule === "expiring3d" || rule === "expiring7d";
+    if (!expiryRule) return false;
+    if (info.type === "free") return true;
     if (!hasExpiry(info)) return false;
     if (rule === "expiring") return true;
     var span = rule === "expiring24h" ? DAY : rule === "expiring3d" ? 3 * DAY : rule === "expiring7d" ? 7 * DAY : 0;
@@ -145,8 +158,8 @@ export function make(DATA) {
   }
   // 规则 2「模型筛选」：按价格档 / 能力档剔除或只留。
   // 价格取缓存读取价（美元）：≥0.2 贵，≤0.03 便宜，其余中等。
-  // 能力取模型库能力指数：≥75 强，<60 弱，其余中等。缺失值的模型：
-  // 「去掉某档」会保留它（不属于该档），「只留某档」会剔除它。
+  // 能力取模型库能力指数：≥75 强，<60 弱，其余中等。两条方向都必须
+  // 过滤缺数据的模型；未知价格/能力不能被当成“反正不属于这一档”。
   function priceTier(x) {
     if (!x) return null;
     if (x.type === "free") return "cheap";
@@ -173,7 +186,44 @@ export function make(DATA) {
     if (!m || !has(MODEL_FILTER_TIER, m[2])) return true;
     var spec = MODEL_FILTER_TIER[m[2]];
     var tier = spec[0] === "price" ? priceTier(x) : abilityTier(x);
+    // 价格/能力缺数据时不能靠“不属于这一档”漏进“去掉某档”的规则；
+    // 只有各账户代表筛选有明确的倍率/发布日期兜底。
+    if (tier == null) return false;
     return m[1] === "keep" ? tier === spec[1] : tier !== spec[1];
+  }
+  // 缺失数据的兜底采用稳定伪随机：同一组候选的预览不会每次刷新都跳，
+  // 但也没有拿组内第一个冒充“随机”。
+  function stablePick(indices, seats, infos, account) {
+    var best = indices[0], bestHash = 0, i, idx, x, text, h, c;
+    for (i = 0; i < indices.length; i++) {
+      idx = indices[i]; x = infos[idx] || {};
+      text = String(account || "") + "|" + String((seats[idx] && seats[idx].model) || x.model || (seats[idx] && seats[idx].key) || idx);
+      h = 2166136261;
+      for (c = 0; c < text.length; c++) { h ^= text.charCodeAt(c); h = (h * 16777619) >>> 0; }
+      if (i === 0 || h < bestHash) { best = idx; bestHash = h; }
+    }
+    return best;
+  }
+  function accountFallback(sort, indices, seats, infos, account) {
+    var best = null, candidates = [], i, idx, x, v;
+    if (sort === "pricey" || sort === "cheap") {
+      // 没有价格时先比模型倍率；倍率也缺才随机。
+      for (i = 0; i < indices.length; i++) {
+        idx = indices[i]; x = infos[idx] || {};
+        if (!finite(x.rate) || x.rate <= 0) continue;
+        if (best == null || (sort === "pricey" ? x.rate > best : x.rate < best)) { best = x.rate; candidates = [idx]; }
+        else if (x.rate === best) candidates.push(idx);
+      }
+    } else if (sort === "smartest") {
+      // 没有能力指数时取模型库里的发布日期，越新越强；发布日期也缺才随机。
+      for (i = 0; i < indices.length; i++) {
+        idx = indices[i]; x = infos[idx] || {};
+        if (!finite(x.releasedAt) || x.releasedAt <= 0) continue;
+        if (best == null || x.releasedAt > best) { best = x.releasedAt; candidates = [idx]; }
+        else if (x.releasedAt === best) candidates.push(idx);
+      }
+    }
+    return candidates.length ? stablePick(candidates, seats, infos, account) : stablePick(indices, seats, infos, account);
   }
   function accountFilter(rule, cand, seats, infos) {
     if (rule === "any") return cand;
@@ -185,36 +235,54 @@ export function make(DATA) {
     }
     // account* 三个键按账户去重：每个账户只保留一个代表——accountPriciest 取
     // 最贵（pricey）、accountSmartest 取最强（smartest）、accountCheapest 取最便宜
-    // （cheap，旧词汇仍兼容）。被去掉的模型不在本规则出现，但不会被丢弃，
-    // 仍会进入后面的优先级和最终兜底。
+    // （cheap，旧词汇仍兼容）。没有价格/能力时按倍率、发布日期兜底，最后才随机，
+    // 保证每个有候选的账户至少留下一个模型；其余模型仍进入后面的优先级。
     var byAccount = {}, order = [], i, idx, key, x, v;
     var sort = rule === "accountSmartest" ? "smartest" : rule === "accountPriciest" ? "pricey" : "cheap";
     for (i = 0; i < cand.length; i++) {
       idx = cand[i]; x = infos[idx]; key = accountOf(seats[idx], x);
-      if (!has(byAccount, key)) { byAccount[key] = { idx: idx, value: metric(sort, seats[idx], x) }; order.push(key); continue; }
+      if (!has(byAccount, key)) { byAccount[key] = { idx: idx, value: metric(sort, seats[idx], x), members: [idx] }; order.push(key); continue; }
       var cur = byAccount[key];
+      cur.members.push(idx);
       v = metric(sort, seats[idx], x);
       // 有可靠指标的优先；指标相同保留路由组原顺序。
       if (v != null && (cur.value == null || v < cur.value)) { cur.idx = idx; cur.value = v; }
     }
     var out = [];
-    for (i = 0; i < order.length; i++) out.push(byAccount[order[i]].idx);
+    for (i = 0; i < order.length; i++) {
+      var group = byAccount[order[i]];
+      out.push(group.value == null ? accountFallback(sort, group.members, seats, infos, order[i]) : group.idx);
+    }
     return out;
   }
   // 预览规则需要展示全部候选：已知指标升序，缺指标的原候选顺序垫底。
   // 不在这里淘汰缺指标模型；它们仍会进入规则候选和最终完整排列。
   function sortedCandidates(rule, cand, seats, infos) {
     if (rule === "order" || rule === "random") return cand.slice();
+    var tieMetrics = rule === "pricey" || rule === "cheap" || rule === "smartest" || rule === "speed" || rule === "durable";
     var known = [], missing = [], i, idx, v;
     for (i = 0; i < cand.length; i++) {
       idx = cand[i]; v = metric(rule, seats[idx], infos[idx]);
       if (v == null || !isFinite(v)) missing.push(idx);
       else known.push({ idx: idx, value: v, pos: i });
     }
+    var expiryRank = function (idx) {
+      return hasExpiry(infos[idx]) ? infos[idx].expireAt : Infinity;
+    };
+    var tail = function (a, b) {
+      var ea = expiryRank(a.idx), eb = expiryRank(b.idx);
+      if (ea < eb) return -1;
+      if (ea > eb) return 1;
+      return a.pos - b.pos;
+    };
     known.sort(function (a, b) {
       if (a.value < b.value) return -1;
       if (a.value > b.value) return 1;
-      return a.pos - b.pos;
+      // 五个指标并列时，先比最快到期/重置；免费和没有到期的模型垫底。
+      return tieMetrics ? tail(a, b) : a.pos - b.pos;
+    });
+    missing.sort(function (a, b) {
+      return tail({ idx: a, pos: cand.indexOf(a) }, { idx: b, pos: cand.indexOf(b) });
     });
     var out = [];
     for (i = 0; i < known.length; i++) out.push(known[i].idx);

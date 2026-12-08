@@ -239,6 +239,17 @@
 - 离线界面探针（真实 data.js）：勾选压缩模型后原 input 节点仍连接（未整页重画）、
   options.set 调用 0 次、摘要只显示「已勾选 N 个模型」不含模型名、预勾选说明存在。
 
+## 0.8.0 综合修复要点
+
+- **额度换算优先级**：页面与宿主统一用最终来源：实测/共享 > 倍率折算 > 上次估算 > 手选近似 > 兜底档；按量付费不再 special=1，token 单位额度仍 special=1。
+- **能力指数**：页面写 abilityScores；宿主的 syncAbilityScores 在刷新时按依赖分同比同步并重新挑依赖，routingKey 包含该映射。
+- **额度方向**：quotaFlips 以 providerId|accountId|quotaId 持久化，200/200 这类等额比例标 ratioAmbiguous；菜单恢复默认上方提供反算。
+- **保留本地配置**：隐藏供应商/账号只停止实时读取；旧估算按活跃条目更新 TTL，不整份覆盖；账号选择不做自动写回。
+- **重发改道**：lib/upstream-retry.mjs 绑定请求签名 + 路由组；仅在重复请求体 + 上游错误/无工具调用关键词 + 5 分钟窗口时改写到另一候选；全部失败则交回 magpie。
+- **指纹**：lib/fp-run.mjs 有界并发/重试/取消幂等；宿主不再丢弃样本事件；preflight 取消按 cancelled 收尾。
+- **图片**：hooks 先 JPEG 标准化后去重，开关独立；normalize 失败 fail-open，不改字节。
+- **测试**：旧断言按新语义调整；新增 v080-quota/routing/ability/fp-core/image-normalize/retry-route/integration。
+
 ## 发布记录
 
 - 0.7.6：提交 `19d0727`，标签 `v0.7.6`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.6
@@ -247,9 +258,6 @@
   发布前验证：`node --check` 全通过；test-v05-* / test-v07* / test-v075-* 全绿；
   真实 magpie 账号目录只读核对 preflight 正常；离线界面探针确认勾选不重画、不写 options。
   推送时发现本机 git 代理（127.0.0.1:7890）未启动，直连 GitHub 成功，未改动任何系统设置。
-- 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
-- 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
-- 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.5`。
 - 0.7.4：提交 `89d904f`，标签 `v0.7.4`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.7.4
 - 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
 - 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.4`。

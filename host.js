@@ -35,6 +35,7 @@ import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRA
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { previewGroups } from "./lib/route-preview.mjs";
 import { fileStore, newOwner, readRun } from "./lib/fp-run.mjs";
+import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const PAGE = join(DIR, "page");
@@ -56,7 +57,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.6";
+const VERSION = "0.8.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -158,7 +159,13 @@ async function writeEstimates(estimates) {
   const entries = estimates && typeof estimates === "object" ? estimates : null;
   if (!entries) return;
   const now = Date.now();
-  const models = {};
+  const prev = readJSON(ESTIMATES);
+  const prevModels = prev && prev.models && typeof prev.models === "object" ? prev.models : {};
+  // 先保留所有旧键：供应商/账户被关闭时，本轮 rows 根本不包含它，但样本
+  // 与换算率是本地配置的一部分，不能因为“这次看不见”就整文件擦掉。
+  // 恢复同一个 provider|account|model 后仍按原值命中；TTL 只在 endurance
+  // 实际读取活动行时判断，隐藏行的历史样本继续保留。
+  const models = { ...prevModels };
   for (const [key, value] of Object.entries(entries)) {
     if (!value || !(num(value.perUnit) > 0)) continue;
     if (now - (num(value.at) || 0) > ESTIMATE_TTL_MS) continue;
@@ -171,7 +178,6 @@ async function writeEstimates(estimates) {
       at: num(value.at) || now,
     };
   }
-  const prev = readJSON(ESTIMATES);
   if (prev && JSON.stringify(prev.models || {}) === JSON.stringify(models)) return;
   await writeAtomic(ESTIMATES, JSON.stringify({ v: 1, updatedAt: now, models }));
 }
@@ -181,7 +187,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry) {
   return {
     v: VERSION,
     pools,
@@ -199,6 +205,7 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 压缩接管：目标路由组、原路由组的 compact 规则（这些组优先），
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
+    retry: retry || { enabled: false, windowMs: 300000 },
   };
 }
 
@@ -222,7 +229,13 @@ function routingSource(routingData) {
   // 同请求重路由要在任何配置下都工作。makeGuard 自己按配置分流。
   const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
 import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
+import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
 const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
+const RETRY = createRetryRouter({
+  enabled: !!(DATA.retry && DATA.retry.enabled),
+  windowMs: DATA.retry && DATA.retry.windowMs,
+  pools: DATA.pools, avoid: DATA.avoid,
+});
 // 压缩请求改到插件自己的路由组：组里只有一个按续航排序的策略。
 // 路由组自己的 compact 规则、或请求已经是这个组时不改（magpie 优先）。
 export function onRequest(body, ctx) {
@@ -235,15 +248,19 @@ export function onRequest(body, ctx) {
       try { if (!ctx.state) ctx.state = {}; ctx.state.irCompactAsked = asked; } catch (e) {}
       return body;
     }
+    // 压缩接管优先；其余请求才看「上游异常后 agent 重发同一条」需不需要换模型。
+    return RETRY.onRequest(body, ctx);
   } catch (e) {}
 }
 export function onProvider(body, ctx) { return GUARD.onProvider(body, ctx); }
 export function onEvent(ev, ctx) {
   var out = GUARD.onEvent(ev, ctx);
+  RETRY.onEvent(out || ev, ctx);
   if (ctx && ctx.state && ctx.state.irCompactAsked) return restoreAskedModel(out || ev, ctx);
+  if (ctx && ctx.state && ctx.state.irRerouteAsked) return restoreRetryAsked(out || ev, ctx);
   return out;
 }
-export function onResponse(reply, ctx) { return GUARD.onResponse(reply, ctx); }
+export function onResponse(reply, ctx) { var out = GUARD.onResponse(reply, ctx); RETRY.onResponse(out || reply, ctx); return out; }
 export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
 `;
   // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
@@ -373,6 +390,7 @@ function seatInfo(m) {
     context: m.context,
     price: m.price,
     intelligence: m.intelligence,
+    releasedAt: m.releasedAt ?? null,
     account: m.account,
     model: m.apiId || m.id,
     id: m.id,
@@ -528,7 +546,8 @@ function routingKey(o) {
   return createHash("sha1")
     .update(JSON.stringify([
       o?.schemes ?? null, o?.typeOverrides ?? null, o?.scopes ?? null,
-      o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.settings ?? null, o?.groupPlans ?? null,
+      o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.quotaFlips ?? null, o?.abilityScores ?? null,
+      o?.settings ?? null, o?.groupPlans ?? null,
       o?.irRefreshAt ?? null,
     ]))
     .digest("hex").slice(0, 16);
@@ -566,6 +585,20 @@ async function quotaSigOf(cfg) {
   } catch { return ""; }
 }
 
+// 供应商目录指纹：providers.json 管启用供应商/模型，plugin-providers.json
+// 管账户与模型元数据；两者任一变化都必须让 boot 重算，不能等 15 分钟。
+async function providerSigOf(cfg) {
+  if (!cfg) return "";
+  const parts = [];
+  for (const name of ["providers.json", "plugin-providers.json"]) {
+    try {
+      const s = await stat(join(cfg, name));
+      parts.push(name + ":" + s.size + ":" + Math.round(s.mtimeMs));
+    } catch { parts.push(name + ":-"); }
+  }
+  return parts.join("|");
+}
+
 async function bootFresh(options, knownState) {
   if (!existsSync(DATA_JS) || !existsSync(ROUTING_MJS)) return false;
   let checked = 0, ok = false;
@@ -587,6 +620,8 @@ async function bootFresh(options, knownState) {
   // 额度是路由判断的输入：quota 文件更新过就必须重算，不能等 15 分钟。
   const sig = await quotaSigOf(options?.configDir || "");
   if (!sig || sig !== st.quotaSig) return false;
+  const providerSig = await providerSigOf(options?.configDir || "");
+  if (!providerSig || providerSig !== st.providerSig) return false;
   return true;
 }
 
@@ -596,7 +631,14 @@ async function bootFresh(options, knownState) {
 async function bootQuickSkip(options) {
   try {
     const st = await loadState();
+    const cfg = options?.configDir || "";
     const newer = (a, b) => (num(a) || 0) > (num(b) || 0);
+    if (st.pluginVersion !== VERSION) return false;
+    if (st.lastKey !== routingKey(options) || st.lastConfigKey !== routingKey(options)) return false;
+    // 短线宿主只活一次请求，没有常驻 watcher；这里必须把额度与供应商目录
+    // 的指纹一起校验，否则 magpie 刚启用/停用供应商时仍会读到旧 data.js。
+    if ((await quotaSigOf(cfg)) !== st.quotaSig) return false;
+    if ((await providerSigOf(cfg)) !== st.providerSig) return false;
     if (newer(options?.irRefreshAt, st.lastRefreshAt)) return false;
     if (newer(options?.irGroupCommit?.token, st.lastGroupCommit)) return false;
     if (newer(options?.irLibraryRefreshAt, st.lastLibraryToken)) return false;
@@ -615,6 +657,10 @@ async function refresh(options, reason, readOpts = {}) {
   const cfg = options?.configDir || null;
   if (!cfg) { log.warn("no config dir"); return null; }
   const t0 = Date.now();
+  // 在任何文件解析之前采样：刷新期间文件又被写时，保存的是旧签名，
+  // watcher/boot 下一拍会发现差异并补跑，不会把中途状态误记为已完成。
+  const providerSig = await providerSigOf(cfg);
+  const quotaSig = await quotaSigOf(cfg);
 
   // 短命宿主：缓存新鲜时 boot 只做一次几个小文件的判断，不读 usage、不重算。
   if (reason === "boot" && !readOpts.force && (await bootFresh(options))) {
@@ -658,11 +704,18 @@ async function refresh(options, reason, readOpts = {}) {
     await mutateState((s) => { s.lastRefreshAt = token; });
   }
   const schemes = normalizeSchemes(stored.schemes);
+  // 人工能力指数和模型库依赖：模型库先完成同步，后续 rows / 路由都读同一份值。
+  // 页面会在 applyData 时把宿主算出的新比例写回 options；供应商停用不会清这里。
+  const abilitySync = syncAbilityScores(stored.abilityScores, modelLibrary);
+  const abilityScores = abilitySync.scores;
   const typeOverrides = stored.typeOverrides && typeof stored.typeOverrides === "object" ? stored.typeOverrides : {};
   // 每个模型选的额度类型（R15）：通用 / 限时 / 专属，以及选了哪些窗口
   const scopes = stored.scopes && typeof stored.scopes === "object" ? stored.scopes : {};
   // 每一行用户手动指定的「总剩余额度」窗口（R12）
   const quotaPicks = stored.quotaPicks && typeof stored.quotaPicks === "object" ? stored.quotaPicks : {};
+  // 「额度反算修正」：200/200 这类无方向等额比例读反后，用户按 provider|account|quota
+  // 记下反向读数；它和其它本地配置一样跨刷新保留，停用供应商不清理。
+  const quotaFlips = stored.quotaFlips && typeof stored.quotaFlips === "object" ? stored.quotaFlips : {};
   const perUnitDefaults = perUnitDefaultsOf(stored);
 
   let data;
@@ -672,7 +725,7 @@ async function refresh(options, reason, readOpts = {}) {
     const estimateCache = await readJSONFile(ESTIMATES);
     data = collect({
       providersJson, pluginProviders, quota, quotaHistory, creditsDaily, settings, ix,
-      typeOverrides, scopes, quotaPicks, perUnitDefaults,
+      typeOverrides, scopes, quotaPicks, perUnitDefaults, quotaFlips,
       estimateCache: estimateCache && typeof estimateCache.models === "object" ? estimateCache.models : null,
     });
   } catch (err) {
@@ -721,10 +774,18 @@ async function refresh(options, reason, readOpts = {}) {
     const probe = m.actual ? { ...m, id: m.actual.id, apiId: m.actual.id, name: m.actual.name } : m;
     const lib = libraryIndex.lookup(probe);
     const metrics = modelMetrics(probe, lib);
+    // 页面按 m.id 保存人工值；宿主查找时先按 apiId 再按 id，两者都命中即一致。
+    const manualAbility = scoreOf(r.providerId, m.apiId, abilityScores) != null
+      ? scoreOf(r.providerId, m.apiId, abilityScores)
+      : scoreOf(r.providerId, m.id, abilityScores);
     m.price = m.type === "free" ? 0 : metrics.price;
-    m.intelligence = metrics.intelligence;
+    m.libraryAbility = metrics.intelligence;
+    m.intelligence = manualAbility != null ? manualAbility : metrics.intelligence;
+    m.abilitySource = manualAbility != null ? "manual" : metrics.intelligence != null ? "library" : "";
     m.context = metrics.context;
     m.libraryId = metrics.libraryId;
+    m.releaseDate = metrics.releaseDate;
+    m.releasedAt = metrics.releasedAt;
   }
   const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
   // 模型数必须按 magpie 的真实成员算：members 点名 + match 规则匹配，
@@ -801,7 +862,11 @@ async function refresh(options, reason, readOpts = {}) {
       messageEnabled: stored.settings?.messageGuard === true,
       messageKeywords: Array.isArray(stored.settings?.messageKeywords) ? stored.settings.messageKeywords : [],
       messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
-    }, avoid, modelInfo, [...new Set(aliases)], compact);
+    }, avoid, modelInfo, [...new Set(aliases)], compact, {
+      // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
+      enabled: stored.settings?.retryRoute !== false,
+      windowMs: 300000,
+    });
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
   }
@@ -822,9 +887,12 @@ async function refresh(options, reason, readOpts = {}) {
     typeOverrides,
     scopes,
     quotaPicks,
+    quotaFlips,
     perUnitDefaults,
     // 指纹测试指定的「实际模型」：页面据此显示，宿主据此换用实际模型比对能力与价格。
     actualModels,
+    // 人工能力指数（按 provider|apiId 保存）及当前模型库依赖；宿主已按比例同步。
+    abilityScores,
     groupPlans,
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
@@ -904,8 +972,12 @@ async function refresh(options, reason, readOpts = {}) {
     } catch (err) { log.error("probe failed", { msg: err?.message }); }
   }
 
-  // 记下这次看到的 quota 指纹：下次 boot 只要它没变就继续跳过。
-  try { const sig = await quotaSigOf(cfg); st.quotaSig = sig; await mutateState((s) => { s.quotaSig = sig; }); } catch {}
+  // 记下读取前看到的目录/额度指纹：下次 boot 只要它们没变就继续跳过。
+  try {
+    st.quotaSig = quotaSig;
+    st.providerSig = providerSig;
+    await mutateState((s) => { s.quotaSig = quotaSig; s.providerSig = providerSig; });
+  } catch {}
 
   log.info("refresh", {
     reason, rows: data.rows.length,
@@ -1372,8 +1444,15 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
       await publish({ phase: "running", token, stage: "preflight", detail: "正在核对账号与模型…" });
       const pre = await fp.preflightFingerprint({
         url: gateway, providerId, modelApiId: modelApiId || modelId, account,
+        signal: cancel.signal,
       });
-      if (!pre.ok) throw new Error(pre.error);
+
+      if (!pre.ok) {
+        // 准备阶段取消不是「测试失败」：和后面的早退一样按 cancelled 收尾，
+        // 页面显示已取消，历史里不会多一条错误。
+        if (pre.cancelled || pre.code === "cancelled" || cancel.signal.aborted) { await earlyAbort(); return; }
+        throw new Error(pre.error);
+      }
       if (cancel.signal.aborted) { await earlyAbort(); return; }
       pin = String(pre.pin || "");
       targetModel = pre.model;
@@ -1406,8 +1485,11 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
     if (cancel.signal.aborted) { await earlyAbort(); return; }
     if (!current()) return;
     if (bank.builtAt) {
+      const meta = await fp.fpBankMeta(FP_BANK);
+      const builtAt = meta?.builtAt || bank.builtAt;
       await mutateState((st) => {
-        if (!st.fpBank || st.fpBank.builtAt !== bank.builtAt) st.fpBank = { builtAt: bank.builtAt, at: Date.now() };
+        const count = meta?.count || st.fpBank?.count || 0;
+        if (!st.fpBank || st.fpBank.builtAt !== builtAt || st.fpBank.count !== count) st.fpBank = { builtAt, at: Date.now(), count };
       });
     }
     log.info("fingerprint bank ready", { builtAt: bank.builtAt, stub: !!options.fpTestDetector });
@@ -1425,14 +1507,22 @@ async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
       accountPin: pin,
       requirePin: true,
       signal: cancel.signal,
+      // 并发数与样本状态逐条发布，不再按 200ms 节流：用户点取消、切模型、看完成数
+      // 都依赖每一条 attempt 事件。只对纯心跳做合并，终局事件绝不延迟。
+      concurrency: 3,
       onProgress: (p) => {
         const now = Date.now();
-        if (p.stage === "sample" && now - lastWrite < 200) return;
+        // 样本事件不再整批丢弃：queued / running / retry / failed / done 每一条都
+        // 更新页面可见的状态与完成数。只有纯心跳（没有样本字段）才做合并。
+        const hasSample = p.stage === "sample" || Number.isFinite(p.requestsDone) || p.sampleState;
+        if (!hasSample && now - lastWrite < 200) return;
         lastWrite = now;
         void publish({
           phase: "running", token, stage: p.stage || "round", round: p.round || 0, total: p.total || rounds,
           requestsDone: p.requestsDone || 0, requestsTotal: p.requestsTotal || 0,
-          roundDone: p.roundDone || 0, roundTotal: p.roundTotal || 0, failed: p.failed || 0, error: "", detail: "",
+          roundDone: p.roundDone || 0, roundTotal: p.roundTotal || 0, failed: p.failed || 0,
+          sample: p.sample || 0, sampleState: p.sampleState || "", attempt: p.attempt || 0,
+          retryDelayMs: p.retryDelayMs || 0, detail: p.sampleState === "queued" && p.retryDelayMs ? "等待重试…" : "",
         });
       },
     });
@@ -1643,13 +1733,16 @@ async function manageFpBank(options, run) {
         log.warn("fingerprint bank failed", { msg: res.error, tries });
         return;
       }
-      await updateJob("fpbank", { phase: "done", token, tries, stage: "", builtAt: res.builtAt, changed: !prev || prev.builtAt !== res.builtAt });
+      const meta = await fp.fpBankMeta(FP_BANK);
+      const builtAt = meta?.builtAt || res.builtAt;
+      const count = meta?.count || prev?.count || 0;
+      await updateJob("fpbank", { phase: "done", token, tries, stage: "", builtAt, count, changed: !prev || prev.builtAt !== builtAt });
       await mutateState((s) => {
         s.lastFpBankToken = token;
-        s.fpBank = { builtAt: res.builtAt, at: Date.now() };
+        s.fpBank = { builtAt, at: Date.now(), count };
         s.fpBankTries = { token, n: tries, at: Date.now() };
       });
-      log.info("fingerprint bank updated", { builtAt: res.builtAt, tries });
+      log.info("fingerprint bank updated", { builtAt, count, tries });
       // 参考库时间写在 data.js 里：刷新一次页面才能看到新的构建时间。
       await run("manual", { forceSave: true });
     } catch (err) {
@@ -1992,15 +2085,19 @@ export default function IntelligentRoutingPlugin(input, options) {
   const providerWatch = setInterval(async () => {
     if (disposed || busy) return;
     try {
-      const parts = [];
-      for (const f of ["providers.json", "plugin-providers.json"]) {
-        try {
-          const s = await stat(join(cfg, f));
-          parts.push(f + ":" + s.mtimeMs + ":" + s.size);
-        } catch { parts.push(f + ":-"); }
+      const sig = await providerSigOf(cfg);
+      if (!sig) return;
+      // 首拍也要和持久化签名比较：宿主重启期间供应商被停用时，不能只把
+      // 当前签名记下来然后永远不刷新。
+      if (lastProviderSig == null) {
+        lastProviderSig = sig;
+        const st = await loadState();
+        if (st.providerSig && st.providerSig !== sig) {
+          log.info("providers changed while booting", { sig });
+          await run("config", { forceSave: true });
+        }
+        return;
       }
-      const sig = parts.join("|");
-      if (lastProviderSig == null) { lastProviderSig = sig; return; }
       if (sig === lastProviderSig) return;
       lastProviderSig = sig;
       log.info("providers changed", { sig });

@@ -40,18 +40,19 @@ const pick = (account) => {
 const cands = (rule) => pick(rule).candidates;
 
 eq("不限制保留全部", cands("any"), [0, 1, 2, 3]);
-eq("去掉贵模型", cands("dropPricey"), [0, 1, 3]);
+// 缺价格/能力的 m3 必须被所有价格/能力规则过滤，不能因为“不属于这一档”留下。
+eq("去掉贵模型", cands("dropPricey"), [0, 1]);
 eq("只留贵模型", cands("keepPricey"), [2]);
-eq("去掉中等价格模型", cands("dropMidPrice"), [0, 2, 3]);
+eq("去掉中等价格模型", cands("dropMidPrice"), [0, 2]);
 eq("只留中等价格模型", cands("keepMidPrice"), [1]);
-eq("去掉便宜模型", cands("dropCheap"), [1, 2, 3]);
+eq("去掉便宜模型", cands("dropCheap"), [1, 2]);
 eq("只留便宜模型（缺价格不算便宜）", cands("keepCheap"), [0]);
-eq("去掉强模型", cands("dropStrong"), [1, 2, 3]);
+eq("去掉强模型", cands("dropStrong"), [1, 2]);
 eq("只留强模型", cands("keepStrong"), [0]);
-eq("去掉中等能力模型", cands("dropMidAbility"), [0, 2, 3]);
+eq("去掉中等能力模型", cands("dropMidAbility"), [0, 2]);
 eq("只留中等能力模型", cands("keepMidAbility"), [1]);
 eq("只留弱模型", cands("keepWeak"), [2]);
-eq("缺数据仍进入兜底顺序", pick("keepPricey").seq.includes(3), true);
+eq("缺数据仍进入最终兜底顺序", pick("keepPricey").seq.includes(3), true);
 eq("只留贵模型时最贵就是第一个", pick("keepPricey").first, 2);
 eq("去掉贵模型时最便宜仍在最前", pick("dropPricey").first, 0);
 

@@ -82,6 +82,9 @@ html[data-theme="dark"] {
 html, body { margin: 0; height: 100%; overflow: hidden; font-size: 12px; }
 body { background: var(--bg); color: var(--fg); font: 12px/1.6 var(--magpie-font, "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif); }
 button, input, select { font: inherit; }
+/* 选择框按内容自适应；列表项永远是单行，放不下时由弹层按视口宽度收缩。 */
+select { max-width: 100%; field-sizing: content; }
+select option { white-space: nowrap; }
 button { cursor: pointer; color: inherit; background: none; border: 0; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
@@ -123,17 +126,18 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
   --table-emphasis-size: 14px;
   --balance-width: 116px;
   --expiry-width: 150px;
+  --perunit-width: 140px;
+  --ability-width: 88px;
   --billing-width: 104px;
   --scope-width: 92px;
   --rate-width: 76px;
-  --perunit-width: 150px;
   --sample-width: 112px;
   --grid: var(--name-width) minmax(var(--balance-width), 1.2fr)
-    minmax(var(--expiry-width), 1.35fr)
+    minmax(var(--expiry-width), 1.35fr) minmax(var(--perunit-width), 1.15fr) minmax(var(--ability-width), .7fr)
     minmax(var(--billing-width), 1fr) minmax(var(--scope-width), 1fr) minmax(var(--rate-width), .65fr)
-    minmax(var(--perunit-width), 1.3fr) repeat(2, minmax(var(--sample-width), 1fr));
-  --grid-min: calc(var(--name-width) + var(--balance-width) + var(--expiry-width) + var(--billing-width) + var(--scope-width)
-    + var(--rate-width) + var(--perunit-width) + 2 * var(--sample-width));
+    repeat(2, minmax(var(--sample-width), 1fr));
+  --grid-min: calc(var(--name-width) + var(--balance-width) + var(--expiry-width) + var(--perunit-width) + var(--ability-width)
+    + var(--billing-width) + var(--scope-width) + var(--rate-width) + 2 * var(--sample-width));
   flex: 1;
   min-height: 0;
   isolation: isolate;
@@ -160,8 +164,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .h-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
 .h-group { grid-row: 1; gap: 8px; padding-block-end: 0; color: var(--muted); font-weight: 600; }
 .h-group::before { content: ""; flex: none; width: 12px; height: 2px; background: var(--faint); }
-.group-billing { grid-column: 4 / span 3; }
-.group-sample { grid-column: 7 / span 3; }
+.group-billing { grid-column: 6 / span 3; }
+.group-sample { grid-column: 9 / span 2; }
 /* 「最快过期」不属于计费/样本两组：固定在第三列，竖向占满两行。 */
 .thead .h-expiry { grid-column: 3; grid-row: 1 / span 2; }
 .group-start, .h-group { box-shadow: inset 1px 0 0 var(--line-2); }
@@ -194,9 +198,16 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .pname .txt, .mname .txt { min-width: 0; display: flex; flex-direction: column; line-height: 1.5; }
 .pname .nm { font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; text-wrap: balance; line-break: strict; overflow-wrap: anywhere; }
 .pname .acct { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 能力指数：库值显示为普通值，人工值用主题色，星号只说明它是人工基准。 */
+.ability { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg-2); font-size: 12px; white-space: nowrap; }
+.ability:hover { border-color: var(--accent); }
+.ability.manual { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.ability .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
 .num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 8px 12px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num > * { max-width: 100%; min-width: 0; }
-.num .chip, .num .scope { padding-inline: 4px; text-align: left; justify-content: flex-start; }
+.num .chip { padding-inline: 4px; text-align: left; justify-content: flex-start; }
+/* 「适用额度」是一个选择框：占满本列，文字在框内居中。 */
+.num .scope { width: 100%; padding-inline: 4px; text-align: center; justify-content: center; }
 .scope, .chip, .qchip, .perunit-choice, .expiry-chip { text-align: left; }
 .num > .mono { overflow: hidden; text-overflow: ellipsis; }
 /* 账号总额是这一列的主要信息，宁可折行也不省略；单位单独一行也读得懂。 */
@@ -286,7 +297,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .empty-card .d { max-width: 32em; color: var(--muted); font-size: 12px; line-height: 1.8; }
 
 /* ── 菜单 ───────────────────────────────────────────── */
-.menu { position: fixed; z-index: 40; min-width: 168px; max-height: 60vh; overflow: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: var(--shadow-menu); animation: pop .12s ease-out; }
+.menu { position: fixed; z-index: 40; min-width: 168px; max-width: calc(100vw - 16px); max-height: 60vh; overflow: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: var(--shadow-menu); animation: pop .12s ease-out; }
 @keyframes pop { from { opacity: 0; transform: translateY(-3px) scale(.98); } to { opacity: 1; transform: none; } }
 .menu .it { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 8px; border-radius: 4px; font-size: 12px; color: var(--fg-2); text-align: left; white-space: nowrap; }
 .menu .it:hover { background: var(--accent-soft); color: var(--accent); }
@@ -294,7 +305,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .menu .it .tick { margin-left: auto; font-size: 12px; opacity: .9; }
 .menu .sep { height: 1px; margin: 4px 2px; background: var(--line-2); }
 .rule-menu { min-width: 0; overscroll-behavior: contain; background: var(--card); animation: none; }
-.rule-menu .it { justify-content: space-between; white-space: normal; overflow-wrap: anywhere; min-height: 32px; }
+.rule-menu .it { justify-content: space-between; white-space: nowrap; overflow-wrap: normal; min-height: 32px; }
 .rule-menu .it:focus-visible { outline-offset: -2px; background: var(--accent-soft); }
 .rule-menu .it[aria-checked="true"] { color: var(--accent); font-weight: 600; }
 .rule-menu .it[aria-checked="true"]::after { content: ""; flex: none; width: 8px; height: 4px; border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(-45deg); }
@@ -359,7 +370,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-row .lbl { flex: 1 1 auto; min-width: 12ch; }
 .set-row .lbl b { display: block; font-weight: 600; font-size: 12px; }
 .set-row .lbl span { display: block; font-size: 12px; color: var(--muted); max-width: 34em; }
-.set-row select, .set-row input[type=number] { width: 130px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
+.set-row select { width: auto; min-width: 8em; max-width: min(46vw, 260px); padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
+.set-row input[type=number] { width: 130px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
 /* 值是路径或很长的数字时也不能把标签挤没：标签保底 12ch，值最多占 55%、
    超出就省略（完整内容挂在 title 上）。以前两者都 min-width:0，长路径会把
    「日志文件」压成一列单字。 */
@@ -392,7 +404,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rule-select, .rule-readonly { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 32px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; line-height: 1.5; color: var(--fg); text-align: left; }
 .rule-select { background: var(--card); }
 .rule-select:hover, .rule-select[aria-expanded="true"] { border-color: var(--accent); }
-.rule-select > span, .rule-readonly { overflow-wrap: anywhere; }
+.rule-select > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-readonly { overflow-wrap: anywhere; }
 .rule-select svg { flex: none; width: 16px; height: 16px; color: var(--muted); }
 .rule-select[aria-expanded="true"] svg { transform: rotate(180deg); color: var(--accent); }
 .rule-readonly { border-color: transparent; color: var(--fg-2); }
@@ -459,28 +472,36 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .dialog-card { display: flex; flex-direction: column; width: min(1240px, 100%); max-height: 100%; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-menu); overflow: hidden; }
 .dialog-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line-2); }
 .dialog-head h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--fg-2); }
-.dialog-body { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); min-height: 0; flex: 1; }
-.rp-list { display: flex; flex-direction: column; gap: 2px; padding: 8px; overflow: auto; border-right: 1px solid var(--line-2); }
-.rp-item { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px; border-radius: 8px; text-align: left; color: var(--fg-2); }
+.dialog-body { display: grid; grid-template-columns: minmax(168px, 196px) minmax(0, 1fr); min-height: 0; flex: 1; }
+.rp-list { display: flex; flex-direction: column; gap: 2px; padding: 6px; overflow: auto; border-right: 1px solid var(--line-2); }
+.rp-item { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border-radius: 8px; text-align: left; color: var(--fg-2); min-width: 0; }
 .rp-item:hover { background: var(--card-2); }
 .rp-item.on { background: var(--accent-soft); color: var(--accent); }
-.rp-nm { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-nm { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.rp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-count { flex: none; margin-left: auto; min-width: 20px; padding: 0 5px; border-radius: 999px; background: color-mix(in oklab, currentColor 10%, transparent); color: var(--muted); font: 500 10px/1.7 var(--mono, ui-monospace, monospace); text-align: center; font-variant-numeric: tabular-nums; }
+.rp-item.on .rp-count { color: inherit; }
 .rp-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .rp-item.on .rp-meta { color: var(--accent); opacity: .8; }
 .rp-nm .rp-spin { margin-left: 6px; }
 .rp-progress { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
 .rp-spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
-.rp-detail { padding: 16px; overflow: auto; min-width: 0; }
-.rp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.rp-detail { padding: 12px; overflow: auto; min-width: 0; }
+.rp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; margin-bottom: 10px; }
 .rp-head h3 { margin: 0; font-size: 16px; font-weight: 600; color: var(--fg); }
-.rp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.rp-table th { padding: 8px; border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 400; text-align: left; white-space: nowrap; }
-.rp-table td { padding: 8px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
+.rp-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+.rp-table th { padding: 7px 6px; border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 400; text-align: left; white-space: nowrap; }
+.rp-table td { padding: 7px 6px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
 .rp-table tr:last-child td { border-bottom: 0; }
-.rp-i { width: 32px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rp-i { width: 26px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .rp-pn { color: var(--fg-2); }
+.rp-table .rp-q { width: 118px; }
+.rp-table .rp-u { width: 92px; }
+.rp-table .rp-e { width: 148px; }
+.rp-table .rp-metric { width: 94px; }
 /* 账号可能是一整串 iam:…:user:… 的机器身份，撑宽整张表就不好看了，截断并保留悬浮原文。 */
-.rp-acct { display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.rp-acct { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.rp-model { overflow-wrap: anywhere; }
 .rp-via { display: block; font-size: 12px; color: var(--accent); opacity: .85; }
 .rp-w { color: var(--muted); white-space: nowrap; }
 /* 数字列不许断行：额度写「119.96 万 / 120 万 积分」时一断，单位和分子分母就分家了。 */
@@ -489,7 +510,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-e { font-variant-numeric: tabular-nums; }
 .rp-eleft { margin-left: 8px; color: var(--muted); }
 .rp-m { min-width: 140px; }
-.rp-p { max-width: 260px; }
+.rp-p { overflow: hidden; }
 .rp-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .rp-rule { margin-top: 16px; }
 .rp-rule h4 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--fg); }
@@ -508,6 +529,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
     --scope-width: 84px;
     --rate-width: 68px;
     --perunit-width: 104px;
+    --ability-width: 78px;
     --sample-width: 92px;
   }
   .thead .h, .thead .h-group { padding-inline: 8px; }
@@ -625,10 +647,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-card > .setting-note { margin-top: 6px; max-width: 62em; }
 .fp-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }
 .fp-field { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
-.fp-field select { width: 100%; min-width: 168px; height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg-2); font-size: 12px; }
-.fp-field:first-of-type { min-width: 220px; }
-.fp-field:nth-of-type(2) { min-width: 200px; }
-.fp-field:nth-of-type(3) { min-width: 150px; }
+.fp-field select { width: max-content; min-width: 7em; max-width: min(360px, 42vw); height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg-2); font-size: 12px; }
+.fp-field:first-of-type,
+.fp-field:nth-of-type(2),
+.fp-field:nth-of-type(3) { min-width: 0; }
 .fp-progress,
 .fp-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: var(--muted); }
 .fp-progress .fp-spin { flex: none; }

@@ -226,11 +226,11 @@ eq("手动基线仍记录实测备查", precedenceModels.fast.perUnitMeasured, 1
 eq("第二个实测样本保留", precedenceModels.real.perUnit, 5);
 eq("第二个实测最终来源是样本", precedenceModels.real.perUnitFinalSource, "sample");
 eq("第二个实测备查", precedenceModels.real.perUnitMeasured, 5);
-eq("没有样本的模型用手动基线", precedenceModels.slow.perUnit, 100);
-eq("手动来源只给无样本模型", precedenceModels.slow.perUnitSource, "manual");
-eq("手动最终来源", precedenceModels.slow.perUnitFinalSource, "manual");
+eq("没有样本的模型按倍率折算", precedenceModels.slow.perUnit, 22.3607);
+eq("倍率折算来源", precedenceModels.slow.perUnitSource, "inferred");
+eq("倍率折算最终来源", precedenceModels.slow.perUnitFinalSource, "inferred");
 eq("样本值参与续航", precedenceModels.fast.totalTokens, 100000);
-eq("无样本手动值参与续航", precedenceModels.slow.totalTokens, 100000);
+eq("无样本倍率折算值参与续航", precedenceModels.slow.totalTokens, 22360.7);
 
 const noMoney = collect(context({
   providersJson: { providers: [{ id: "p", models: ["a", "b"] }], groups: [] },
@@ -265,7 +265,8 @@ eq("无 plugin 条目也有供应商行", syntheticProvider.rows.length, 1);
 eq("无 plugin 条目合成一个账号", syntheticProvider.rows[0].account, "");
 eq("只保留文本模型", syntheticProvider.rows[0].models.map((m) => m.id), ["text", "vision-chat"]);
 
-// 特殊语义优先于样本与手动近似：按量付费、token 单位额度都是 1:1。
+// R7：按量付费不再强制 1 额度 = 1 token，和套餐一样走实测样本；只有额度
+// 单位本身就是 token 时才固定 1:1。
 const paidSpecial = collect(context({
   providersJson: { providers: [{ id: "p", models: ["m"] }], groups: [] },
   pluginProviders: [{ id: "p", accounts: [{ accountId: "a" }], models: [{ id: "m", rate: 1 }] }],
@@ -275,10 +276,10 @@ const paidSpecial = collect(context({
   perUnitDefaults: { "p|a": 100 },
 }));
 const paidModel = paidSpecial.rows[0].models[0];
-eq("按量付费类型强制 1", paidModel.perUnit, 1);
-eq("按量付费样本值留档", paidModel.perUnitMeasured, 100);
-eq("按量付费最终来源是 special", paidModel.perUnitFinalSource, "special");
-eq("按量付费用自身额度续航", paidModel.totalTokens, 50);
+eq("按量付费先按实测样本", paidModel.perUnit, 100);
+eq("按量付费实测来源", paidModel.perUnitSource, "measured");
+eq("按量付费最终来源是样本", paidModel.perUnitFinalSource, "sample");
+eq("按量付费用自身额度续航", paidModel.totalTokens, 5000);
 
 const tokenUnit = collect(context({
   providersJson: { providers: [{ id: "p", models: ["m"] }], groups: [] },
