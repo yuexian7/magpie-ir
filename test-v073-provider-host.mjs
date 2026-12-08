@@ -55,7 +55,8 @@ try {
   const generated = readFileSync(join(WORK, "routing.mjs"), "utf8");
   assert.equal(generated.includes("图片内容（此前已识别"), false);
   assert.equal(generated.includes("DATA.images"), false);
-  assert.equal(generated.includes("export function onRequest"), false);
+  assert.equal(generated.includes("export function onRequest"), true, "压缩接管由网关中间件 onRequest 完成");
+  assert.ok(generated.includes("compactTarget"));
   assert.ok(JSON.parse(readFileSync(join(WORK, "package.json"), "utf8")).magpie.hooks);
   await plugin.dispose();
   console.log("provider identity, account samples, TTFT and generated middleware ok");

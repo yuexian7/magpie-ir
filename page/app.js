@@ -107,11 +107,10 @@
     quotaPicks: store.get("quotaPicks", {}),
     // 每个账号「最快过期」显示哪一份额度（页面本地选择，无需写回宿主）
     expirePicks: store.get("expirePicks", {}),
-    // 上下文压缩要用的模型（页面本地选择，写成规则时才写回宿主）
-    compressModels: store.get("compressModels", []),
-    // 每次加载只从 magpie 现有压缩规则里预勾选一次，之后以用户勾选为准
-    compressPrefilled: false,
-    compressPrefill: null,
+    // 上下文压缩要用的模型：以宿主保存的清单为准，页面只在本地改草稿。
+    compressModels: [],
+    compressSaved: null,
+    compressLoaded: false,
     // 账号级「每单位 token」近似值；宿主用它派生各模型当前值与倍率值。
     perUnitDefaults: store.get("perUnitDefaults", {}),
     typeOverrides: {},
@@ -619,10 +618,23 @@
     }
     state.loaded = true;
     applyOverridesToRows();
-    // 只做一次：把 magpie 各路由组现有的 compact 规则读回来预勾选。
-    // 读取失败或没有规则时保持用户上次的本地选择。
-    pruneCompressModels();
-    prefillCompressFromRules();
+    // 压缩模型：首次加载读宿主保存的清单（本机状态），之后只在页面没有
+    // 未保存改动时跟随宿主。勾选草稿不会因为一次数据刷新被清掉。
+    if (d.compressSaved && typeof d.compressSaved === "object") {
+      const saved = {
+        on: d.compressSaved.on === true,
+        models: Array.isArray(d.compressSaved.models) ? d.compressSaved.models.map(String) : [],
+        group: d.compressSaved.group === true,
+      };
+      state.compressSaved = saved;
+      if (!state.compressLoaded) {
+        state.compressModels = saved.models.slice();
+        state.settings = { ...state.settings, compressOn: saved.on };
+        state.compressLoaded = true;
+      } else if (!compressDirty()) {
+        state.settings = { ...state.settings, compressOn: saved.on };
+      }
+    }
     return true;
   }
 
@@ -1819,14 +1831,20 @@
       if (fb && fb.phase === "running" && state.tab === "fingerprint") renderFingerprint();
       const cp = state.jobs?.compress, cpt = "cp" + (cp?.token || 0) + (cp?.phase || "");
       if (cp && cp.phase === "done" && !seenNotice(cpt)) {
-        const added = cp.added || 0, removed = cp.removed || 0;
-        if (added) toast("压缩规则已写入 " + added + " 个路由组" + (removed ? "，撤掉 " + removed + " 条旧规则" : ""), "good");
-        else if (removed) toast("已撤掉插件写过的 " + removed + " 条压缩规则", "good");
-        else toast("没有找到插件写过的压缩规则（可能已被 magpie 重启或手动改过），现在没有可撤的了", "good");
+        const saving = state.compressSaving;
+        if (saving && saving.token === cp.token) {
+          const cur = Array.isArray(state.compressModels) ? state.compressModels : [];
+          const same = (state.settings.compressOn === true) === saving.on &&
+            cur.length === saving.models.length && cur.every((x) => saving.models.includes(x));
+          if (same) state.compressSaved = { on: cp.on === true, models: saving.models.slice(), group: cp.on === true && (cp.count || 0) > 0 };
+          state.compressSaving = null;
+        }
+        toast(cp.on ? "压缩模型已保存（" + (cp.count || 0) + " 个）" : "已关闭压缩接管", "good");
         if (state.tab === "settings") renderSettings();
       }
       if (cp && cp.phase === "error" && !seenNotice(cpt)) {
-        toast("压缩规则写入失败：" + (cp.error || "未知错误"), "bad");
+        state.compressSaving = null;
+        toast("压缩模型保存失败：" + (cp.error || "未知错误"), "bad");
         if (state.tab === "settings") renderSettings();
       }
       if (cp && cp.phase === "timeout" && !seenNotice(cpt)) {
@@ -3239,74 +3257,55 @@
     }
   });
 
-  // ── 上下文压缩：预勾选与摘要 ─────────────────────────
-  // 把 magpie 规则里的模型串（"provider/model"、"magpie/provider/model"，
-  // 可能带 :high 推理后缀）换算成压缩列表的勾选键。已停用的供应商/模型在
-  // rows 里没有对应行，自然不会被预勾选。
-  function compressKeyOfRule(value) {
-    let s = String(value || "").trim().replace(/^magpie\//, "");
-    if (!s || s.startsWith("group/")) return null;
-    s = s.replace(/:(none|minimal|low|medium|high|xhigh|max)$/i, "");
-    const i = s.indexOf("/");
-    if (i < 1) return null;
-    const pid = s.slice(0, i), mid = s.slice(i + 1);
-    for (const r of state.data?.rows || []) {
-      if (r.providerId !== pid) continue;
-      const m = (r.models || []).find((x) => x.id === mid || x.apiId === mid);
-      if (m) return r.providerId + "|" + String(r.account || "") + "|" + m.id;
+  // ── 上下文压缩：本机保存的模型清单 ───────────────────
+  // 勾选键统一成 provider/model（模型用 apiId），同一个模型多账号只出现一次。
+  // 保存后宿主把它写成插件自己的压缩模型组；页面不再从路由组 compact 规则反推。
+  function compressChoices() {
+    const map = new Map();
+    const infos = state.data?.routingData?.modelInfo || {};
+    for (const r of state.data?.rows || []) for (const m of r.models || []) {
+      const ref = r.providerId + "/" + (m.apiId || m.id);
+      let x = map.get(ref);
+      if (!x) { x = { ref, r, m, accounts: [], tps: null, left: -1, free: false }; map.set(ref, x); }
+      if (r.account && !x.accounts.includes(r.account)) x.accounts.push(r.account);
+      if ((r.totalLeft || 0) > x.left) { x.left = r.totalLeft || 0; x.r = r; x.m = m; }
+      const info = infos[r.providerId + "|" + m.id] || infos[r.providerId + "|" + (m.apiId || m.id)];
+      const tps = Number.isFinite(info?.tps) && info.tps > 0 ? info.tps : null;
+      if (tps != null && (x.tps == null || tps > x.tps)) x.tps = tps;
+      if (m.type === "free") x.free = true;
     }
-    return null;
-  }
-  // 本地勾选可能包含后来被停用的供应商/模型：写入前必须按当前目录剪掉，
-  // 否则页面显示「已勾选 5 个」而实际只写了 3 个。rows 为空时（数据还没到）
-  // 不剪，避免把用户的选择误清空。
-  function pruneCompressModels() {
-    const list = Array.isArray(state.compressModels) ? state.compressModels : [];
-    const rows = state.data?.rows || [];
-    if (!list.length || !rows.length) return;
-    const keep = list.filter((key) => {
-      const [pid, acct, mid] = String(key).split("|");
-      const row = rows.find((r) => r.providerId === pid && String(r.account || "") === String(acct || ""));
-      return !!(row && (row.models || []).some((m) => m.id === mid));
+    return [...map.values()].sort((a, b) => {
+      const av = a.tps == null ? Infinity : -a.tps, bv = b.tps == null ? Infinity : -b.tps;
+      if (av !== bv) return av - bv;
+      return a.ref.localeCompare(b.ref);
     });
-    if (keep.length !== list.length) {
-      state.compressModels = keep;
-      store.set("compressModels", keep);
-    }
   }
-  // 页面每次加载只读一次 magpie 当前的 compact 规则：用户不必在两个页面
-  // 之间来回对照勾选。规则写的是模型，列表勾的是「供应商|账号|模型」，
-  // 所以按当前启用目录换算；换算不到（已停用）就跳过。
-  function prefillCompressFromRules() {
-    if (state.compressPrefilled || !state.data) return;
-    state.compressPrefilled = true;
-    const keys = new Set(Array.isArray(state.compressModels) ? state.compressModels : []);
-    const before = keys.size;
-    const groups = new Set();
-    for (const g of state.data.currentGroups || []) {
-      if (!g || g.hidden === true) continue;
-      for (const rule of Array.isArray(g.rules) ? g.rules : []) {
-        if (!rule || rule.compact !== true) continue;
-        for (const raw of [rule.use, ...(Array.isArray(rule.more) ? rule.more : [])]) {
-          const key = compressKeyOfRule(raw);
-          if (key) { keys.add(key); groups.add(String(g.id || g.name || "")); }
-        }
-      }
-    }
-    state.compressPrefill = { added: keys.size - before, total: keys.size, groups: groups.size };
-    if (keys.size !== before) {
-      state.compressModels = [...keys];
-      store.set("compressModels", state.compressModels);
-    }
+  function compressSavedModels() {
+    return Array.isArray(state.compressSaved?.models) ? state.compressSaved.models : [];
   }
-  // 操作行只显示数量；顺序说明固定跟在后面，不再把模型名挤成一长串。
+  function compressDirty() {
+    const saved = state.compressSaved || { on: false, models: [], group: false };
+    const cur = Array.isArray(state.compressModels) ? state.compressModels : [];
+    const on = state.settings.compressOn === true;
+    const same = cur.length === compressSavedModels().length && cur.every((x) => compressSavedModels().includes(x));
+    return on !== (saved.on === true) || !same || (on && cur.length > 0 && saved.group !== true);
+  }
+  // 操作行只显示数量；具体顺序固定说明，不把模型名挤成一长串。
   function compressSummaryText() {
     const n = Array.isArray(state.compressModels) ? state.compressModels.length : 0;
-    return (n ? "已勾选 " + n + " 个模型" : "还没勾选模型") + " · 写入时按续航从多到少添加";
+    const stateText = compressDirty() ? "未保存" : "已保存";
+    return (n ? "已勾选 " + n + " 个模型" : "还没勾选模型") + " · " + stateText + " · 按续航从多到少尝试";
   }
   function updateCompressSummary() {
     const el = $("#compressSummary");
     if (el) el.textContent = compressSummaryText();
+    const btn = $("[data-compress-apply]");
+    if (btn) {
+      const busy = state.jobs?.compress?.phase === "running";
+      btn.hidden = !compressDirty() && !busy;
+      btn.disabled = busy;
+      btn.textContent = busy ? "保存中…" : "保存";
+    }
   }
 
   // ── 设置 ────────────────────────────────────────────
@@ -3318,39 +3317,26 @@
     const pageEl = $("#page-settings");
     const scrollTop = pageEl ? pageEl.scrollTop : 0;
     const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
-    // 上下文压缩模型：按速度从快到慢列出来；勾选后按续航从高到低使用。
+    // 上下文压缩模型：同一个模型多账号只列一次；按速度从快到慢排。
     const compressOn = state.settings.compressOn === true;
     const compressBusy = state.jobs?.compress?.phase === "running";
     const compressPicked = new Set(Array.isArray(state.compressModels) ? state.compressModels : []);
-    const allModels = [];
-    for (const r of (state.data?.rows || [])) for (const m of (r.models || [])) allModels.push({ r, m, key: r.providerId + "|" + r.account + "|" + m.id });
-    // 宿主已根据 usage.jsonl 的耗时和输出 token 算好平均解码速度（token/s）；
-    // 路由数据已带同一份值，页面直接读取，不在浏览器里重新估算。
-    const magpieTps = (r, m) => {
-      const infos = d?.routingData?.modelInfo || {};
-      const info = infos[r.providerId + "|" + m.id] || infos[r.providerId + "|" + (m.apiId || m.id)];
-      return Number.isFinite(info?.tps) && info.tps > 0 ? info.tps : null;
-    };
-    // 速度从快到慢：没有速度样本的模型排在后面。
-    const speedOf = (x) => {
-      const v = magpieTps(x.r, x.m);
-      return v == null ? Infinity : -v;
-    };
-    const list = allModels.slice().sort((a, b) => speedOf(a) - speedOf(b));
-    const compressRows = list.map((x) => {
-      const tps = magpieTps(x.r, x.m);
-      const speed = tps == null ? "速度 —" : Math.round(tps) + " token/s";
-      return '<label class="compress-row"><input type="checkbox" data-compress="' + esc(x.key) + '"' + (compressPicked.has(x.key) ? " checked" : "") + ' aria-label="把 ' + esc(x.m.name || x.m.id) + ' 用于上下文压缩">' +
-        '<span class="compress-ident"><span class="who">' + esc(x.r.providerName || x.r.providerId) + (x.r.account ? '<span class="dim"> · ' + esc(x.r.account) + "</span>" : "") + '</span>' +
+    const compressRows = compressChoices().map((x) => {
+      const n = x.accounts.length;
+      const accountText = n > 1 ? " · " + n + " 个账号" : (x.r.account ? " · " + x.r.account : "");
+      const speed = x.tps == null ? "速度 —" : Math.round(x.tps) + " token/s";
+      return '<label class="compress-row"><input type="checkbox" data-compress="' + esc(x.ref) + '"' + (compressPicked.has(x.ref) ? " checked" : "") + ' aria-label="把 ' + esc(x.m.name || x.m.id) + ' 用于上下文压缩">' +
+        '<span class="compress-ident"><span class="who">' + esc(x.r.providerName || x.r.providerId) + '<span class="dim">' + esc(accountText) + '</span></span>' +
         '<span class="mono myc">' + esc(x.m.name || x.m.id) + '</span></span>' +
         '<span class="compress-figures"><span class="dim">剩余 ' + esc(finite(x.r.totalLeft) ? fmtNum(x.r.totalLeft, cnUnits()) + (x.r.unit ? " " + x.r.unit : "") : "—") + '</span>' +
         '<span class="dim">续航 ' + modelEndurance(x.r, x.m) + '</span>' +
         '<span class="dim num-sp">' + speed + '</span></span></label>';
     }).join("");
-    // 操作行只给数量与固定说明；具体使用顺序由写入时按续航排序决定，
-    // 不把模型名铺在按钮旁边（会把右侧按钮挤到换行）。
-    const compressNote = state.compressPrefill && state.compressPrefill.groups
-      ? '<p class="setting-note">已从 magpie 当前 ' + state.compressPrefill.groups + " 个路由组的压缩规则读取并预勾选模型；勾选结果保存在本机页面，点「写入」才会改动 magpie。</p>"
+    const compressDirtyNow = compressDirty();
+    // 旧版把模型写进了各路由组；这次保存会撤掉插件写过的那些规则。
+    // 用户或第三方写的不动，仍按 magpie 的组级压缩规则优先。
+    const compressNote = state.compressSaved && state.compressSaved.group !== true && (state.compressSaved.models.length || compressPicked.size)
+      ? '<p class="setting-note">旧版写入路由组的插件压缩规则，会在这次保存时撤掉；其它路由组自己的压缩规则不会被改动。</p>'
       : "";
     // 只去掉同一 session 后续请求中重复附带的图片；识图仍完全由 magpie 负责。
     const imgOn = state.settings.imageDedupe !== false;
@@ -3410,10 +3396,10 @@
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
       '<p class="setting-note">中间件协议里 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；能改道的只有 <code>onAccount</code>，而按键调用的供应商不会触发它。magpie 自己也只在 429/5xx 时换下一个候选，400 会把上游原文直接交给 agent。所以插件负责识别、记录和把失败模型排到最后；本次请求是否重试由 magpie 的候选循环决定。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
-      '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）会先用这里勾选的模型：按续航从高到低尝试，全部失败再回到请求自己的模型。路由组里已经有 magpie 或第三方插件的压缩规则时不动它们。这一项对所有请求生效，不看是否用的本插件路由规则。</p>'+
+      '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按续航从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
-      '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+'>'+(compressBusy?(compressOn?"正在写入…":"正在撤掉…"):(compressOn?"写入路由组压缩规则":"撤掉插件写过的压缩规则"))+'</button></div>'+
-      '<p class="setting-note">写入前会备份 providers.json，只给还没有压缩规则的路由组加一条 compact 规则；关掉开关后再点一次写入，会撤掉插件加过的规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
+      '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
+      '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复发送"></button></div>'+
       '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
       '<p class="setting-note">插件不选择或更换识图模型，也不把图片转成文字。识图模型、识别结果缓存与下一轮的结果附接全部由 magpie 自己负责；远程 URL 图片不去重，宿主重启后内存去重记录会重新建立。</p></div></section>';
@@ -3443,24 +3429,29 @@
     if(e.target.closest("[data-compress-apply]")){
       const picked=Array.isArray(state.compressModels)?state.compressModels.slice():[];
       const on=state.settings.compressOn===true;
-      const rows=state.data?.rows||[];
-      const endurance=(key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&x.account===acct);const m=r?(r.models||[]).find((x)=>x.id===mid):null;return m&&Number.isFinite(m.totalTokens)?m.totalTokens:0;};
-      // 只写当前仍启用的行，并按 model id 去重：多账号供应商的同一模型
-      // 只应出现一次，否则 more 里会重复，magpie 会白试一遍。
-      const seen=new Set();
-      const models=picked.filter((key)=>{const [pid,acct,mid]=String(key).split("|");const r=rows.find((x)=>x.providerId===pid&&String(x.account||"")===String(acct||""));return !!(r&&(r.models||[]).some((x)=>x.id===mid));})
-        .sort((a,b)=>endurance(b)-endurance(a))
-        .map((key)=>{const [pid,,mid]=String(key).split("|");const id=pid+"/"+mid;if(seen.has(id))return "";seen.add(id);return id;})
-        .filter(Boolean);
-      if(on&&!models.length){toast("先勾选至少一个压缩模型");return;}
-      const ok = await confirmAction({ title: on ? "写入压缩规则" : "撤掉压缩规则", body: on ? "给还没有压缩规则的路由组写入 " + models.length + " 个压缩模型？写入前会自动备份 providers.json。" : "撤掉插件给路由组写过的压缩规则？写入前会自动备份 providers.json。", confirmLabel: on ? "写入" : "撤销", focus: "cancel" });
+      if(on&&!picked.length){toast("先勾选至少一个压缩模型");return;}
+      // 路由组里的成员顺序就是同一供应商内的尝试顺序；保存时按当前续航
+      // 从多到少排好，跨供应商部分再由 IRCompact 按额度排序。
+      const byRef=new Map(compressChoices().map((x)=>[x.ref,x]));
+      const endurance=(ref)=>{const x=byRef.get(ref);if(!x)return -1;if(x.free)return Number.MAX_SAFE_INTEGER;const n=Number(x.m.totalTokens);return Number.isFinite(n)&&n>0?n:-1;};
+      const models=picked.map((ref,i)=>({ref,i})).sort((a,b)=>endurance(b.ref)-endurance(a.ref)||a.i-b.i).map((x)=>x.ref);
+      if(!compressDirty())return;
+      const ok = await confirmAction({
+        title: on ? "保存压缩模型" : "关闭压缩接管",
+        body: on
+          ? "保存后，压缩请求会按续航从多到少依次尝试这 " + models.length + " 个模型；路由组自己的压缩规则仍然优先。只会更新插件创建的压缩模型组，不会改动其它路由组。"
+          : "关闭后不再接管压缩请求；已勾选的模型会保留，下次打开可以直接再启用。",
+        confirmLabel: "保存",
+        focus: "cancel",
+      });
       if(!ok)return;
       const token=Date.now();
+      state.compressSaving={token,on,models:models.slice()};
       state.options={...state.options,irCompressRule:{token,enabled:on,models}};
       markPending("compress", token);
       state.jobs={...state.jobs,compress:{phase:"running",token}};
       await flushSave(false);
-      toast(on?"正在把压缩规则写入路由组…":"正在撤掉插件写过的压缩规则…");
+      toast(on?"正在保存压缩模型…":"正在关闭压缩接管…");
       clearTimeout(jobPollTimer);pollJobs();renderSettings();return;
     }
     if(e.target.closest("[data-message-keyword-add]")){
@@ -3489,9 +3480,16 @@
     // （messageGuard）互不牵连，想只开一个就只开一个。
     const previous = k === "imageDedupe" ? state.settings[k] !== false : state.settings[k] === true;
     state.settings={...state.settings,[k]:!previous};
-    b.classList.toggle("on", state.settings[k]===true);touchConfig();
+    b.classList.toggle("on", state.settings[k]===true);
+    // 压缩开关也是草稿：只改本地，点「保存」才写宿主；避免勾一下就跑一次刷新。
+    if(k==="compressOn"){
+      renderSettings(k);
+      toast("压缩模型"+(state.settings[k]?"已启用":"已关闭")+"，点「保存」生效");
+      return;
+    }
+    touchConfig();
     if(k==="hideEmpty")renderEndurance();
-    if(k==="upstreamGuard"||k==="messageGuard"||k==="compressOn"||k==="imageDedupe")renderSettings(k);
+    if(k==="upstreamGuard"||k==="messageGuard"||k==="imageDedupe")renderSettings(k);
     const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额兜底探测",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送"};
     const on=state.settings[k]===true;
     toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
@@ -3499,14 +3497,14 @@
   $("#settings").addEventListener("change",(e)=>{
     const pick=e.target.closest("[data-compress]");
     if(pick){
-      // 只改本地勾选和计数：这里不重画设置页（否则长列表会被拉回顶部），
+      // 只改本地草稿和计数：这里不重画设置页（否则长列表会被拉回顶部），
       // 也不写 options（没必要为一次勾选重启 magpie 宿主，指纹测试会被打断）。
-      // compressModels 只在点「写入」时随 irCompressRule 一起写回宿主。
+      // compressModels 只在点「保存」时随 irCompressRule 一起写回宿主。
       const key=pick.dataset.compress;
       const cur=Array.isArray(state.compressModels)?state.compressModels.slice():[];
       const i=cur.indexOf(key);
       if(pick.checked&&i<0)cur.push(key);else if(!pick.checked&&i>=0)cur.splice(i,1);
-      state.compressModels=cur;store.set("compressModels",cur);updateCompressSummary();return;
+      state.compressModels=cur;updateCompressSummary();return;
     }
     const inp=e.target.closest("input[data-set]");if(!inp)return;
     const k=inp.dataset.set;let v=Number(inp.value);const min=Number(inp.min),max=Number(inp.max);

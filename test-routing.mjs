@@ -33,7 +33,7 @@ const S = make(DATA);
 const entries = [{ key: "pa" }, { key: "pb" }];
 const pool = "group/g1";
 
-eq("disabled scheme not registered", Object.keys(S).sort(), ["t-cheap", "t-durable", "t-free", "t-paid", "t-pricey", "t-soon", "t-total"]);
+eq("disabled scheme not registered", Object.keys(S).sort(), ["IRCompact", "t-cheap", "t-durable", "t-free", "t-paid", "t-pricey", "t-soon", "t-total"]);
 eq("free first", S["t-free"](pool, entries), [0, 1]);
 eq("24h soonest", S["t-soon"](pool, entries), [1, 0]);
 eq("total endurance most", S["t-total"](pool, entries), [0, 1]);

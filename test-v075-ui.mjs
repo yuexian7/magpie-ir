@@ -1,4 +1,4 @@
-// 0.7.5 UI 回归（静态 + 真实函数执行，全部离线）：
+// 0.7.6 UI 回归（静态 + 真实函数执行，全部离线）：
 //   * 勾选压缩模型不再整页重画，也不写 options（不会重启宿主）；
 //   * 操作行只显示数量与固定顺序说明，不列模型名；
 //   * 加载时从 magpie 现有 compact 规则预勾选；
@@ -14,63 +14,47 @@ const host = readFileSync("host.js", "utf8");
 const endurance = readFileSync("lib/endurance.mjs", "utf8");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-assert.equal(pkg.version, "0.7.5");
-assert.ok(host.includes('const VERSION = "0.7.5";'));
+assert.equal(pkg.version, "0.7.6");
+assert.ok(host.includes('const VERSION = "0.7.6";'));
 
-// ---------- 1. 预勾选逻辑：直接执行页面里的真实函数 ----------
-const begin = app.indexOf("  function compressKeyOfRule(value)");
-const end = app.indexOf("  function renderSettings(focusKey)");
-assert.ok(begin >= 0 && end > begin, "找不到压缩预勾选函数");
-const helpers = new Function("state", "store", app.slice(begin, end) + "\nreturn { compressKeyOfRule, prefillCompressFromRules, pruneCompressModels, compressSummaryText };");
+// ---------- 1. 勾选清单：从宿主保存值加载，不再从路由组规则预勾选 ----------
+const begin = app.indexOf("  function compressChoices()");
+const end = app.indexOf("  // ── 设置 ──");
+assert.ok(begin >= 0 && end > begin, "找不到压缩模型清单函数");
+const helpers = new Function("state", app.slice(begin, end) + "\nreturn { compressChoices, compressDirty, compressSummaryText };\n");
 
-const writes = [];
 const state = {
-  compressPrefilled: false,
-  compressModels: ["p|a|m1"],
+  compressModels: ["p/m1-api"],
+  compressSaved: { on: true, models: ["p/m1-api"], group: true },
+  settings: { compressOn: true },
   data: {
     rows: [
-      { providerId: "p", account: "a", models: [{ id: "m1", apiId: "m1-api" }] },
-      { providerId: "q", account: "b", models: [{ id: "m2", apiId: "m2" }] },
+      { providerId: "p", account: "a", providerName: "P", totalLeft: 10, unit: "元", models: [{ id: "m1", apiId: "m1-api", name: "M1", type: "paid", totalTokens: 100 }] },
+      { providerId: "p", account: "b", providerName: "P", totalLeft: 20, unit: "元", models: [{ id: "m1", apiId: "m1-api", name: "M1", type: "paid", totalTokens: 200 }] },
+      { providerId: "q", account: "c", providerName: "Q", totalLeft: 5, unit: "元", models: [{ id: "m2", apiId: "m2", name: "M2", type: "paid", totalTokens: 50 }] },
     ],
-    currentGroups: [
-      { id: "g1", rules: [
-        { compact: true, use: "p/m1-api", more: ["q/m2", "magpie/q/m2", "q/m2:high"] },
-        { compact: true, use: "gone/x" },
-        { use: "q/m2" },
-      ] },
-      { id: "g2", hidden: true, rules: [{ compact: true, use: "q/m2" }] },
-    ],
+    routingData: { modelInfo: { "p|m1-api": { tps: 42 }, "q|m2": { tps: 10 } } },
   },
 };
-const store = { set: (k, v) => writes.push([k, v]) };
-const h = helpers(state, store);
-assert.equal(h.compressKeyOfRule("p/m1-api"), "p|a|m1");
-assert.equal(h.compressKeyOfRule("magpie/q/m2:high"), "q|b|m2");
-assert.equal(h.compressKeyOfRule("gone/x"), null);
-assert.equal(h.compressKeyOfRule("group/code"), null);
+const h = helpers(state);
+const choices = h.compressChoices();
+assert.equal(choices.length, 2, "同一模型多账号只列一次");
+const m1 = choices.find((x) => x.ref === "p/m1-api");
+assert.deepEqual(m1.accounts, ["a", "b"]);
+assert.equal(m1.tps, 42);
+assert.equal(m1.r.account, "b", "展示额度更宽的代表行");
+assert.equal(h.compressDirty(), false);
+state.compressModels = ["p/m1-api", "q/m2"];
+assert.equal(h.compressDirty(), true);
+assert.ok(h.compressSummaryText().includes("未保存"));
+assert.ok(h.compressSummaryText().includes("按续航从多到少尝试"));
+state.compressModels = ["p/m1-api"];
+state.settings.compressOn = false;
+assert.equal(h.compressDirty(), true, "开关变化也是未保存");
+state.compressSaved = { on: false, models: ["p/m1-api"], group: false };
+assert.equal(h.compressDirty(), false, "关闭时不需要插件组");
 
-h.prefillCompressFromRules();
-assert.deepEqual([...state.compressModels].sort(), ["p|a|m1", "q|b|m2"]);
-assert.equal(state.compressPrefill.added, 1);
-assert.equal(state.compressPrefill.groups, 1, "隐藏组不参与预勾选");
-assert.deepEqual(writes, [["compressModels", ["p|a|m1", "q|b|m2"]]]);
-// 第二次加载同一个页面会话不能再覆盖用户随后的取消。
-state.compressModels = ["p|a|m1"];
-h.prefillCompressFromRules();
-assert.deepEqual(state.compressModels, ["p|a|m1"]);
-assert.equal(writes.length, 1);
-
-// 供应商/模型被停用后，本地残留的键在加载时剪掉，计数不会虚高。
-state.compressModels = ["p|a|m1", "gone|x|y"];
-h.pruneCompressModels();
-assert.deepEqual(state.compressModels, ["p|a|m1"]);
-assert.equal(writes.at(-1)[0], "compressModels");
-
-assert.equal(h.compressSummaryText(), "已勾选 1 个模型 · 写入时按续航从多到少添加");
-state.compressModels = [];
-assert.equal(h.compressSummaryText(), "还没勾选模型 · 写入时按续航从多到少添加");
-
-// ---------- 2. 勾选不再重画 / 不再写 options ----------
+// ---------- 2. 勾选只改草稿；保存按钮才写宿主 ----------
 const changeStart = app.indexOf('$("#settings").addEventListener("change"');
 const changeEnd = app.indexOf('const inp=e.target.closest("input[data-set]")', changeStart);
 assert.ok(changeStart >= 0 && changeEnd > changeStart);
@@ -79,8 +63,14 @@ assert.ok(changeBlock.includes("updateCompressSummary()"));
 assert.equal(changeBlock.includes("renderSettings()"), false, "勾选压缩模型不能整页重画");
 assert.equal(changeBlock.includes("touchConfig()"), false, "勾选压缩模型不能写 options 触发宿主重启");
 assert.ok(app.includes('id="compressSummary"'));
-assert.equal(app.includes("compressOrder"), false, "操作行不再拼模型名");
-assert.ok(app.includes("写入时按续航从多到少添加"));
+assert.ok(app.includes("compressDirtyNow"));
+assert.ok(app.includes('data-compress-apply'));
+assert.ok(app.includes('>\'+(compressBusy?"保存中…":"保存")'));
+assert.equal(app.includes("prefillCompressFromRules"), false, "不再从路由组压缩规则预勾选");
+assert.equal(app.includes("compressPrefill"), false);
+assert.ok(app.includes("d.compressSaved"));
+assert.ok(app.includes("compressLoaded"));
+assert.ok(app.includes("按续航从多到少依次尝试"));
 
 // ---------- 3. 滚动位置与旧提示 ----------
 assert.ok(app.includes("const scrollTop = pageEl ? pageEl.scrollTop : 0;"));
@@ -112,6 +102,5 @@ assert.ok(host.includes("p.off === true || p.hidden === true"));
 assert.ok(host.includes("if (p.noModels === true) continue;"));
 assert.ok(endurance.includes("if (pj.noModels === true) continue;"));
 assert.ok(app.includes("这里只计算已启用供应商的已启用 LLM 模型"));
-assert.ok(app.includes("已从 magpie 当前"));
 
-console.log("ui v0.7.5 regressions ok");
+console.log("ui v0.7.6 regressions ok");

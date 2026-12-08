@@ -56,7 +56,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.7.5";
+const VERSION = "0.7.6";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -181,7 +181,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact) {
   return {
     v: VERSION,
     pools,
@@ -196,6 +196,9 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
     aliases: aliases || [],
     schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, steps: s.steps })),
+    // 压缩接管：目标路由组、原路由组的 compact 规则（这些组优先），
+    // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
+    compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
   };
 }
 
@@ -218,9 +221,28 @@ function routingSource(routingData) {
   // 钩子必须无条件导出：正文关键词检测可以关，但上游 message/error 的
   // 同请求重路由要在任何配置下都工作。makeGuard 自己按配置分流。
   const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
+import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
 const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
+// 压缩请求改到插件自己的路由组：组里只有一个按续航排序的策略。
+// 路由组自己的 compact 规则、或请求已经是这个组时不改（magpie 优先）。
+export function onRequest(body, ctx) {
+  try {
+    if (!ctx) ctx = {};
+    var target = compactTarget(body, ctx, DATA.compact);
+    if (target && body && typeof body === "object") {
+      var asked = String(body.model || "");
+      body.model = target;
+      try { if (!ctx.state) ctx.state = {}; ctx.state.irCompactAsked = asked; } catch (e) {}
+      return body;
+    }
+  } catch (e) {}
+}
 export function onProvider(body, ctx) { return GUARD.onProvider(body, ctx); }
-export function onEvent(ev, ctx) { return GUARD.onEvent(ev, ctx); }
+export function onEvent(ev, ctx) {
+  var out = GUARD.onEvent(ev, ctx);
+  if (ctx && ctx.state && ctx.state.irCompactAsked) return restoreAskedModel(out || ev, ctx);
+  return out;
+}
 export function onResponse(reply, ctx) { return GUARD.onResponse(reply, ctx); }
 export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
 `;
@@ -748,6 +770,27 @@ async function refresh(options, reason, readOpts = {}) {
       // 运行时查得到，路由方式选择器不会多出一个 IR/Smart。
       if ((slug === "endurance" || slug === "smart") && !served.has(slug)) aliases.push(slug);
     }
+    const compactGroupId = String(st.compressGroup || "ir-compress");
+    const compactGroup = visibleGroups.find((g) => g && g.id === compactGroupId && Array.isArray(g.members) && g.members.length > 0);
+    const compactGroupRules = visibleGroups.filter((g) => g && g.id !== compactGroupId && Array.isArray(g.rules) && g.rules.some((r) => r && r.compact === true)).map((g) => g.id);
+    const compactGroups = {};
+    const compactNames = {};
+    for (const g of visibleGroups) if (g && g.name) compactNames[g.name] = (compactNames[g.name] || 0) + 1;
+    for (const g of visibleGroups) {
+      if (!g || !g.id) continue;
+      compactGroups[g.id] = g.id;
+      // 同名组在 magpie 里本来就不确定；不把歧义名字当成组，避免误判。
+      if (g.name && compactNames[g.name] === 1) {
+        compactGroups[g.name] = g.id;
+        compactGroups[String(g.name).toLowerCase()] = g.id;
+      }
+    }
+    const compact = {
+      enabled: st.compressOn === true && !!compactGroup,
+      group: compactGroup ? compactGroup.id : "",
+      groupRules: compactGroupRules,
+      groups: compactGroups,
+    };
     routingData = buildRoutingData(schemes, pools, provs, {
       enabled: stored.settings?.upstreamGuard === true,
       keywords: Array.isArray(stored.settings?.upstreamKeywords) ? stored.settings.upstreamKeywords : ["API不可调用"],
@@ -758,7 +801,7 @@ async function refresh(options, reason, readOpts = {}) {
       messageEnabled: stored.settings?.messageGuard === true,
       messageKeywords: Array.isArray(stored.settings?.messageKeywords) ? stored.settings.messageKeywords : [],
       messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
-    }, avoid, modelInfo, [...new Set(aliases)]);
+    }, avoid, modelInfo, [...new Set(aliases)], compact);
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
   }
@@ -786,6 +829,13 @@ async function refresh(options, reason, readOpts = {}) {
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
     currentGroups: publicGroups,
+    // 压缩模型是本机保存的选择，不从 magpie 路由组规则反推。group 为 false 时
+    // 页面会显示「保存」（旧版写过的规则还没迁移成插件组）。
+    compressSaved: {
+      on: typeof st.compressOn === "boolean" ? st.compressOn : (Array.isArray(st.compressModels) && st.compressModels.length > 0),
+      models: normalizeCompressRefs(st.compressModels, data.rows),
+      group: publicGroups.some((g) => g.id === st.compressGroup && Array.isArray(g.members) && g.members.length > 0),
+    },
     routingData,
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
     previewGroups: resolvedPreview,
@@ -1609,12 +1659,47 @@ async function manageFpBank(options, run) {
 }
 
 // ---------------------------------------------------------------- 上下文压缩
-// magpie 的压缩请求由它自己的 compact 规则决定用哪个模型。插件做的是：
-// 给每个还没有压缩规则的路由组写一条 {use, more, compact:true} 规则；
-// 「全部失败回退请求模型」由 magpie 的候选循环自然完成。
+// 插件不再往每个路由组写 compact 规则。压缩模型保存在插件自己的状态里，
+// 保存时只维护一个专用路由组 ir-compress：成员就是勾选的模型，routing 指向
+// 内置的 IRCompact（按续航排序）。中间件只在「原请求没有可用的组级压缩规则」
+// 时把压缩请求改到该组；组级 compact 规则仍由 magpie 自己优先处理。
 let compressBusy = false;
+const COMPRESS_MARK = "IR 插件：上下文压缩模型（自动维护）";
 function compressSig(gid, rule) {
   return String(gid) + "|" + String(rule.use || "") + "|" + (Array.isArray(rule.more) ? rule.more.join(",") : "");
+}
+// 页面传 provider/model，旧页面/旧状态还可能传 provider|account|model。
+// 这里只做格式归一，不猜模型别名；模型是否存在由页面列表保证。
+function cleanCompressRefs(values) {
+  const out = [], seen = new Set();
+  for (const raw of Array.isArray(values) ? values : []) {
+    let s = String(raw || "").trim();
+    if (!s) continue;
+    if (s.startsWith("magpie/")) s = s.slice(7);
+    if (s.includes("|")) {
+      const parts = s.split("|");
+      if (parts.length >= 3) s = parts[0] + "/" + parts.slice(2).join("|");
+    }
+    if (s.indexOf("/") <= 0 || s.endsWith("/")) continue;
+    if (!seen.has(s)) { seen.add(s); out.push(s); }
+  }
+  return out;
+}
+// 页面加载时把旧状态（账号键）换成 provider/model；apiId 优先，页面才能勾上。
+function normalizeCompressRefs(values, rows) {
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) for (const m of row.models || []) {
+    const ref = row.providerId + "/" + (m.apiId || m.id);
+    map.set(ref, ref);
+    map.set(row.providerId + "/" + m.id, ref);
+  }
+  const out = [], seen = new Set();
+  for (const raw of cleanCompressRefs(values)) {
+    const ref = map.get(raw) || raw;
+    if (seen.has(ref)) continue;
+    seen.add(ref); out.push(ref);
+  }
+  return out;
 }
 async function manageCompressRule(options, run) {
   const req = options && options.irCompressRule;
@@ -1631,67 +1716,91 @@ async function manageCompressRule(options, run) {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
     const before = JSON.parse(beforeText);
-    const prev = Array.isArray(st.compressRules) ? st.compressRules : [];
-    const prevModels = Array.isArray(st.compressModels) ? st.compressModels.map(String) : [];
-    // 页面每次都会带上当前勾选的模型（关闭时也带着），状态丢了也能认出来。
-    const reqModels = Array.isArray(req.models) ? req.models.map(String).filter(Boolean) : [];
-    // 认出哪条规则是插件写的：
-    //   1. 签名表（group.id + use + more）里有 → 就是插件写的；
-    //   2. 签名表丢了（宿主重启、状态被清理）但记着上次写的模型 → 按模型集合认；
-    //   3. 都不满足 → 不动，留给用户或第三方插件。
-    const ours = (g, r) => {
+    if (!Array.isArray(before.groups)) before.groups = [];
+    const groups = before.groups;
+    const on = req.enabled === true;
+    const models = cleanCompressRefs(req.models);
+    const prevSigs = new Set(Array.isArray(st.compressRules) ? st.compressRules.map(String) : []);
+    const prevModels = new Set(cleanCompressRefs(st.compressModels));
+    // 只删插件自己写过的组级 compact 规则：签名表优先；签名表丢了但还记着
+    // 上次写入的模型，就按 use/more 全在这批模型里认。用户/第三方规则不动。
+    const oursRule = (g, r) => {
       if (!r || r.compact !== true) return false;
-      if (prev.includes(compressSig(g.id, r))) return true;
-      // 签名表都没了（宿主重启过、状态被清理过）：按模型集合认。优先用插件
-      // 上次写下的清单，其次用页面这次带来的勾选清单——两者都是插件自己写过的模型。
-      if (!prev.length) {
-        const pool = prevModels.length ? prevModels : reqModels;
-        if (pool.length) {
-          const use = String(r.use || "");
-          const more = Array.isArray(r.more) ? r.more.map(String) : [];
-          return pool.includes(use) && more.every((m) => pool.includes(m));
-        }
+      if (prevSigs.has(compressSig(g.id, r))) return true;
+      if (!prevSigs.size && prevModels.size) {
+        const use = cleanCompressRefs([r.use])[0] || "";
+        const more = cleanCompressRefs(r.more);
+        return !!use && prevModels.has(use) && more.every((m) => prevModels.has(m));
       }
       return false;
     };
-    let removed = 0;
-    for (const g of before.groups || []) {
-      if (!Array.isArray(g.rules)) continue;
+    let removedRules = 0;
+    for (const g of groups) {
+      if (!g || !Array.isArray(g.rules)) continue;
       const keep = [];
       for (const r of g.rules) {
-        if (ours(g, r)) { removed++; continue; }
+        if (oursRule(g, r)) { removedRules++; continue; }
         keep.push(r);
       }
       if (keep.length !== g.rules.length) g.rules = keep;
     }
-    let added = 0;
-    const sigs = [];
-    const models = Array.isArray(req.models) ? req.models.map(String).filter(Boolean) : [];
-    if (req.enabled === true && models.length) {
-      for (const g of before.groups || []) {
-        if (!g || g.hidden === true) continue;
-        const rules = Array.isArray(g.rules) ? g.rules : [];
-        // magpie 自带或第三方插件已经写了压缩规则：尊重它们，不动。
-        if (rules.some((r) => r && r.compact === true)) continue;
-        const rule = { use: models[0], compact: true };
-        if (models.length > 1) rule.more = models.slice(1);
-        g.rules = [rule, ...rules];
-        sigs.push(compressSig(g.id, rule));
-        added++;
+    // 找插件自己的组：状态里的 id，或带标记的组；都没有才新建。
+    let gid = String(st.compressGroup || "");
+    let group = groups.find((g) => g && g.id === gid) || groups.find((g) => g && g.note === COMPRESS_MARK) || null;
+    if (group) gid = group.id;
+    let created = 0, removedGroup = 0;
+    if (!on || !models.length) {
+      if (group) {
+        const i = groups.indexOf(group);
+        if (i >= 0) groups.splice(i, 1);
+        removedGroup = 1;
+        group = null;
+        gid = "";
       }
+    } else {
+      if (!group) {
+        let base = "ir-compress", n = 0, candidate = base;
+        while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
+        let name = "IR 压缩模型", k = 2;
+        while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
+        group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: "magpie-intelligent-routing/IRCompact", affinity: "turn", rules: [] };
+        groups.push(group);
+        gid = candidate;
+        created = 1;
+      }
+      group.hidden = false;
+      group.disabled = false;
+      group.note = COMPRESS_MARK;
+      group.members = models.slice();
+      group.match = [];
+      group.placed = models.slice();
+      group.routing = "magpie-intelligent-routing/IRCompact";
+      group.affinity = group.affinity || "turn";
+      if (!Array.isArray(group.rules)) group.rules = [];
+      group.rules = group.rules.filter((r) => !(r && r.compact === true));
     }
-    st.compressRules = sigs;
-    // 记住写过的模型：签名表万一丢了，取消时还能按模型集合认出插件自己的规则。
-    if (req.enabled === true && models.length) st.compressModels = models;
-    await mutateState((s) => { s.compressRules = sigs; if (req.enabled === true && models.length) s.compressModels = models; });
-    if (removed || added) {
+    const nextText = JSON.stringify(before, null, 2) + "\n";
+    const changed = nextText !== beforeText;
+    // 组没变但状态变了（例如组已存在、这次只是把开关打开），也必须重算
+    // routing.mjs / data.js，否则中间件还会拿着旧的 enabled/group。
+    const nextOn = on && models.length > 0;
+    const nextGid = nextOn ? gid : "";
+    const stateChanged = st.compressOn !== nextOn || String(st.compressGroup || "") !== nextGid ||
+      JSON.stringify(cleanCompressRefs(st.compressModels)) !== JSON.stringify(models);
+    await mutateState((s) => {
+      s.compressOn = on;
+      s.compressModels = models;
+      s.compressGroup = on && models.length ? gid : "";
+      s.compressRules = [];
+    });
+    if (changed) {
       await mkdir(join(DIR, "backups"), { recursive: true });
       await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
-      await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
+      await writeAtomic(file, nextText);
       clearFileCache();
     }
-    await updateJob("compress", { phase: "done", token, added, removed, expected: prev.length, error: "" });
-    if (added || removed) await run("manual", { forceSave: true });
+    if (changed || stateChanged) await run("manual", { forceSave: true });
+    await updateJob("compress", { phase: "done", token, added: created, removed: removedRules + removedGroup, count: models.length, on: on && models.length > 0, error: "" });
   } catch (err) {
     await updateJob("compress", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
   } finally { compressBusy = false; }

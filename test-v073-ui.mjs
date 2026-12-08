@@ -22,9 +22,9 @@ assert.ok(app.includes("m.tokens / per"));
 assert.ok(app.includes('data-metric="perUnit"]'));
 assert.ok(app.includes("cellNum(perUnitControl(r) || null"));
 
-assert.ok(app.includes("d?.routingData?.modelInfo"));
+assert.ok(app.includes("state.data?.routingData?.modelInfo"));
 assert.equal(app.includes("x.m.ttft"), false);
-assert.ok(app.includes('Math.round(tps) + " token/s"'), "压缩列表必须显示 token/s");
+assert.ok(app.includes('Math.round(x.tps) + " token/s"'), "压缩列表必须显示 token/s");
 assert.equal(app.includes('"首字 " + Math.round(ttft)'), false);
 assert.ok(app.includes("compress-ident") && app.includes("compress-figures"));
 assert.ok(css.includes(".compress-ident") && css.includes(".compress-figures"));

@@ -50,11 +50,12 @@ want(!data.schemes.some((s) => s.name === "停用的方案"), "disabled scheme a
 want(!("at" in data), "routing data is stable (no at)");
 const { strategies } = await import(pathToFileURL(ROUTING).href);
 want(!!strategies.Smart, "builtin strategy key is Smart");
-// 只有启用的方案是 magpie 路由方式里可见的策略键；内置只暴露 canonical 的
-// Smart。smart / endurance 是兼容旧路由组的别名：即便补上也不进 Object.keys，
-// 不会在选择器里出现第二个 IR/Smart。
+// 只有启用的方案是 magpie 路由方式里可见的策略键；内置还暴露压缩组专用的
+// IRCompact（必须可枚举，magpie 才能注册这个路由方式）。smart / endurance 是
+// 兼容旧路由组的别名：即便补上也不进 Object.keys，不会出现第二个 IR/Smart。
 const enumerable = Object.keys(strategies);
-want(enumerable.length === 3, "three enumerable strategies: " + enumerable.join(","));
+want(enumerable.length === 4, "four enumerable strategies: " + enumerable.join(","));
+want(typeof strategies.IRCompact === "function", "IRCompact strategy callable");
 want(!enumerable.includes("smart") && !enumerable.includes("endurance"), "legacy aliases hidden from Object.keys");
 want(typeof strategies["kimi-fast"] === "function", "kimi-fast strategy callable");
 // 兼容别名若被补上（例如仍有路由组写着 IR/endurance），必须指回同一个 Smart。

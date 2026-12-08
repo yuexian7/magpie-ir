@@ -125,6 +125,11 @@ export function make(DATA) {
     if (rule === "expiringEnduranceLeast") return hasExpiry(x) && finite(x.expireTokens) && x.expireTokens > 0 ? x.expireTokens : null;
     var total = finite(x.totalTokens) ? x.totalTokens : x.left;
     if (rule === "totalEnduranceMost") return finite(total) && total > 0 ? -total : null;
+    // 压缩模型：免费/不限量视为最大续航，有限额度按剩余总量降序，未知垫底。
+    if (rule === "enduranceMost") {
+      if (x.type === "free") return -1e15;
+      return finite(total) && total > 0 ? -total : null;
+    }
     if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
     if (rule === "pricey") return finite(x.price) ? -x.price : x.type === "free" ? 0 : null;
     if (rule === "cheap") return x.type === "free" ? 0 : finite(x.price) ? x.price : null;
@@ -274,27 +279,35 @@ export function make(DATA) {
   }
 
   var strategies = {};
+  function strategyFor(scheme) {
+    var fn = function (pool, seats) { return order(scheme, pool, seats, null, false, null); };
+    fn.displayName = scheme.name;
+    fn.strategyName = scheme.name;
+    fn.label = scheme.name;
+    fn.title = scheme.name;
+    // 预览用：seq/steps 是稳定完整排列；rules 列出每条规则的全部候选。
+    // rules[i] = { index, candidates:[modelIndex...], remaining:[...], selected:[...] }。
+    // candidates 是全部适用模型；remaining 是尚未被更早规则选中的模型。
+    fn.explain = function (pool, seats) {
+      var why = {}, ruleReports = [], i;
+      var seq = order(scheme, pool, seats, why, true, ruleReports);
+      var steps = [];
+      for (i = 0; i < seq.length; i++) steps.push(why[seq[i]] == null ? -1 : why[seq[i]]);
+      return { seq: seq, steps: steps, rules: ruleReports };
+    };
+    return fn;
+  }
   for (var s = 0; s < schemes.length; s++) {
     var sc = schemes[s];
     if (!sc || !sc.enabled || !sc.slug) continue;
-    strategies[sc.slug] = (function (scheme) {
-      var fn = function (pool, seats) { return order(scheme, pool, seats, null, false, null); };
-      fn.displayName = scheme.name;
-      fn.strategyName = scheme.name;
-      fn.label = scheme.name;
-      fn.title = scheme.name;
-      // 预览用：seq/steps 是稳定完整排列；rules 列出每条规则的全部候选。
-      // rules[i] = { index, candidates:[modelIndex...], remaining:[...], selected:[...] }。
-      // candidates 是全部适用模型；remaining 是尚未被更早规则选中的模型。
-      fn.explain = function (pool, seats) {
-        var why = {}, ruleReports = [], i;
-        var seq = order(scheme, pool, seats, why, true, ruleReports);
-        var steps = [];
-        for (i = 0; i < seq.length; i++) steps.push(why[seq[i]] == null ? -1 : why[seq[i]]);
-        return { seq: seq, steps: steps, rules: ruleReports };
-      };
-      return fn;
-    })(sc);
+    strategies[sc.slug] = strategyFor(sc);
+  }
+  // 插件自用的压缩策略：不在方案列表里出现，但路由组的 routing 可以直接指向它。
+  // 只按续航排序，免费/不限量优先；上游异常仍由 order 的避让表压到最后。
+  if (!strategies.IRCompact) {
+    // 必须是可枚举属性：magpie 通过枚举 strategies 注册路由方式；
+    // 非枚举的话组里的 magpie-intelligent-routing/IRCompact 会找不到。
+    strategies.IRCompact = strategyFor({ slug: "IRCompact", name: "压缩续航优先", enabled: true, steps: [{ billing: "any", account: "any", filter: "any", sort: "enduranceMost" }] });
   }
   return strategies;
 }
