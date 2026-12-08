@@ -107,6 +107,8 @@
 
 ### 请求链路
 
+- magpie 给 DSH 的 `DshCompactModel` 是 magpie 自己的显式覆盖，发生在中间件之后；它非空时仍优先，插件不会改它。
+
 - `routing.mjs` 是 magpie 的网关中间件，新增 `onRequest(body, ctx)`；magpie 在选路前调用，允许返回改写后的 body（不是 `hooks.mjs` 的异步 hook，后者改模型会被回滚）。
 - `lib/compact-route.mjs` 复刻 magpie `compacting.go` 的识别：系统提示词前缀、最后一条用户消息的文本段、`compaction_trigger`、`/responses/compact`。只认 2048 字节内的开头，避免普通对话引用提示词时误改。
 - 原请求是 `group/<id>` 且该组有 `compact:true` 规则 → 不接管；是插件自己的压缩组 → 不接管；其它情况才改到 `group/ir-compress`。
