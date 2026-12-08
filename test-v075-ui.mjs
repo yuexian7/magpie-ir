@@ -14,8 +14,8 @@ const host = readFileSync("host.js", "utf8");
 const endurance = readFileSync("lib/endurance.mjs", "utf8");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-assert.equal(pkg.version, "0.8.0");
-assert.ok(host.includes('const VERSION = "0.8.0";'));
+assert.equal(pkg.version, "0.8.1");
+assert.ok(host.includes('const VERSION = "0.8.1";'));
 
 // ---------- 1. 勾选清单：从宿主保存值加载，不再从路由组规则预勾选 ----------
 const begin = app.indexOf("  function compressChoices()");
@@ -83,7 +83,7 @@ assert.ok(app.includes('renderSettings(k)'), "开关重画后焦点回到原开�
 
 // ---------- 4. 指纹：账号 pin + 可选账号 ----------
 const fpStart = app.slice(app.indexOf("  async function fpStart()"), app.indexOf("  function fpCancel()", app.indexOf("  async function fpStart()")));
-assert.ok(fpStart.includes("fpState.account"));
+assert.ok(fpStart.includes("fpState.effectiveAccount"));
 assert.ok(fpStart.includes("account: String(row.account || \"\")"), "指纹必须把选中的账号传给宿主");
 assert.equal(fpStart.includes('account: ""'), false);
 assert.ok(app.includes('id="fpAccount"'));

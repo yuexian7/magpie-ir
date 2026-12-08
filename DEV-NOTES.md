@@ -245,10 +245,18 @@
 - **能力指数**：页面写 abilityScores；宿主的 syncAbilityScores 在刷新时按依赖分同比同步并重新挑依赖，routingKey 包含该映射。
 - **额度方向**：quotaFlips 以 providerId|accountId|quotaId 持久化，200/200 这类等额比例标 ratioAmbiguous；菜单恢复默认上方提供反算。
 - **保留本地配置**：隐藏供应商/账号只停止实时读取；旧估算按活跃条目更新 TTL，不整份覆盖；账号选择不做自动写回。
-- **重发改道**：lib/upstream-retry.mjs 绑定请求签名 + 路由组；仅在重复请求体 + 上游错误/无工具调用关键词 + 5 分钟窗口时改写到另一候选；全部失败则交回 magpie。
+- **重发改道（0.8.1 撤回）**：0.8.0 的匹配键不隔离会话，而且状态在请求 runtime 池内并非全局共享，不能提供自动恢复。现保留兼容空操作接口，即使旧配置开启也不会改写请求；r15 尚未完成。
 - **指纹**：lib/fp-run.mjs 有界并发/重试/取消幂等；宿主不再丢弃样本事件；preflight 取消按 cancelled 收尾。
 - **图片**：hooks 先 JPEG 标准化后去重，开关独立；normalize 失败 fail-open，不改字节。
 - **测试**：旧断言按新语义调整；新增 v080-quota/routing/ability/fp-core/image-normalize/retry-route/integration。
+
+## 0.8.1 安全回收与验证
+
+- 撤回按文本匹配重发的自动改道，保留旧导出兼容；旧 retryRoute 配置不能重新启用。
+- 指纹临时账号回退不再覆盖期望账号，账号恢复后选回；切换目标取消旧运行。
+- JPEG 标准化开关不受图片去重父级关闭样式影响；删除未验证的 4:2:0 宣称。
+- 全量 42 个 test-*.mjs 文件通过；语法检查与 git diff --check 通过。
+- 自动 agent 重发与真实 Magpie GUI 尚未验证，不能宣称16项全部完成。
 
 ## 发布记录
 

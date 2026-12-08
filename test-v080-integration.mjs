@@ -48,23 +48,18 @@ async function waitFor(fn, name, ms = 8000) {
 }
 await waitFor(() => existsSync(join(WORK, "routing.mjs")), "routing generated");
 const source = () => readFileSync(join(WORK, "routing.mjs"), "utf8");
-await waitFor(() => source().includes("createRetryRouter"), "retry router wired");
-assert.ok(source().includes('"enabled":true'), "重发改道默认开启");
-
+assert.ok(source().includes("enabled: false"), "不安全的重发推断始终停用");
 const generated = await import(pathToFileURL(join(WORK, "routing.mjs")).href + "?v=" + Date.now());
 const body = () => ({ model: "group/g", messages: [{ role: "user", content: "同一条请求" }] });
 const first = body(), firstCtx = { state: {} };
-assert.equal(generated.onRequest(first, firstCtx), undefined, "首发不改模型");
-// 上游用 400 + error 包装报错：guard 命中，并且记录到重发改道器。
+assert.equal(generated.onRequest(first, firstCtx), undefined);
 generated.onProvider(first, { state: firstCtx.state, provider: { id: "p", model: "p/m" }, account: { ref: "a" } });
 generated.onResponse({ error: { message: "模型不可见" } }, firstCtx);
-const resent = body(), retryCtx = { state: {} };
-const out = generated.onRequest(resent, retryCtx);
-assert.ok(out, "agent 原样重发时被改写");
-assert.notEqual(out.model, "group/g", "不再走到原路由组");
-assert.equal(retryCtx.state.irRerouteAsked, "group/g");
-const restored = generated.onEvent({ message: { model: out.model } }, retryCtx);
-assert.equal(restored.message.model, "group/g", "回复里仍显示 agent 原本问的组");
+for (const session of ["a", "b"]) {
+  const resent = body(), retryCtx = { session, state: {} };
+  assert.equal(generated.onRequest(resent, retryCtx), undefined, "重复文本不推断为重试");
+  assert.equal(resent.model, "group/g");
+}
 
 // 新消息不算重发，不改模型。
 const fresh = { model: "group/g", messages: [{ role: "user", content: "另一条消息" }] };

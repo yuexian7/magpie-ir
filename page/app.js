@@ -3050,6 +3050,7 @@
     providerId: store.get("fp.provider", ""),
     modelId: store.get("fp.model", ""),
     account: store.get("fp.account", ""),
+    effectiveAccount: store.get("fp.account", ""),
     rounds: Number(store.get("fp.rounds", 1)) || 1,
     open: null,
     loading: false,
@@ -3138,7 +3139,7 @@
     const apiModel = model.apiId || model.id;
     // 有账号选择时按选中的账号测；宿主会把它换成 magpie 的账号 pin，
     // 请求只走这个账号，不路由也不切换。
-    const row = rows.find((r) => String(r.account || "") === String(fpState.account || ""));
+    const row = rows.find((r) => String(r.account || "") === String(fpState.effectiveAccount || ""));
     if (!row) { toast("这个账号已经不在可选列表里，请重新选择供应商和账号"); renderFingerprint(); return; }
     const ok = await confirmAction({
       title: "开始指纹测试",
@@ -3226,7 +3227,8 @@
     const accounts = fpAccounts();
     // 只做临时回退，不写回 fp.account：用户保存的账号可能只是暂时停用，
     // 恢复后要重新选中它，不能被一次渲染悄悄改成第一个账号。
-    if (accounts.length && !accounts.some((a) => a.account === fpState.account)) fpState.account = accounts[0].account;
+    fpState.effectiveAccount = accounts.some((a) => a.account === fpState.account)
+      ? fpState.account : (accounts[0]?.account || "");
     const job = state.jobs?.fingerprint || {};
     const bankJob = state.jobs?.fpbank || {};
     const bankBusy = bankJob.phase === "running";
@@ -3235,7 +3237,7 @@
     const providerOptions = fpProviders().map((p) => '<option value="' + esc(p.id) + '"' + (p.id === fpState.providerId ? " selected" : "") + '>' + esc(p.name) + '</option>').join("");
     const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
     const accountField = accounts.length > 1
-      ? '<label class="fp-field">账号<select id="fpAccount" title="测试会钉死在这个账号上">' + accounts.map((a) => '<option value="' + esc(a.account) + '"' + (a.account === fpState.account ? " selected" : "") + '>' + esc(a.label) + '</option>').join("") + '</select></label>'
+      ? '<label class="fp-field">账号<select id="fpAccount" title="测试会钉死在这个账号上">' + accounts.map((a) => '<option value="' + esc(a.account) + '"' + (a.account === fpState.effectiveAccount ? " selected" : "") + '>' + esc(a.label) + '</option>').join("") + '</select></label>'
       : "";
     const jobModel = job.modelId ? rows.flatMap((r) => r.models || []).find((m) => m.id === job.modelId) : null;
     const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
@@ -3339,6 +3341,7 @@
   $("#fingerprint").addEventListener("change", (e) => {
     const prov = e.target.closest("#fpProvider");
     if (prov) {
+      if (state.jobs?.fingerprint?.phase === "running") fpCancel();
       fpState.providerId = prov.value;
       fpState.modelId = fpModels()[0]?.id || "";
       fpState.account = fpAccounts()[0]?.account || "";
@@ -3347,9 +3350,9 @@
       return;
     }
     const model = e.target.closest("#fpModel");
-    if (model) { fpState.modelId = model.value; store.set("fp.model", model.value); renderFingerprint(); return; }
+    if (model) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.modelId = model.value; store.set("fp.model", model.value); renderFingerprint(); return; }
     const account = e.target.closest("#fpAccount");
-    if (account) { fpState.account = account.value; store.set("fp.account", fpState.account); renderFingerprint(); return; }
+    if (account) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.account = account.value; store.set("fp.account", fpState.account); renderFingerprint(); return; }
     const rounds = e.target.closest("#fpRounds");
     if (rounds) { fpState.rounds = Number(rounds.value) || 1; store.set("fp.rounds", fpState.rounds); }
   });
@@ -3539,15 +3542,14 @@
       '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于错误包装，和上一张卡的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的避让。400/403/404/422 是硬拒绝：出现一次就避让 15 分钟，下次请求不再先撞同一个模型。</p>'+
       '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<div class="set-row"><div class="lbl"><b>重发时自动换模型</b><span>agent 把同一条请求原样重发时，改到同路由组没报错的模型</span></div><button class="switch'+(st.retryRoute!==false?" on":"")+'" type="button" role="switch" aria-checked="'+(st.retryRoute!==false?"true":"false")+'" data-set="retryRoute" aria-label="重发时自动换模型"></button></div>'+
-      '<p class="setting-note">原理：magpie 的 <code>onResponse</code> 在候选循环结束后才拿到最终回复，无法让已经结束的本次请求改道；400 会把上游原文直接交给 agent，agent 通常会把同一条请求原样再发一遍。中间件的 <code>onRequest</code> 能改写模型，插件就在这一刻把它改到同组另一个没报错的模型（只认路由组请求、同一请求体、5 分钟窗口）。普通新消息不换模型，组里全部候选都报过错的就交回 magpie 自己的候选循环。路由组策略本身也会把异常模型排到队尾，两层一起生效。</p></div></section>'+
+      '<p class="setting-note"><b>自动重发尚不可用</b>：0.8.0 的文本匹配重发方案已安全停用；即使保留旧开关，也不会改写模型。当前仅检测异常并记录避让，不承诺自动重发或当次改道。公开中间件缺少可信会话标识和流结束回调，不能安全推断另一条同文本请求是重试。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按续航从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
       '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复发送"></button></div>'+
-      '<div class="set-group-body'+(imgOn?"":" is-off")+'"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
+      '<div class="set-group-body"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
       '<div class="set-row"><div class="lbl"><b>JPEG 标准化</b><span>发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改</span></div><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
       '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></section>';
     // 重画完成后把滚动位置放回去。下一帧只在「确实被布局夹回 0」时补一次：

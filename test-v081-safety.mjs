@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const app = readFileSync("page/app.js", "utf8");
+const host = readFileSync("host.js", "utf8");
+assert.ok(!app.includes('data-set="retryRoute"'), "不能呈现失效的自动重发开关");
+assert.ok(host.includes("enabled: false"));
+// 执行页面实际的选择回退语句，不改用户保存的账号。
+const begin = app.indexOf("    fpState.effectiveAccount = accounts.some");
+const end = app.indexOf(";", begin);
+assert.ok(begin >= 0 && end > begin);
+const reconcile = new Function("fpState", "accounts", app.slice(begin, end + 1));
+const fpState = { account: "saved", effectiveAccount: "saved" };
+reconcile(fpState, [{ account: "other" }]);
+assert.equal(fpState.account, "saved");
+assert.equal(fpState.effectiveAccount, "other");
+reconcile(fpState, [{ account: "saved" }, { account: "other" }]);
+assert.equal(fpState.effectiveAccount, "saved", "恢复账号后自动选回原账号");
+assert.ok(app.includes('if (state.jobs?.fingerprint?.phase === "running") fpCancel();'));
+assert.ok(!app.split("\n").some(line => line.includes("set-group-body") && line.includes("imgOn?")), "JPEG 控件不受去重开关父级禁用影响");
+console.log("v0.8.1 safety UI contracts ok");

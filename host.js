@@ -57,7 +57,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -232,7 +232,8 @@ import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
 import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
 const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
 const RETRY = createRetryRouter({
-  enabled: !!(DATA.retry && DATA.retry.enabled),
+  // 0.8.0 的请求文本匹配不隔离会话；安全停用，不再自动改写普通请求。
+  enabled: false,
   windowMs: DATA.retry && DATA.retry.windowMs,
   pools: DATA.pools, avoid: DATA.avoid,
 });
@@ -864,7 +865,7 @@ async function refresh(options, reason, readOpts = {}) {
       messageStatuses: Array.isArray(stored.settings?.messageStatuses) ? stored.settings.messageStatuses.map(num).filter((x) => x != null) : undefined,
     }, avoid, modelInfo, [...new Set(aliases)], compact, {
       // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
-      enabled: stored.settings?.retryRoute !== false,
+      enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
     });
   } catch (err) {
