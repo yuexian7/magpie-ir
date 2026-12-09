@@ -14,10 +14,10 @@
       <header class="topbar" id="topbar">
         <div class="logo" title="IR" aria-label="IR"><svg viewBox="0 0 64 64" width="17" height="17" aria-hidden="true" fill="none"><g stroke="currentColor" stroke-width="5" stroke-linecap="round"><path d="M20 32h12"/><path d="M32 32c6 0 6-14 12-14"/><path d="M32 32h12"/><path d="M32 32c6 0 6 14 12 14"/></g><circle cx="20" cy="32" r="6" fill="currentColor"/><circle cx="44" cy="18" r="4.5" fill="currentColor" opacity=".5"/><circle cx="44" cy="46" r="4.5" fill="currentColor" opacity=".5"/><circle cx="46" cy="32" r="5.5" fill="currentColor"/></svg></div>
         <div class="tabs" id="tabs" role="tablist" aria-label="页面">
-          <button class="tab on" data-go="endurance" role="tab" type="button">续航估算</button>
+          <button class="tab on" data-go="endurance" role="tab" type="button">可用量估算</button>
           <button class="tab" data-go="rules" role="tab" type="button">路由规则</button>
           <button class="tab" data-go="groups" role="tab" type="button">路由组</button>
-          <button class="tab" data-go="fingerprint" role="tab" type="button">模型指纹</button>
+          <button class="tab" data-go="fingerprint" role="tab" type="button">模型识别</button>
           <button class="tab" data-go="settings" role="tab" type="button">设置</button>
           <span class="tab-ink" id="ink"></span>
         </div>
@@ -31,18 +31,18 @@
 
       <div class="content">
         <section class="page on" id="page-endurance" role="tabpanel">
-          <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="续航估算，可横向滚动查看全部列">
-            <div class="endurance-grid" role="table" aria-label="账号额度与模型续航">
+          <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="可用量估算，可横向滚动查看全部列">
+            <div class="endurance-grid" role="table" aria-label="账号额度与模型可用量">
               <div class="row thead" role="row">
                 <span class="h h-name" role="columnheader" aria-label="供应商(账号/模型)">供应商<span class="h-sub">(账号/模型)</span></span>
-                <span class="h h-balance h-num" role="columnheader" aria-label="账号剩余" title="供应商行显示账号剩余额度，模型行显示估算可用的 token">账号剩余<span class="h-sub">模型续航 · token</span></span>
+                <span class="h h-balance h-num" role="columnheader" aria-label="账号剩余" title="供应商行显示账号剩余额度，模型行显示估算可用的 token">账号剩余<span class="h-sub">模型可用量 · token</span></span>
                 <span class="h-group group-billing" aria-hidden="true">计费与额度</span>
                 <span class="h-group group-sample" aria-hidden="true">样本用量</span>
                 <span class="h h-expiry group-start" role="columnheader" title="最快过期或重置的额度及时间。账号行是额度，模型行是估算 token">最快过期</span>
-                <span class="h h-num h-perunit group-start" role="columnheader" title="1 额度约耗多少 token，按缓存读 99%、输入输出 1:1 归一化后便于横向比较。带 * 的是手动指定或折算的估算值">1 额度约耗 token</span>
-                <span class="h h-num h-ability group-start" role="columnheader" title="模型库能力指数；点按可填写 0–100 的人工值，模型库更新时按依赖比例同步">能力指数</span>
+                <span class="h h-num h-perunit group-start" role="columnheader" title="1 额度约合多少 token，按缓存读 99%、输入输出 1:1 统一换算后便于横向比较。带 * 的是手动指定或换算的估算值">1 额度约合 token</span>
+                <span class="h h-num h-ability group-start" role="columnheader" title="模型库能力评分；点按可填写 0–100 的人工值，模型库更新时按参照比例同步">能力评分</span>
                 <span class="h group-start" role="columnheader">计费方式</span>
-                <span class="h" role="columnheader" title="模型按通用、限时或专属额度估算续航">适用额度</span>
+                <span class="h" role="columnheader" title="模型按通用、限时或专属额度估算可用量">适用额度</span>
                 <span class="h h-num" role="columnheader">模型倍率</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的 token；下方是缓存命中率">消耗 token</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的额度">消耗额度</span>

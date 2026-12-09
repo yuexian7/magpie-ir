@@ -14,8 +14,8 @@ const host = readFileSync("host.js", "utf8");
 const endurance = readFileSync("lib/endurance.mjs", "utf8");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-assert.equal(pkg.version, "0.9.0");
-assert.ok(host.includes('const VERSION = "0.9.0";'));
+assert.equal(pkg.version, "0.9.1");
+assert.ok(host.includes('const VERSION = "0.9.1";'));
 
 // ---------- 1. 勾选清单：从宿主保存值加载，不再从路由组规则预勾选 ----------
 const begin = app.indexOf("  function compressChoices()");
@@ -47,7 +47,7 @@ assert.equal(h.compressDirty(), false);
 state.compressModels = ["p/m1-api", "q/m2"];
 assert.equal(h.compressDirty(), true);
 assert.ok(h.compressSummaryText().includes("未保存"));
-assert.ok(h.compressSummaryText().includes("按续航从多到少尝试"));
+assert.ok(h.compressSummaryText().includes("按可用量从多到少尝试"));
 state.compressModels = ["p/m1-api"];
 state.settings.compressOn = false;
 assert.equal(h.compressDirty(), true, "开关变化也是未保存");
@@ -70,7 +70,7 @@ assert.equal(app.includes("prefillCompressFromRules"), false, "不再从路由�
 assert.equal(app.includes("compressPrefill"), false);
 assert.ok(app.includes("d.compressSaved"));
 assert.ok(app.includes("compressLoaded"));
-assert.ok(app.includes("按续航从多到少依次尝试"));
+assert.ok(app.includes("按可用量从多到少依次尝试"));
 
 // ---------- 3. 滚动位置与旧提示 ----------
 assert.ok(app.includes("const scrollTop = pageEl ? pageEl.scrollTop : 0;"));
@@ -88,7 +88,7 @@ assert.ok(fpStart.includes("account: String(row.account || \"\")"), "指纹必�
 assert.equal(fpStart.includes('account: ""'), false);
 assert.ok(app.includes('id="fpAccount"'));
 assert.ok(app.includes("const accountField = accounts.length > 1"));
-assert.ok(app.includes("请求钉死在这个账号上"));
+assert.ok(app.includes("请求固定在这个账号上"));
 const worker = readFileSync("lib/fp-service.mjs", "utf8");
 const transport = readFileSync("page/fp-launch.js", "utf8");
 assert.ok(host.includes("managePageFingerprint"), "宿主只派发常驻 worker");

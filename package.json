@@ -1,6 +1,6 @@
 {
   "name": "magpie-intelligent-routing",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "IR：magpie 的额度续航估算、智能路由与模型指纹工具，全部设置在插件页面里。",
   "type": "module",
   "main": "host.js",

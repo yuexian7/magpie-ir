@@ -42,8 +42,12 @@ try {
   assert.ok(data);
   const cn = data.rows.find((r) => r.providerId === "qoder-cn-plugin");
   const legacy = data.rows.find((r) => r.providerId === "qoder-plugin");
-  assert.equal(cn.providerName, "QwenWork");
-  assert.equal(legacy.providerName, "QwenWork");
+  // 显示名一律由 magpie 自己的数据推导：旧插件 ID 去掉 -plugin 后缀后
+  // 找不到对应的新 ID，就用 providers.json 里的名字，都拿不到才用 ID 本身。
+  // 绝不再按 ID 写死映射（以前 qoder-plugin 被硬编码成 QwenWork）。
+  assert.equal(cn.providerName, "qoder-cn-plugin");
+  assert.equal(legacy.providerName, "qoder-plugin");
+  assert.equal(cn.providerName.includes("QwenWork"), false, "显示名不能是写死的旧供应商名");
   assert.equal(cn.account, "acct");
   const qf = cn.models.find((m) => m.id === "qfmodel");
   assert.ok(qf.tokens > 0, "usage tokens must reach the legacy account row");

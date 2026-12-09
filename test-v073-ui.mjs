@@ -57,7 +57,7 @@ assert.ok(cancelBody.includes("delete next.fingerprint"), "取消要立即移除
 assert.equal(cancelBody.includes("fpState.cancelling = true"), false, "取消不能等宿主回音");
 assert.ok(fpStart.indexOf('markPending("fingerprint", token)') < fpStart.indexOf("await flushSave(false)"));
 assert.ok(fpStart.indexOf("renderFingerprint()") < fpStart.indexOf("await flushSave(false)"));
-assert.ok(app.includes("普通测试不会联网更新参考库"));
+assert.ok(app.includes("普通测试不会联网更新"));
 assert.ok(app.includes("最多 1 MB，超出自动删除最早记录"));
 
 assert.equal(app.includes("imageRewrite"), false);

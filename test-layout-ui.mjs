@@ -19,10 +19,10 @@ for (const [name, text] of [["index.html", html], ["app.js", app], ["app.css", c
 }
 
 // ---------- 1. 表头两列占满两行，并与表体共用同一条竖向分界线 ----------
-assert.ok(html.includes('class="h h-num h-perunit group-start"'), "1 额度约耗 token 表头缺少专属类");
-assert.ok(html.includes('class="h h-num h-ability group-start"'), "能力指数表头缺少专属类");
-assert.ok(css.includes(".thead .h-perunit { grid-column: 4; grid-row: 1 / span 2 !important; }"), "1 额度约耗 token 表头必须纵向占满两行");
-assert.ok(css.includes(".thead .h-ability { grid-column: 5; grid-row: 1 / span 2 !important; }"), "能力指数表头必须纵向占满两行");
+assert.ok(html.includes('class="h h-num h-perunit group-start"'), "1 额度约合 token 表头缺少专属类");
+assert.ok(html.includes('class="h h-num h-ability group-start"'), "能力评分表头缺少专属类");
+assert.ok(css.includes(".thead .h-perunit { grid-column: 4; grid-row: 1 / span 2 !important; }"), "1 额度约合 token 表头必须纵向占满两行");
+assert.ok(css.includes(".thead .h-ability { grid-column: 5; grid-row: 1 / span 2 !important; }"), "能力评分表头必须纵向占满两行");
 assert.ok(css.includes(".row > :nth-child(4), .row > :nth-child(5) { box-shadow: inset 1px 0 0 var(--line-2); }"), "表体第 4、5 列要有与表头同位的分界线");
 assert.ok(css.includes(".thead .h-perunit") && css.includes(".thead .h-ability"), "表头两列不能落回第二行");
 
@@ -34,15 +34,15 @@ assert.ok(/\.menu \.it \{[^}]*white-space: nowrap/.test(css), "额度选项菜�
 
 // ---------- 3. 预览：所有规则与最终顺序统一六列 ----------
 const head = app.slice(app.indexOf("const headFor = () =>"), app.indexOf("const stageNames"));
-assert.ok(head.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约耗 token</th><th>最快过期</th><th>模型能力</th>"), "预览表头必须正好六列");
+assert.ok(head.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>模型能力</th>"), "预览表头必须正好六列");
 assert.equal(app.includes("规则指标"), false, "规则指标列已由模型能力列取代");
-assert.equal(app.includes("<th>1额度约耗</th>"), false);
+assert.equal(app.includes("<th>1额度约合</th>"), false);
 assert.ok(app.includes('<col class="rp-i">'), "序号列必须用 colgroup 固定成窄列");
 assert.ok(css.includes(".rp-table col.rp-i { width: 3%; }"), "序号列宽度必须固定");
 assert.ok(app.includes("class=\"rp-ability\">") && app.includes("+ability.toFixed(1)"), "模型能力列只显示数字");
 assert.equal(app.includes("function previewMetric"), false, "预览不再需要规则指标列");
 assert.ok(app.includes("class=\"rp-speed\"> ' + Math.round(model.info.tps) + 'tok/s"), "有速度时在模型名旁标 tok/s");
-assert.ok(app.includes("preview.fallback.length") && app.includes("rp-final"), "必须同时给出兜底顺序与最终顺序");
+assert.ok(app.includes("preview.fallback.length") && app.includes("rp-final"), "必须同时给出剩余顺序与最终顺序");
 assert.ok(app.includes("preview.stages?.[rule.index]") && app.includes("rp-stage"), "每条规则要显示逐阶段候选");
 assert.ok(css.includes(".rp-speed") && css.includes(".rp-ability"), "速度与能力列要有样式");
 assert.ok(css.includes(".rp-pn, .rp-acct, .rp-model { display: block; }"), "供应商/账户/模型必须分行，不能粘连");

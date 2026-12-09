@@ -9,7 +9,7 @@ function eq(name, got, want) { const same = JSON.stringify(got) === JSON.stringi
 
 const head = html.slice(html.indexOf('<div class="row thead"'), html.indexOf('<div class="tbody"'));
 const headers = [...head.matchAll(/role="columnheader"[^>]*>([^<]*)/g)].map((m) => m[1].trim());
-eq("续航表恰好十列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约耗 token", "能力指数", "计费方式", "适用额度", "模型倍率", "消耗 token", "消耗额度"]);
+eq("可用量表恰好十列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约合 token", "能力评分", "计费方式", "适用额度", "模型倍率", "消耗 token", "消耗额度"]);
 eq("账号 / 模型副标题保留", /账号\s*\/\s*模型/.test(head), true);
 eq("计费与额度分组跨三列", /group-billing[^>]*>计费与额度/.test(head) && css.includes(".group-billing { grid-column: 6 / span 3; }"), true);
 eq("样本用量分组跨两列", /group-sample[^>]*>样本用量/.test(head) && css.includes(".group-sample { grid-column: 9 / span 2; }"), true);
@@ -59,7 +59,7 @@ ok("选择后仍可修改且无恢复自动", app.includes("function perUnitCont
 ok("手动/共享/折算值带不可点击星号", app.includes('class="manual-star"') && app.includes('role="note"') && app.includes('["manual", "shared", "inferred"]') && app.includes("manualSourceTitle"));
 ok("样本不足选择器文案", app.includes("请选择近似值") && app.includes("样本不足时后台按默认近似档（3 万 token / 额度）计算"));
 ok("免费模型立即显示绿色小标", app.includes('m.type === "free" ? \'<span class="free-tag"') && app.includes("免费模型不消耗额度") && /const pick = \(t\)[\s\S]*?wrap\.innerHTML = r\.models\.map/.test(app));
-ok("未知续航占位文案精确", app.includes("∞（无限多）"));
+ok("未知可用量占位文案精确", app.includes("∞（无限多）"));
 ok("未知到期占位文案精确", app.includes('class="expiry-empty">无</span>'));
 ok("未知倍率显示无", app.includes("function rateCell(m)") && app.includes('<span class="mono dim">无</span>') && app.includes('m.rateSource === "library"'));
 ok("到期事件不再重复供应商原文", app.includes('class="expiry-event"') && app.includes('class="expiry-amount"') && app.includes('class="expiry-time ' ) && !app.includes('expiry-raw'));
@@ -70,7 +70,7 @@ ok("预览使用轻量 previewGroups", app.includes("state.data?.previewGroups")
 ok("预览只列启用且未隐藏组", app.includes("g.hidden !== true && g.enabled !== false"));
 ok("预览打开时不自动选组", app.includes("previewState.group = null") && app.includes("选择一个路由组"));
 ok("点击组后才本地计算", app.includes("computeGroupPreview(previewGroupContext(raw), s)"));
-ok("预览按规则分段且不重复模型", app.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约耗 token</th><th>最快过期</th><th>模型能力</th>") && !app.includes("规则指标") && app.includes(' 条规则</h4>') && app.includes("兜底顺序") && app.includes("最终顺序 · 逐模型模拟"));
+ok("预览按规则分段且不重复模型", app.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>模型能力</th>") && !app.includes("规则指标") && app.includes(' 条规则</h4>') && app.includes("剩余顺序") && app.includes("最终顺序 · 逐模型模拟"));
 ok("预览说明按规则顺序", app.includes("每条规则按该规则的排序列出所有尚未被更早规则选中的模型"));
 ok("预览说明供应商级运行时限制", app.includes("不能在供应商内指定具体模型"));
 ok("预览不再重复列出总顺序与规则", !app.includes("所有模型都会保留在完整顺序中") && app.includes("该规则没有新增模型"));
@@ -83,10 +83,10 @@ ok("模型库进度不伪造百分比", app.includes("已接收 ") && app.includ
 ok("异常默认100 token", app.includes("st.upstreamLimit||100") && app.includes("upstreamGuard"));
 ok("窄屏44px点击区", css.includes("min-height: 44px"));
 
-// 供应商那排填的「1 额度约耗 Tokens」是倍率 1 的基线，模型按 基线 / 倍率 显示。
-ok("模型值按供应商基线折算", app.includes("function shownPerUnit(r, m)") && app.includes("base / m.rate") && app.includes("perUnitSource"));
+// 供应商那排填的「1 额度约合 Tokens」是倍率 1 的基准，模型按 基准 / 倍率 显示。
+ok("模型值按供应商基准换算", app.includes("function shownPerUnit(r, m)") && app.includes("base / m.rate") && app.includes("perUnitSource"));
 ok("预览缺额度数据用未知而不是∞", /function previewQuotaCell[\s\S]{0,500}?UNESTIMABLE_ENDURANCE/.test(app) && !app.includes("UNKNOWN_ENDURANCE"));
-ok("折算说明写清基线与倍率", app.includes("按供应商基线 ") && app.includes("折算"));
+ok("换算说明写清基准与倍率", app.includes("按供应商基准 ") && app.includes("换算"));
 ok("改了基线立刻重算过期 token", /const tokens = finite\(m\.expiringLeft\) && per > 0 \? m\.expiringLeft \* per/.test(app));
 ok("模型倍率有出处说明", app.includes("供应商没提供倍率，按模型库的缓存读取价推算"));
 // 设置页：开关关掉时不假装这些设置还能改。

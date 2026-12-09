@@ -57,7 +57,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.0";
+const VERSION = "0.9.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -317,12 +317,21 @@ function enrichProviderMetadata(rows, pluginProviders) {
 // providers.json 里启用的内置/API key 供应商不一定有 plugin-providers.json
 // 条目（例如 zhipu/google/deepseek/opencode-zen）。补一份最小元数据后，
 // collect 就不会把它们整行丢掉；价格/能力仍由模型库在后面补。
-const LEGACY_PROVIDER_DISPLAY = Object.freeze({
-  // 这两个旧插件 ID 实际承载的是 QwenWork 登录。只改显示名，不改配置键，
-  // 否则已有用量、计费覆盖和路由组会全部失配。
-  "qoder-cn-plugin": "qwenwork",
-  "qoder-plugin": "qwenwork",
-});
+// 显示名一律从 magpie 自己的数据推导，绝不按 ID 写死映射：旧插件 ID 会随
+// 版本改名，写死只会在已经关闭的旧供应商上一直显示一个错名字。
+// 由 magpie 数据推导供应商显示名：先查当前 ID，再去掉 -plugin 后缀查新 ID，
+// 都没有才返回 null（交给调用方用 providers.json 里的名字兜底）。
+function providerDisplayName(pid, pluginProviders) {
+  const list = Array.isArray(pluginProviders) ? pluginProviders : [];
+  const exact = list.find((p) => String(p?.id) === pid);
+  if (exact?.name) return exact.name;
+  const base = String(pid).replace(/-plugin$/, "");
+  if (base !== pid) {
+    const modern = list.find((p) => String(p?.id) === base);
+    if (modern?.name) return modern.name;
+  }
+  return null;
+}
 function syntheticAccountId(pid, quota, creditsDaily, ix) {
   const weight = new Map();
   const add = (id, n) => { const v = String(id || ""); if (v) weight.set(v, (weight.get(v) || 0) + n); };
@@ -352,6 +361,10 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
     if (p.noModels === true) continue;
     const pid = String(p?.id || "");
     if (!pid || byId.has(pid)) continue;
+    // 旧插件 ID（xxx-plugin）如果对应的新 ID 已经存在于 magpie 的
+    // plugin-providers，说明它是重复条目：新 ID 那一行才是权威（有真实
+    // 账号和完整模型清单）。跳过它，界面上才不会多出一条同名的旧供应商。
+    if (/-plugin$/.test(pid) && byId.has(pid.replace(/-plugin$/, ""))) continue;
     const models = [];
     for (const raw of p.models || []) {
       const id = String(raw || "");
@@ -364,9 +377,9 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
       models.push(m);
     }
     if (!models.length) continue;
-    const canonical = byId.get(LEGACY_PROVIDER_DISPLAY[pid]);
+    const name = providerDisplayName(pid, pluginProviders) || p.name || pid;
     const accountId = syntheticAccountId(pid, quota, creditsDaily, ix);
-    const pp = { id: pid, name: p.name || canonical?.name || pid, accounts: [{ accountId, key: accountId }], models };
+    const pp = { id: pid, name, accounts: [{ accountId, key: accountId }], models };
     pluginProviders.push(pp);
     byId.set(pid, pp);
     added.push(pid);
@@ -916,6 +929,9 @@ async function refresh(options, reason, readOpts = {}) {
       on: typeof st.compressOn === "boolean" ? st.compressOn : (Array.isArray(st.compressModels) && st.compressModels.length > 0),
       models: normalizeCompressRefs(st.compressModels, data.rows),
       group: publicGroups.some((g) => g.id === st.compressGroup && Array.isArray(g.members) && g.members.length > 0),
+      // 已经失效的模型（供应商关掉、模型改名）单独报给页面，
+      // 页面会明确告诉用户，而不是让它们在组里悄悄留着。
+      deadModels: deadCompressRefs(st.compressModels, data.rows),
     },
     routingData,
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
@@ -1427,12 +1443,16 @@ async function manageBridge(options, epoch = null) {
 let fpServiceLaunch = null;
 async function manageFingerprint(options, run, hostEpoch, hostSignal) {
   const request = options?.irFingerprint, token = num(request?.token) || 0;
-  if (!token || hostSignal.aborted || hostEpoch !== activeHostEpoch || fpServiceLaunch) return;
+  const cancelOf = num(options?.irFingerprintCancel?.of) || 0;
+  // 取消是用户唯一能按的刹车，不能被正在跑的启动任务挡住：否则要等下一个
+  // 轮询才被看到，界面上看起来就是「按了取消完全没有反应」。
+  if (!token || hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
+  if (fpServiceLaunch && cancelOf !== token) return;
   const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
   if (request.transport !== "page" || request.intent !== "sample-v1") {
     const st = await loadState();
     if (token > (num(st.lastFingerprint) || 0) && current()) {
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "旧版测试请求已停用，请重新点「开始测试」" }, hostEpoch);
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "旧的测试请求已停用，请重新点「开始测试」" }, hostEpoch);
       await markFingerprintDone(token, hostEpoch);
     }
     return;
@@ -1447,7 +1467,7 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal) {
       if (!previous || previous.token !== job.token || previous.phase !== job.phase || previous.beat !== job.beat) await updateJob("fingerprint", job, hostEpoch);
       if (["done", "error", "cancelled"].includes(job.phase)) await markFingerprintDone(token, hostEpoch);
     } catch {
-      if (current()) await updateJob("fingerprint", { phase: "error", token, stage: "", error: "本机指纹工作进程启动失败，请确认 Node 可用后重测" }, hostEpoch);
+      if (current()) await updateJob("fingerprint", { phase: "error", token, stage: "", error: "本机的识别进程没能启动，请确认装好了 Node 再重新测试" }, hostEpoch);
     } finally { if (fpServiceLaunch === task) fpServiceLaunch = null; }
   })();
   fpServiceLaunch = task;
@@ -1473,13 +1493,13 @@ async function manageFpBank(options, run) {
   }
   if (token <= last) {
     if (job.token === token && job.phase === "running") {
-      await updateJob("fpbank", { phase: "error", token, stage: "", error: "更新被宿主重启打断，状态未知；再点一次「更新参考库」即可。" });
+      await updateJob("fpbank", { phase: "error", token, stage: "", error: "更新被插件后台重启打断，状态未知；再点一次「更新参考数据」即可。" });
     }
     return;
   }
   const tries = (num(st.fpBankTries?.token) === token ? num(st.fpBankTries.n) : 0) + 1;
   if (tries > FP_BANK_TRIES) {
-    await consume({ phase: "error", stage: "", tries, error: "连续 " + (tries - 1) + " 次被中断或失败，先停在这里；稍后再点一次「更新参考库」。" });
+    await consume({ phase: "error", stage: "", tries, error: "连续 " + (tries - 1) + " 次被中断或失败，先停在这里；稍后再点一次「更新参考数据」。" });
     return;
   }
   await mutateState((s) => { s.fpBankTries = { token, n: tries, at: Date.now() }; });
@@ -1542,6 +1562,49 @@ function cleanCompressRefs(values) {
   }
   return out;
 }
+// 有些保存过的模型已经不存在了：供应商被关掉、模型改名，或者这个型号从来没
+// 上架过。页面上看不到它们，也就点不掉，它们会一直留在压缩组里。
+// 这里按当前真实模型清单把这类失效引用挑出来。
+// rows 形如 { providerId, models: [{ id, apiId }] }。
+function deadCompressRefs(values, rows) {
+  const live = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    for (const m of row.models || []) {
+      const pid = String(row.providerId || "");
+      if (!pid) continue;
+      live.add(pid + "/" + String(m.apiId || m.id));
+      live.add(pid + "/" + String(m.id));
+    }
+  }
+  if (!live.size) return [];              // 清单还没读出来：这次不动，别误删
+  const out = [];
+  for (const ref of cleanCompressRefs(values)) {
+    if (!live.has(ref)) out.push(ref);
+  }
+  return out;
+}
+// 直接从 magpie 的 plugin-providers.json 读当前还在的模型，格式与 rows 一样。
+// 保存压缩模型时用它剔除已经失效的引用——那些模型页面根本渲染不出来，
+// 用户没法取消勾选，只能由宿主在这里清掉。
+async function liveCompressRows(cfg) {
+  let list;
+  try { list = (await readJSONFile(join(cfg, "plugin-providers.json"))) || []; }
+  catch { return []; }
+  if (!Array.isArray(list)) list = list.providers || [];
+  const rows = [];
+  for (const p of list) {
+    const pid = String(p?.id || "");
+    if (!pid) continue;
+    const models = [];
+    for (const m of p.models || []) {
+      const id = String(m?.id || "");
+      if (!id) continue;
+      models.push({ id, apiId: String(m?.apiId || id) });
+    }
+    if (models.length) rows.push({ providerId: pid, models });
+  }
+  return rows;
+}
 // 页面加载时把旧状态（账号键）换成 provider/model；apiId 优先，页面才能勾上。
 function normalizeCompressRefs(values, rows) {
   const map = new Map();
@@ -1558,25 +1621,66 @@ function normalizeCompressRefs(values, rows) {
   }
   return out;
 }
+// 把本次压缩保存的结果落到 groups 上：先清空组里的旧成员，再写入本次勾选的
+// 模型，这样被删掉的模型不会因为新老列表对不上而留在组里。
+function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
+  const old = groups.find((g) => g && g.id === prevGid) || prevGroup;
+  let gid = prevGid, created = 0, removedGroup = 0;
+  if (!on || !models.length) {
+    if (old) {
+      const i = groups.indexOf(old);
+      if (i >= 0) groups.splice(i, 1);
+      removedGroup = 1;
+    }
+    return { gid: "", created, removedGroup };
+  }
+  let group = old;
+  if (!group) {
+    let base = "ir-compress", n = 0, candidate = base;
+    while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
+    let name = "IR 压缩模型", k = 2;
+    while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
+    group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: "magpie-intelligent-routing/IRCompact", affinity: "turn", rules: [] };
+    groups.push(group);
+    created = 1;
+  }
+  group.hidden = false;
+  group.disabled = false;
+  group.note = COMPRESS_MARK;
+  // 先清空旧成员，再填入本次的模型。
+  group.members = [];
+  group.placed = [];
+  group.match = [];
+  group.routing = "magpie-intelligent-routing/IRCompact";
+  group.affinity = group.affinity || "turn";
+  if (!Array.isArray(group.rules)) group.rules = [];
+  group.rules = group.rules.filter((r) => !(r && r.compact === true));
+  group.members = models.slice();
+  group.placed = models.slice();
+  gid = group.id;
+  return { gid, created, removedGroup };
+}
 async function manageCompressRule(options, run) {
   const req = options && options.irCompressRule;
   const token = num(req && req.token) || 0;
   if (!token) return;
   const st = await loadState();
+  // 保存 token 要等 providers.json 真的写成功之后再记：页面保存会触发 magpie
+  // 重启宿主，若在动手前就记成「已处理」，新宿主会直接跳过，删掉的模型就会
+  // 继续留在压缩组里。
   if (token <= (num(st.lastCompressToken) || 0)) return;
   if (compressBusy) return;
-  st.lastCompressToken = token;
-  await mutateState((s) => { s.lastCompressToken = token; });
   compressBusy = true;
   await updateJob("compress", { phase: "running", token, error: "" });
   try {
     const file = join(options.configDir, "providers.json");
-    const beforeText = await readFile(file, "utf8");
-    const before = JSON.parse(beforeText);
-    if (!Array.isArray(before.groups)) before.groups = [];
-    const groups = before.groups;
     const on = req.enabled === true;
     const models = cleanCompressRefs(req.models);
+    // 把已经失效的引用清掉：供应商关掉或模型改名之后，页面上再也看不到这些
+    // 模型，用户没法取消勾选，只能在这里剔除，否则它们会永远留在压缩组里。
+    const liveRows = await liveCompressRows(options.configDir);
+    const dead = deadCompressRefs(models, liveRows);
+    const keptModels = dead.length ? models.filter((m) => !dead.includes(m)) : models;
     const prevSigs = new Set(Array.isArray(st.compressRules) ? st.compressRules.map(String) : []);
     const prevModels = new Set(cleanCompressRefs(st.compressModels));
     // 只删插件自己写过的组级 compact 规则：签名表优先；签名表丢了但还记着
@@ -1591,73 +1695,57 @@ async function manageCompressRule(options, run) {
       }
       return false;
     };
-    let removedRules = 0;
-    for (const g of groups) {
-      if (!g || !Array.isArray(g.rules)) continue;
-      const keep = [];
-      for (const r of g.rules) {
-        if (oursRule(g, r)) { removedRules++; continue; }
-        keep.push(r);
+    const dropOursRules = (groups) => {
+      let n = 0;
+      for (const g of groups) {
+        if (!g || !Array.isArray(g.rules)) continue;
+        const count = g.rules.length;
+        const keep = g.rules.filter((r) => !oursRule(g, r));
+        if (keep.length !== count) { g.rules = keep; n += count - keep.length; }
       }
-      if (keep.length !== g.rules.length) g.rules = keep;
-    }
-    // 找插件自己的组：状态里的 id，或带标记的组；都没有才新建。
-    let gid = String(st.compressGroup || "");
-    let group = groups.find((g) => g && g.id === gid) || groups.find((g) => g && g.note === COMPRESS_MARK) || null;
-    if (group) gid = group.id;
-    let created = 0, removedGroup = 0;
-    if (!on || !models.length) {
-      if (group) {
-        const i = groups.indexOf(group);
-        if (i >= 0) groups.splice(i, 1);
-        removedGroup = 1;
-        group = null;
-        gid = "";
-      }
-    } else {
-      if (!group) {
-        let base = "ir-compress", n = 0, candidate = base;
-        while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
-        let name = "IR 压缩模型", k = 2;
-        while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
-        group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: "magpie-intelligent-routing/IRCompact", affinity: "turn", rules: [] };
-        groups.push(group);
-        gid = candidate;
-        created = 1;
-      }
-      group.hidden = false;
-      group.disabled = false;
-      group.note = COMPRESS_MARK;
-      group.members = models.slice();
-      group.match = [];
-      group.placed = models.slice();
-      group.routing = "magpie-intelligent-routing/IRCompact";
-      group.affinity = group.affinity || "turn";
-      if (!Array.isArray(group.rules)) group.rules = [];
-      group.rules = group.rules.filter((r) => !(r && r.compact === true));
-    }
-    const nextText = JSON.stringify(before, null, 2) + "\n";
-    const changed = nextText !== beforeText;
+      return n;
+    };
+    const findOurGroup = (groups) =>
+      groups.find((g) => g && g.id === String(st.compressGroup || "")) ||
+      groups.find((g) => g && g.note === COMPRESS_MARK) || null;
+    // 写之前重读一次：magpie 自己也会写 providers.json，直接覆盖会把别人的
+    // 改动冲掉，压缩组又退回旧成员。在最新内容上重算，再落笔。
+    const freshText = await readFile(file, "utf8");
+    const fresh = JSON.parse(freshText);
+    if (!Array.isArray(fresh.groups)) fresh.groups = [];
+    const freshBefore = JSON.stringify(fresh, null, 2) + "\n";
+    const freshGroup = findOurGroup(fresh.groups);
+    let removedRules = dropOursRules(fresh.groups);
+    const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), freshGroup, on, keptModels);
+    const nextText = JSON.stringify(fresh, null, 2) + "\n";
+    const changed = nextText !== freshBefore;
     // 组没变但状态变了（例如组已存在、这次只是把开关打开），也必须重算
     // routing.mjs / data.js，否则中间件还会拿着旧的 enabled/group。
-    const nextOn = on && models.length > 0;
-    const nextGid = nextOn ? gid : "";
+    const nextOn = on && keptModels.length > 0;
+    const nextGid = nextOn ? result.gid : "";
     const stateChanged = st.compressOn !== nextOn || String(st.compressGroup || "") !== nextGid ||
-      JSON.stringify(cleanCompressRefs(st.compressModels)) !== JSON.stringify(models);
-    await mutateState((s) => {
-      s.compressOn = on;
-      s.compressModels = models;
-      s.compressGroup = on && models.length ? gid : "";
-      s.compressRules = [];
-    });
+      JSON.stringify(cleanCompressRefs(st.compressModels)) !== JSON.stringify(keptModels);
+    // 先把新成员写进 providers.json，写成功之后才推进状态和保存 token。
+    // 顺序反过来的话，状态会先说「已经保存好」，而文件其实还没写进去；
+    // 中途失败时宿主重启就会跳过这一轮，被删掉的模型继续留在组里。
     if (changed) {
       await mkdir(join(DIR, "backups"), { recursive: true });
-      await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
+      await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), freshBefore, "utf8");
       await writeAtomic(file, nextText);
       clearFileCache();
     }
+    await mutateState((s) => {
+      s.compressOn = on;
+      s.compressModels = keptModels;
+      s.compressGroup = on && keptModels.length ? result.gid : "";
+      s.compressRules = [];
+      // 保存 token 要等 providers.json 真的写成功之后再记：页面保存会触发
+      // magpie 重启宿主，若在动手前就记成「已处理」，新宿主会直接跳过，
+      // 删掉的模型就会继续留在压缩组里。
+      if ((num(s.lastCompressToken) || 0) < token) s.lastCompressToken = token;
+    });
     if (changed || stateChanged) await run("manual", { forceSave: true });
-    await updateJob("compress", { phase: "done", token, added: created, removed: removedRules + removedGroup, count: models.length, on: on && models.length > 0, error: "" });
+    await updateJob("compress", { phase: "done", token, added: result.created, removed: removedRules + result.removedGroup, count: keptModels.length, on: on && keptModels.length > 0, error: "", dropped: dead });
   } catch (err) {
     await updateJob("compress", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
   } finally { compressBusy = false; }
