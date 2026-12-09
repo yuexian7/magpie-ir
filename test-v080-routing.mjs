@@ -11,7 +11,7 @@ const strategy = (pools, steps) => make({
 assert.equal(BILLING.freeAndFreePlan.name, "免费+免费套餐");
 assert.equal(BILLING.freePlanAndPlan.name, "免费套餐+订阅套餐");
 for (const key of ["expiring", "expiring24h", "expiring3d", "expiring7d"]) assert.match(FILTER[key].name, /包括免费/);
-assert.equal(BUILTIN.steps.length, 8);
+assert.equal(BUILTIN.steps.length, 5);
 
 // 规则 1：组合计费只匹配它列出的两种 type。
 {

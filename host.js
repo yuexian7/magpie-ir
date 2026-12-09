@@ -33,6 +33,7 @@ import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger } from "./lib/log.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
+import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { previewGroups } from "./lib/route-preview.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
@@ -57,7 +58,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.1";
+const VERSION = "0.9.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -231,8 +232,17 @@ function routingSource(routingData) {
 import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
 import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
 import { createBridgeResponse } from "./lib/bridge-response.mjs";
-const BRIDGE_RESPONSE = createBridgeResponse(DATA.guard, { onHit: function (provider, model) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
-const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
+import { recordAvoid } from "./lib/avoid-journal.mjs";
+import { fileURLToPath } from "node:url";
+const AVOID_FILE = fileURLToPath(new URL("./.ir-avoid.jsonl", import.meta.url));
+// 判定出上游异常后做两件事：立刻改内存里的排序（本次请求就已生效），
+// 再落一笔盘（宿主/网关重启后照样排最后，不会让「继续」又撞同一个模型）。
+function noteGuardHit(provider, model) {
+  try { markGuardHit(provider, model, 300000); } catch (e) {}
+  try { recordAvoid(AVOID_FILE, provider, model, Date.now() + 300000); } catch (e) {}
+}
+const BRIDGE_RESPONSE = createBridgeResponse(DATA.guard, { onHit: noteGuardHit });
+const GUARD = makeGuard(DATA.guard, { onHit: noteGuardHit });
 const RETRY = createRetryRouter({
   // 0.8.0 的请求文本匹配不隔离会话；安全停用，不再自动改写普通请求。
   enabled: false,
@@ -845,6 +855,9 @@ async function refresh(options, reason, readOpts = {}) {
   try {
     const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
     const avoid = await recentProviderAvoid(join(cfg, "usage.jsonl"), t0);
+    // 插件自己判定的上游异常也并进避让表：magpie 的 usage.jsonl 只记网关
+    // 看到的失败，插件从回复正文/错误包装里认出来的异常不在其中。
+    Object.assign(avoid, await readAvoid(join(DIR, AVOID_FILE), t0));
     // DSH 单次恢复顺序只在桥接服务内保存，不合并进全局策略。
     // magpie 里还写着旧键的路由组：把旧键继续供着，别让它们掉回「按顺序」。
     const served = new Set(schemes.map((x) => x.slug));

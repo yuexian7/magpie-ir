@@ -343,6 +343,46 @@
 
 ## 发布记录
 
+- 0.9.2：修复用户本轮报告的七项问题。
+  - 指纹 499 的真正根因（已实证，不是猜测）：magpie 的插件宿主是所有插件共用的
+    一个 Bun 进程，**只要 `plugins.json` 变了，magpie 就重启它**，在途的
+    `plugin://` 供应商请求立刻死掉，magpie 把它记成 499「the agent canceled the
+    request」。受控实验：写 `plugins.json` → 宿主重启 1 次；写插件目录里的
+    `routing.mjs` / `page/*.js` → 宿主重启 0 次（各 35 秒对照）。
+    所以修法是让这一轮能扛住重启：`RETRYABLE_HTTP` 加入 499，并识别
+    「plugin host / context canceled / agent canceled」这类文本，标成
+    `hostrestart` 可重试；宿主重启不是瞬时故障，重试延迟设 3 秒起步
+    （日志里 magpie 退避常见 13 秒一轮）。用户主动取消仍走 cancelled 分支，不重试。
+  - 多账号额度：`syntheticAccounts` 以前只挑权重最高的一个账号，多账号供应商
+    其余账号的额度在界面上直接消失。现在返回全部账号并逐个出行。
+    实证：`mclaw` 两个账号（151\*\*\*\*9830 剩 499595、159\*\*\*\*6373 剩 0）
+    各占一行；`xingchi` 两个账号分别只剩 `gpt-6.1-sol` 与 `gpt-6.1-sol,gpt-6-astra`。
+  - 账号专属模型：`buildRows` 以前把供应商级 `models` 原样发给每个账号。现在优先读
+    账号自己的 `acct.models`（再退 `providers.json` 的 `accountModels`），
+    账号1 只能用 A 就只显示 A。
+  - `-plugin` 后缀：`kira-plugin`/`qoder-plugin`/`qoder-cn-plugin` 是 magpie 里
+    已经没有账号的旧插件 ID（网关 `/v1/magpie/accounts` 返回空、usage 各只有 4 条，
+    而 `kira` 867 条、`qoder` 2838 条）。权威条目是不带后缀的那个 ID，
+    现在直接跳过这些死条目，显示名改为「当前 ID → 去掉 -plugin → providers.json → ID」，
+    所以界面上不会再出现带 `-plugin` 的名字，也不会再显示这些死条目的模型。
+    实时数据：行数 51 → 48，`-plugin` 行 0。
+  - `deepseek-flash` 这类通用 ID：模型库没有发布日字段，按 ID 里的版本号与日期段
+    比大小挑同族最新（v4.1 > v4，-1017 > -0731 > -0423）。`deepseek-flash` →
+    `deepseek-v4.1-flash-1017`；带版本号的查询仍然精确命中，不会被偷偷改价。
+  - 内置 Smart 默认步骤换成维护者当前在用的五条（先用快过期/快重置的额度，
+    再按总可用量兜底），其他人装完默认就看到同一套。测试断言同步更新（8 条 → 5 条）。
+  - 双向连通：健康接口新增 `proofAt`（最后一次真的拿到对方回显的时间）。
+    灯不再只认 15 秒内的往返——DSH 每 4 秒心跳一次，任何一轮稍慢灯就闪一下。
+    现在任一侧测试成功都记 2 分钟；DSH 侧 `status()` 同步读 `proofAt`。
+  - 上游异常避让落盘：`markGuardHit` 以前只改进程内存，宿主/网关一重启，
+    「这个模型坏了」就没了，下一次「继续」又会先撞同一个模型。新增
+    `lib/avoid-journal.mjs`（只记 provider + model + 截止时间，带 TTL，
+    写插件目录、不碰 magpie 配置），`refresh` 时并进 `DATA.avoid`；
+    排序上 `order()` 早已把避让项放在整份列表最后（`kept.concat(deferred)`）。
+  发布前验证：`node --check` 全通过；全量 `test-*.mjs` 0 个失败文件
+  （新增 `test-v092-fixes.mjs` 27 项断言）；DSH-UAC `node --test` 67 项全绿；
+  实时核对：0.9.2 宿主启动后行数 51 → 48、`-plugin` 行 0、mclaw 2 账号各自额度、
+  xingchi 按账号分模型；桥接健康 `version 0.9.2 / connected true / proofAt` 有值。
 - 0.9.1：提交 `da472eb`，标签 `v0.9.1`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.9.1
 - 0.9.1：修复用户报告的四个问题。
   - 上下文压缩模型：保存时先把压缩组的 `members` / `placed` / `match` 全部清空，

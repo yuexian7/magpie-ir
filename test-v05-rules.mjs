@@ -5,16 +5,14 @@ function ok(name,v){if(v)pass++;else{fail++;console.log("FAIL",name);}}
 function eq(name,g,w){const same=JSON.stringify(g)===JSON.stringify(w);if(same)pass++;else{fail++;console.log("FAIL",name,"got",JSON.stringify(g),"want",JSON.stringify(w));}}
 const builtin=defaultSchemes()[0];
 eq("内置固定名称",builtin.name,"Smart");
-eq("内置八条",builtin.steps.length,8);
+// 默认步骤跟随维护者当前在用的那套：先用快过期/快重置的额度，再按总续航兜底。
+eq("内置五条",builtin.steps.length,5);
 eq("内置优先级",builtin.steps.map(s=>[s.billing,s.account,s.filter,s.sort]),[
- ["free","any","any","smartest"],
- ["freePlan","any","expiring24h","soonest"],
- ["plan","any","expiring24h","soonest"],
- ["freePlan","any","expiring7d","soonest"],
- ["plan","any","expiring3d","expiringEnduranceMost"],
- ["freePlan","any","any","totalEnduranceMost"],
- ["plan","any","any","totalEnduranceMost"],
- ["paid","any","any","durable"]
+ ["any","dropWeak","expiring24h","soonest"],
+ ["freePlanAndPlan","dropWeak","expiring3d","expiringEnduranceMost"],
+ ["freePlanAndPlan","any","expiring24h","soonest"],
+ ["freePlanAndPlan","any","expiring7d","expiringEnduranceMost"],
+ ["any","any","any","totalEnduranceMost"]
 ]);
 eq("内置名称不可被语言或草稿改写",normalizeSchemes([{...BUILTIN,name:"Smart IR"}])[0].name,"Smart");
 eq("四列规则",RULE_COLUMNS.map(c=>c.key),["billing","account","filter","sort"]);
