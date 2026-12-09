@@ -343,6 +343,7 @@
 
 ## 发布记录
 
+- 0.9.1：提交 `da472eb`，标签 `v0.9.1`，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.9.1
 - 0.9.1：修复用户报告的四个问题。
   - 上下文压缩模型：保存时先把压缩组的 `members` / `placed` / `match` 全部清空，
     再写本次勾选的模型；被删掉的模型不再残留。同时剔除已经失效的引用
