@@ -14,8 +14,10 @@ const host = readFileSync("host.js", "utf8");
 const endurance = readFileSync("lib/endurance.mjs", "utf8");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-assert.equal(pkg.version, "0.9.1");
-assert.ok(host.includes('const VERSION = "0.9.1";'));
+// 不把具体版本号写进测试：每次发版都要改一遍是噪音，还可能漏改。
+// 真正要守的是「package.json 与 host.js 两处必须一致」。
+assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+assert.ok(host.includes('const VERSION = "' + pkg.version + '";'), "host.js 的 VERSION 必须与 package.json 一致");
 
 // ---------- 1. 勾选清单：从宿主保存值加载，不再从路由组规则预勾选 ----------
 const begin = app.indexOf("  function compressChoices()");
