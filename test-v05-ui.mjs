@@ -70,7 +70,7 @@ ok("预览使用轻量 previewGroups", app.includes("state.data?.previewGroups")
 ok("预览只列启用且未隐藏组", app.includes("g.hidden !== true && g.enabled !== false"));
 ok("预览打开时不自动选组", app.includes("previewState.group = null") && app.includes("选择一个路由组"));
 ok("点击组后才本地计算", app.includes("computeGroupPreview(previewGroupContext(raw), s)"));
-ok("预览按规则分段且不重复模型", app.includes("<th>#</th><th>供应商 / 模型</th><th>账号额度</th><th>1额度约耗</th><th>最快过期</th>") && app.includes("规则指标") && app.includes('" 条规则</h4>') && app.includes("兜底顺序"));
+ok("预览按规则分段且不重复模型", app.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约耗 token</th><th>最快过期</th><th>模型能力</th>") && !app.includes("规则指标") && app.includes(' 条规则</h4>') && app.includes("兜底顺序") && app.includes("最终顺序 · 逐模型模拟"));
 ok("预览说明按规则顺序", app.includes("每条规则按该规则的排序列出所有尚未被更早规则选中的模型"));
 ok("预览说明供应商级运行时限制", app.includes("不能在供应商内指定具体模型"));
 ok("预览不再重复列出总顺序与规则", !app.includes("所有模型都会保留在完整顺序中") && app.includes("该规则没有新增模型"));

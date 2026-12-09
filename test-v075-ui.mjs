@@ -14,8 +14,8 @@ const host = readFileSync("host.js", "utf8");
 const endurance = readFileSync("lib/endurance.mjs", "utf8");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-assert.equal(pkg.version, "0.8.1");
-assert.ok(host.includes('const VERSION = "0.8.1";'));
+assert.equal(pkg.version, "0.9.0");
+assert.ok(host.includes('const VERSION = "0.9.0";'));
 
 // ---------- 1. 勾选清单：从宿主保存值加载，不再从路由组规则预勾选 ----------
 const begin = app.indexOf("  function compressChoices()");
@@ -89,10 +89,14 @@ assert.equal(fpStart.includes('account: ""'), false);
 assert.ok(app.includes('id="fpAccount"'));
 assert.ok(app.includes("const accountField = accounts.length > 1"));
 assert.ok(app.includes("请求钉死在这个账号上"));
-assert.ok(host.includes("preflightFingerprint"));
-assert.ok(host.includes("accountPin: pin"));
-assert.ok(host.includes("requirePin: true"));
-assert.ok(host.includes("fingerprint target pinned"));
+const worker = readFileSync("lib/fp-service.mjs", "utf8");
+const transport = readFileSync("page/fp-launch.js", "utf8");
+assert.ok(host.includes("managePageFingerprint"), "宿主只派发常驻 worker");
+assert.ok(worker.includes("preflightFingerprint"));
+assert.ok(worker.includes("accountPin:pinned.pin"));
+assert.ok(worker.includes("requirePin:true"));
+assert.ok(transport.includes("intent: 'sample-v1'"));
+assert.equal(/location[.]assign|fetch[(]|WebSocket/.test(transport), false, "静态页不发送网络或导航");
 
 // ---------- 5. 启用目录：providers.json 监视 + 纯用量供应商 ----------
 assert.ok(host.includes("PROVIDERS_POLL_MS"));

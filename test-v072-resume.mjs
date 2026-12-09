@@ -243,101 +243,43 @@ const SRC = dirname(fileURLToPath(import.meta.url));
     }),
   };
 
-  const T1 = 7_000_000_101;
-  // 上一次宿主跑到一半被杀：一条已完成，两条还在飞。
-  const halfRun = {
-    v: 1, token: T1, providerId: "p", modelId: "m", modelName: "M", account: "",
-    phase: "running", error: "", startedAt: T1, updatedAt: T1,
-    owner: { id: "dead-host", pid: 1, at: T1 - 60_000 },
-    rounds: [{
-      index: 1,
-      challenges: [
-        { prompt: "第 1 题", expected_count: 2 },
-        { prompt: "第 2 题", expected_count: 2 },
-        { prompt: "第 3 题", expected_count: 2 },
-      ],
-      analysis: null,
-      samples: [
-        { state: "done", text: "答案是 42 和 7。", error: "", numbers: 2, ms: 120, tries: 1, firstByteMs: 30, expected_count: 2 },
-        { state: "running", text: "", error: "", numbers: 0, ms: 0, tries: 1, firstByteMs: null, expected_count: 2 },
-        { state: "queued", text: "", error: "", numbers: 0, ms: 0, tries: 0, firstByteMs: null, expected_count: 2 },
-      ],
-    }],
-  };
-  writeFileSync(join(WORK, ".ir-fp-run.json"), JSON.stringify(halfRun));
-
-  let options = {
-    disableModelLibrary: true,
-    manualPollMs: 20,
-    quotaPollMs: 60000,
-    irRefreshAt: 0,
-    fingerprintGateway: gateway,
-    irFingerprint: { token: T1, providerId: "p", modelId: "m", modelName: "M", rounds: 1 },
-    fpTestDetector: detector,
-    schemes: [{ id: "builtin-endurance", name: "Smart", builtin: true, enabled: true, steps: [] }],
-    settings: { upstreamGuard: true },
-  };
-  function publish() {
-    const tmp = join(CFG, "plugins.tmp");
-    // 测试注入的参考库只留在进程里：plugins.json 只装得下 JSON，
-    // 把它写进去等于把 analyze 函数丢掉，测出来的就不是真的库了。
-    const { fpTestDetector, ...plain } = options;
-    writeFileSync(tmp, JSON.stringify({ plugins: [{ spec: WORK, options: plain }] }));
-    const dest = join(CFG, "plugins.json");
-    for (let i = 0; ; i++) {
-      try { renameSync(tmp, dest); return; } catch (e) {
-        if (i >= 40 || (e.code !== "EPERM" && e.code !== "EACCES" && e.code !== "EBUSY")) throw e;
-        const until = Date.now() + 25; while (Date.now() < until) {}
-      }
-    }
-  }
+  // Pure fp-run resume coverage remains in section 2. Host now dispatches a
+  // detached worker, and polls its private terminal decision to publish history.
+  const {managePageFingerprint}=await import('./lib/fp-host.mjs');
+  const {seedBank}=await import('./research/fp-test-support.mjs');seedBank(WORK);
+  const originalBank=readFileSync(join(WORK,'.ir-fp-data.bin')).toString('base64');
+  const T1=7_000_000_101;
+  const request={token:T1,transport:'page',intent:'sample-v1',providerId:'p',modelId:'m',modelApiId:'m',modelName:'M',account:'a',rounds:1};
+  let options={disableModelLibrary:true,manualPollMs:20,quotaPollMs:60000,irRefreshAt:0,fingerprintGateway:gateway,irFingerprint:request,
+    schemes:[{id:'builtin-endurance',name:'Smart',builtin:true,enabled:true,steps:[]}],settings:{upstreamGuard:true}};
+  function publish(){writeFileSync(join(CFG,'plugins.json'),JSON.stringify({plugins:[{spec:WORK,options}]}));}
   publish();
-  const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href)).default({ directory: CFG }, options);
-  const jobsOf = () => (readJson(join(WORK, ".ir-jobs.json")) || {});
-  const stateOf = () => readJson(join(WORK, ".ir-state.json")) || {};
-
-  // 3.1 接着跑：只补没拿到的两条，跑完写记录、清运行文件、记 token。
-  const doneJob = await waitFor(() => { const j = jobsOf().fingerprint; return j && j.phase === "done" ? j : null; }, "指纹任务完成");
-  eq("接手后任务写完成", doneJob && doneJob.token, T1);
-  eq("只发了没拿到的那两条", hits, 2);
-  ok("续跑的请求也带账号 pin", pins.length === 2 && pins.every((p) => decodeURIComponent(String(p || "")) === "p/a1"));
-  // job 写成 done 之后才清运行文件、记 token，等这两步也走完再断言。
-  await waitFor(() => (!existsSync(join(WORK, ".ir-fp-run.json")) ? true : null), "运行文件清掉");
-  await waitFor(() => (stateOf().lastFingerprint === T1 ? true : null), "token 记下");
-  ok("运行文件已清掉", !existsSync(join(WORK, ".ir-fp-run.json")));
-  eq("终局才记 token", stateOf().lastFingerprint, T1);
-  const fpScript = readFileSync(join(WORK, "page", "fingerprints.js"), "utf8");
-  ok("记录写进指纹历史", /deepseek-v4\.1-flash/.test(fpScript));
-  ok("记录里有 3 条样本", /"samples":\[/.test(fpScript) && (fpScript.match(/"expected_count":2/g) || []).length >= 3);
-  ok("进度字段写到页面", /"requestsTotal":3/.test(readFileSync(join(WORK, "page", "jobs.js"), "utf8")) || /"requestsTotal":3/.test(JSON.stringify(jobsOf())));
-
-  // 3.2 取消：跑到一半写取消意图，宿主应在下一次轮询里中断并收尾。
-  const T2 = 7_000_000_102;
-  delay = 3000;
-  hits = 0;
-  options = { ...options, irFingerprint: { token: T2, providerId: "p", modelId: "m", modelName: "M", rounds: 1 } };
-  publish();
-  await waitFor(() => (hits >= 3 ? true : null), "取消前的请求发出");
-  options = { ...options, irFingerprintCancel: { token: T2 + 1, of: T2 } };
-  publish();
-  const cancelledJob = await waitFor(() => { const j = jobsOf().fingerprint; return j && j.token === T2 && j.phase === "cancelled" ? j : null; }, "取消收尾", 8000);
-  ok("取消有终局", !!cancelledJob);
-  eq("取消后记 token", stateOf().lastFingerprint, T2);
-  ok("取消后没有留下运行文件", !existsSync(join(WORK, ".ir-fp-run.json")));
-
+  const host=(await import(pathToFileURL(join(WORK,'host.js')).href)).default;
+  const plugin=host({directory:CFG},options);
+  const jobsOf=()=>readJson(join(WORK,'.ir-jobs.json'))||{};
+  const stateOf=()=>readJson(join(WORK,'.ir-state.json'))||{};
+  await waitFor(()=>jobsOf().fingerprint?.phase==='done','detached worker completion');
+  eq('host harvests completed token',jobsOf().fingerprint?.token,T1);
+  eq('one round only',hits,3);ok('worker pins selected account',pins.length===3&&pins.every(p=>decodeURIComponent(p)==='p/a1'));
+  await waitFor(()=>stateOf().lastFingerprint===T1,'terminal cursor');
+  const records=readJson(join(WORK,'.ir-fingerprints.json'))?.records||[];
+  eq('history contains one record',records.length,1);eq('history contains three samples',records[0]?.samples.length,3);
+  ok('worker publishes actual dialogue',readFileSync(join(WORK,'page','fp-progress.js'),'utf8').includes('dialogue'));
+  // Host reload during options.set is not user cancellation. New token still
+  // terminates on explicit cancel, not on disposing the dispatching host.
+  const T2=T1+1;delay=350;const before=hits;
+  options={...options,irFingerprint:{...request,token:T2}};publish();
+  await waitFor(()=>hits>=before+3,'in-flight requests');
+  options={...options,irFingerprintCancel:{token:T2+1,of:T2}};publish();
+  await waitFor(()=>jobsOf().fingerprint?.token===T2&&jobsOf().fingerprint.phase==='cancelled','cancel terminal');
+  await new Promise(r=>setTimeout(r,500));eq('cancel late response stays terminal',jobsOf().fingerprint.phase,'cancelled');
+  eq('cancel does not publish history',(readJson(join(WORK,'.ir-fingerprints.json'))?.records||[]).length,1);
   await plugin.dispose();
-
-  // 3.3 宿主死在收尾前：token 已记、job 还挂 running，重启后要给出明确结论。
-  // 换个宿主实例（不 dispose 就写 state 会跟活宿主互相覆盖），正好等于「重启」。
-  const T3 = 7_000_000_103;
-  writeFileSync(join(WORK, ".ir-jobs.json"), JSON.stringify({ fingerprint: { phase: "running", token: T3, updatedAt: Date.now() } }));
-  writeFileSync(join(WORK, ".ir-state.json"), JSON.stringify({ lastFingerprint: T3 }));
-  options = { ...options, irFingerprint: { token: T3, providerId: "p", modelId: "m", rounds: 1 } };
-  delete options.irFingerprintCancel;
-  publish();
-  const plugin2 = (await import(pathToFileURL(join(WORK, "host.js")).href + "?v=2")).default({ directory: CFG }, options);
-  const reconciled = await waitFor(() => { const j = jobsOf().fingerprint; return j && j.token === T3 && j.phase === "error" ? j : null; }, "旧任务收尾", 6000);
-  ok("半途而废的任务给出结论", !!reconciled && /重启/.test(reconciled.error || ""));
+  const T3=7_000_000_103;
+  options={...options,irFingerprint:{token:T3,providerId:'p',modelId:'m',rounds:1}};delete options.irFingerprintCancel;publish();
+  const plugin2=host({directory:CFG},options);
+  const reconciled=await waitFor(()=>jobsOf().fingerprint?.token===T3&&jobsOf().fingerprint.phase==='error'?jobsOf().fingerprint:null,'legacy intent rejection');
+  ok('legacy path explicitly rejected',/旧版|停用/.test(reconciled?.error||''));eq('legacy request adds no samples',hits,before+3);
   await plugin2.dispose();
 
   // 3.4 参考库更新被连续打断：到次数就停，不再永远「更新中」。
@@ -351,7 +293,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   ok("参考库失败有结论", !!bankJob && /中断|失败/.test(bankJob.error || ""));
   await waitFor(() => (stateOf().lastFpBankToken === T4 ? true : null), "参考库 token 落盘");
   eq("参考库 token 被记下", stateOf().lastFpBankToken, T4);
-  ok("没有真的去下载", !existsSync(join(WORK, ".ir-fp-data.bin")));
+  eq("参考库失败保留原本地缓存", readFileSync(join(WORK, ".ir-fp-data.bin")).toString("base64"), originalBank);
 
   // 3.5 两个上游开关各管各的。
   const routingText = () => readFileSync(join(WORK, "routing.mjs"), "utf8");
@@ -365,6 +307,8 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   publish();
   const onlyMessage = await waitFor(() => { const g = guardOf(); return g && g.enabled === false && g.messageEnabled === true ? g : null; }, "只开错误处理", 6000);
   ok("只开错误处理时正文检测仍关着", !!onlyMessage);
+  await plugin3.dispose();
+  server.closeAllConnections();
   server.close();
 }
 

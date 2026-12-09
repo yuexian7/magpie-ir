@@ -45,6 +45,12 @@ const accounts = {
   assert.equal(prefer.ok, true);
   assert.equal(prefer.pin, "p/a1", "指定的账号能测时优先用它");
 
+  const partialLabel = await preflightFingerprint({ url, providerId: "p", modelApiId: "m1", account: "一" });
+  assert.equal(partialLabel.ok, false, "账号片段不能误钉到另一个账号");
+  accounts.data.push({provider:'p',id:'a3',pin:'p/a3',label:'一号',on:true,models:['p/m1']});
+  const ambiguous = await preflightFingerprint({url,providerId:'p',modelApiId:'m1',account:'一号'});
+  assert.equal(ambiguous.ok,false,"同名启用账号必须明确定位后才能发题");accounts.data.pop();
+
   const moved = await preflightFingerprint({ url, providerId: "p", modelApiId: "m2", account: "一号" });
   assert.equal(moved.ok, false, "指定账号测不了该模型时不能偷偷换号");
   assert.ok(/不能请求 p\/m2/.test(moved.error));

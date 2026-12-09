@@ -1,0 +1,46 @@
+// Shared by offline tests/manual browser fixtures only. No real Magpie account
+// files, no detector downloads, no configurable upstream URLs.
+import {createServer} from 'node:http';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,dirname} from 'node:path';
+import {fileURLToPath} from 'node:url';
+const SRC=dirname(dirname(fileURLToPath(import.meta.url)));
+export const request=(token,extra={})=>({token,transport:'page',intent:'sample-v1',providerId:'p',modelId:'m',modelApiId:'m',modelName:'M',account:'a',rounds:1,...extra});
+export const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+export async function until(label,predicate,ms=10000){const end=Date.now()+ms;while(Date.now()<end){const value=await predicate();if(value)return value;await sleep(25);}throw new Error('Timed out: '+label);}
+export function json(file){try{return JSON.parse(readFileSync(file,'utf8'));}catch(e){if(e.code==='ENOENT'||e instanceof SyntaxError)return null;throw e;}}
+export const history=root=>json(join(root,'.ir-fingerprints.json'))?.records||[];
+// Structurally valid empty bank; the real SDK loads/scores without any download.
+export function seedBank(root){
+  const stamp='2026-01-01T00:00:00Z';
+  const bank=Buffer.from(JSON.stringify({schema:'lmfpd-data-v1',detector_schema:'shared-detector-v2',built_at:stamp,models:[],files:{'shared_detector.bin':{sha256:'fixture',parts:[]}}}));
+  const head=Buffer.from(JSON.stringify({schema:'shared-detector-v2',bank_built_at:stamp,model_ids:[],response_counts:[]}));
+  const detector=Buffer.alloc(Math.ceil((4+head.length)/4)*4);detector.writeUInt32LE(head.length);head.copy(detector,4);
+  const length=Buffer.alloc(4);length.writeUInt32LE(bank.length);writeFileSync(join(root,'.ir-fp-data.bin'),Buffer.concat([length,bank,detector]));
+}
+export function tempRoot(prefix='ir-fp-offline-'){
+  const root=mkdtempSync(join(tmpdir(),prefix));mkdirSync(join(root,'page'));
+  for(const path of ['lib','vendor','package.json'])cpSync(join(SRC,path),join(root,path),{recursive:true});
+  seedBank(root);return root;
+}
+export const readAsset=(root,file,fallback='')=>existsSync(join(root,'page',file))?readFileSync(join(root,'page',file),'utf8'):fallback;
+export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id:'m'}]}],hold=false}={}){
+  const seen={accounts:0,chats:0,aborted:0,pins:[],auth:[],models:[],questions:[]};
+  const pending=new Set();let held=hold;
+  const srv=createServer(async(req,res)=>{
+    const url=new URL(req.url,'http://127.0.0.1');
+    if(req.method==='GET'&&url.pathname==='/v1/magpie/accounts'){
+      seen.accounts++;const data=rows.map((r,i)=>({provider:r.providerId,label:r.account||r.providerId,pin:'fixture-pin-'+i,id:'account-'+i,on:true,models:r.models.map(m=>({id:r.providerId+'/'+(m.apiId||m.id)}))}));
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data}));return;
+    }
+    if(req.method!=='POST'||url.pathname!=='/v1/chat/completions'){res.writeHead(404).end();return;}
+    let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);seen.chats++;seen.pins.push(req.headers['x-magpie-account']);seen.auth.push(req.headers.authorization);seen.models.push(body.model);seen.questions.push(body.messages.at(-1)?.content);
+    const send=()=>{pending.delete(send);if(res.destroyed)return;const values=Array.from({length:310},(_,i)=>String(1+(i*7+12)%355)).join(', ');
+      res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({model:body.model,choices:[{delta:{content:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');};
+    res.on('close',()=>{pending.delete(send);if(!res.writableEnded)seen.aborted++;});
+    if(held)pending.add(send);else send();
+  });
+  await new Promise((r,j)=>srv.once('error',j).listen(0,'127.0.0.1',r));
+  return {url:'http://127.0.0.1:'+srv.address().port,seen,hold(){held=true;},release(){held=false;for(const send of [...pending])send();},async close(){srv.closeAllConnections();await new Promise(r=>srv.close(r));}};
+}

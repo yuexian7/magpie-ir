@@ -34,7 +34,7 @@ import { makeLogger } from "./lib/log.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { previewGroups } from "./lib/route-preview.mjs";
-import { fileStore, newOwner, readRun } from "./lib/fp-run.mjs";
+
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
@@ -52,12 +52,12 @@ const ESTIMATES = join(DIR, ".ir-estimates.json");
 const FINGERPRINTS = join(DIR, ".ir-fingerprints.json");
 const FINGERPRINTS_JS = join(PAGE, "fingerprints.js");
 const FP_BANK = join(DIR, ".ir-fp-data.bin");
-const FP_RUN = join(DIR, ".ir-fp-run.json");   // 正在跑的指纹测试（宿主重启后接着跑）
+
 const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.8.1";
+const VERSION = "0.9.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -65,7 +65,7 @@ const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（�
 const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
 const PROVIDERS_POLL_MS = 8_000;  // 只 stat providers.json：用户在 magpie 里停用供应商/模型后尽快从页面消失
 const FP_BANK_TRIES = 4;          // 「更新参考库」被宿主重启打断后，最多试几次
-const MANUAL_CANCEL_MS = 150;     // 运行中多久看一眼 plugins.json 里的取消意图
+
 
 const log = makeLogger(LOG_FILE);
 
@@ -225,11 +225,13 @@ function routingSource(routingData) {
   };
   const json = JSON.stringify(round(routingData));
   const guard = routingData.guard || {};
-  // 钩子必须无条件导出：正文关键词检测可以关，但上游 message/error 的
-  // 同请求重路由要在任何配置下都工作。makeGuard 自己按配置分流。
+  // 钩子始终导出，message 与 content 分别按显式开关判断；
+  // 桥接只向已绑定请求附加实际 provider 的终端回执。
   const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
 import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
 import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
+import { createBridgeResponse } from "./lib/bridge-response.mjs";
+const BRIDGE_RESPONSE = createBridgeResponse(DATA.guard, { onHit: function (provider, model) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
 const GUARD = makeGuard(DATA.guard, { onHit: function (provider, model, keyword) { try { markGuardHit(provider, model, 300000); } catch (e) {} } });
 const RETRY = createRetryRouter({
   // 0.8.0 的请求文本匹配不隔离会话；安全停用，不再自动改写普通请求。
@@ -242,6 +244,8 @@ const RETRY = createRetryRouter({
 export function onRequest(body, ctx) {
   try {
     if (!ctx) ctx = {};
+    var bridgeBody = BRIDGE_RESPONSE.onRequest(body, ctx);
+    if (bridgeBody) body = bridgeBody;
     var target = compactTarget(body, ctx, DATA.compact);
     if (target && body && typeof body === "object") {
       var asked = String(body.model || "");
@@ -249,19 +253,26 @@ export function onRequest(body, ctx) {
       try { if (!ctx.state) ctx.state = {}; ctx.state.irCompactAsked = asked; } catch (e) {}
       return body;
     }
-    // 压缩接管优先；其余请求才看「上游异常后 agent 重发同一条」需不需要换模型。
-    return RETRY.onRequest(body, ctx);
+    // 压缩接管优先；旧文本匹配自动改道保留空操作兼容，不可重新启用。
+    return RETRY.onRequest(body, ctx) || bridgeBody;
   } catch (e) {}
 }
-export function onProvider(body, ctx) { return GUARD.onProvider(body, ctx); }
+export function onProvider(body, ctx) {
+  if (ctx && ctx.state && ctx.state.irBridge) return BRIDGE_RESPONSE.onProvider(body, ctx);
+  return GUARD.onProvider(body, ctx);
+}
 export function onEvent(ev, ctx) {
-  var out = GUARD.onEvent(ev, ctx);
+  var out = ctx && ctx.state && ctx.state.irBridge ? BRIDGE_RESPONSE.onEvent(ev, ctx) : GUARD.onEvent(ev, ctx);
   RETRY.onEvent(out || ev, ctx);
   if (ctx && ctx.state && ctx.state.irCompactAsked) return restoreAskedModel(out || ev, ctx);
   if (ctx && ctx.state && ctx.state.irRerouteAsked) return restoreRetryAsked(out || ev, ctx);
   return out;
 }
-export function onResponse(reply, ctx) { var out = GUARD.onResponse(reply, ctx); RETRY.onResponse(out || reply, ctx); return out; }
+export function onResponse(reply, ctx) {
+  var out = ctx && ctx.state && ctx.state.irBridge ? BRIDGE_RESPONSE.onResponse(reply, ctx) : GUARD.onResponse(reply, ctx);
+  RETRY.onResponse(out || reply, ctx);
+  return out;
+}
 export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
 `;
   // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
@@ -821,6 +832,7 @@ async function refresh(options, reason, readOpts = {}) {
   try {
     const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
     const avoid = await recentProviderAvoid(join(cfg, "usage.jsonl"), t0);
+    // DSH 单次恢复顺序只在桥接服务内保存，不合并进全局策略。
     // magpie 里还写着旧键的路由组：把旧键继续供着，别让它们掉回「按顺序」。
     const served = new Set(schemes.map((x) => x.slug));
     const aliases = [];
@@ -1021,6 +1033,7 @@ const USER_ACTIONS = Object.freeze({
   irFingerprint: "fingerprint.start", irFingerprintCancel: "fingerprint.cancel",
   irRefreshAt: "data.refresh", irFpBankRefreshAt: "fingerprint.bank.refresh",
   irLibraryRefreshAt: "model-library.refresh", irGroupCommit: "route-groups.save",
+  irBridgeTestAt: "bridge.test",
   irGroupEdit: "route-groups.edit", irCompressRule: "compression.save",
   schemes: "routing-schemes.save", settings: "setting.change",
   typeOverrides: "billing-type.change", perUnitDefaults: "estimate-default.change",
@@ -1289,8 +1302,8 @@ async function publishFingerprints(force) {
   await writeIfChanged(FINGERPRINTS_JS, text);
 }
 async function writeFingerprints(records) {
-  await writeAtomic(FINGERPRINTS, JSON.stringify({ v: 1, updatedAt: Date.now(), records: records.slice(0, FP_HISTORY) }));
-  await publishFingerprints(true);
+  const { mutateHistory } = await import("./lib/fp-host.mjs");
+  await mutateHistory(DIR, () => records.slice(0, FP_HISTORY));
 }
 
 // 指纹历史的删除/清空：页面写一个动作 token，这里按 token 去重后执行。
@@ -1303,30 +1316,16 @@ async function manageFingerprintAction(options) {
   st.lastFpAction = token;
   await mutateState((state) => { state.lastFpAction = token; });
   try {
-    let records = await readFingerprints();
-    const before = records.length;
-    if (req.action === "clear") records = [];
-    else if (req.action === "delete") records = records.filter((r) => num(r.at) !== num(req.at));
-    if (records.length === before) return;
-    await writeFingerprints(records);
+    if (!["clear", "delete"].includes(req.action)) return;
+    const { mutateHistory } = await import("./lib/fp-host.mjs");
+    const records = await mutateHistory(DIR, current => req.action === "clear" ? [] : current.filter(r => num(r.at) !== num(req.at)));
     await updateJob("fingerprints", { phase: "done", count: records.length, updatedAt: Date.now() });
   } catch (err) {
     log.warn("fingerprint history action failed", { msg: err?.message });
   }
 }
 
-// ---------------------------------------------------------------- 长任务（指纹 / 参考库）
-// 指纹测试与参考库更新要跑几十秒到几分钟，而 magpie 的插件宿主是所有插件
-// 共用的一个 Bun 进程：任何一次 options.set（本插件页面自己写选项也算）都会
-// 重启它，正在飞的请求跟着断掉，magpie 侧记为 499。所以这两个任务按「可续跑」
-// 来做：
-//   * 运行状态写进 .ir-fp-run.json，每拿到一条样本就落一次盘；
-//   * 只有终局（完成 / 取消 / 失败）才把 token 记成已处理，被打断就接着跑；
-//   * 运行中有心跳，别的宿主据此判断前任还在不在，超时了才接手；
-//   * 绝不 await 进 boot：否则 data-version.js 不更新，页面永远停在旧数据。
-// 宿主被 dispose 之后，后台任务（指纹、参考库）可能还在 await 里；它们
-// 醒来后不能再写 state / job / 页面数据，否则下一个宿主（或测试里手写
-// 的 state）会被这份迟到的旧快照盖掉。
+// 参考库后台下载可能跨越宿主 dispose；所有发布都要检查 epoch。
 let pluginDisposed = false;
 let activeHostEpoch = 0;
 
@@ -1343,8 +1342,7 @@ function mutateState(fn) {
   return next;
 }
 
-const fpRunStore = fileStore(FP_RUN);
-let fpTask = null;        // 本进程正在跑的指纹测试
+
 let fpBankTask = null;    // 本进程正在跑的参考库下载
 
 function cancelTokenOf(options) {
@@ -1358,39 +1356,6 @@ function markFingerprintDone(token, epoch = null) {
     if (epoch != null && epoch !== activeHostEpoch) return;
     if ((num(st.lastFingerprint) || 0) < token) st.lastFingerprint = token;
   });
-}
-
-// 运行中轮询 plugins.json：页面点「取消」只是写一个选项，宿主这边可能
-// 正 await 着请求，只能自己看一眼。signal abort 即中断在飞的请求。
-function fingerprintCancelWatch(configDir, token, parentSignal) {
-  const controller = new AbortController();
-  let checking = false;
-  let sig = "";
-  const onParentAbort = () => controller.abort(parentSignal?.reason || "restart");
-  if (parentSignal?.aborted) onParentAbort();
-  else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-  const check = async () => {
-    if (checking || controller.signal.aborted) return;
-    checking = true;
-    try {
-      const file = join(configDir, "plugins.json");
-      // 之前每 150ms 读一遍并 parse 整份 options（可能带几十个路由组草稿）。
-      // 取消意图只能通过重写这个文件表达，所以 mtime/size 没变就不必解析。
-      const s = await stat(file).catch(() => null);
-      const next = s ? s.mtimeMs + ":" + s.size : "-";
-      if (next === sig) return;
-      const mine = ownOptions(await readJSONFile(file));
-      sig = next;
-      if (cancelTokenOf(mine) === token) controller.abort("cancel");
-    } catch {} finally { checking = false; }
-  };
-  void check();
-  const timer = setInterval(check, Math.max(100, MANUAL_CANCEL_MS));
-  if (timer.unref) timer.unref();
-  return { signal: controller.signal, stop: () => {
-    clearInterval(timer);
-    parentSignal?.removeEventListener?.("abort", onParentAbort);
-  } };
 }
 
 // 任务心跳：单条请求最长 90 秒，中间没有样本落盘；每 5 秒写一次 job，
@@ -1407,289 +1372,87 @@ function jobHeartbeat(kind, token, epoch = null) {
   return () => clearInterval(timer);
 }
 
-// 跑一次指纹测试：准备参考库 → 流式发题 → 逐条落盘 → 比对 → 写历史。
-// 宿主每被杀一次，下一次 boot 都会从运行文件接着跑，只补没拿到的那几条。
-async function fingerprintTask(options, run, info, hostEpoch, hostSignal) {
-  const { token, providerId, modelId, modelApiId, modelName, account, rounds } = info;
-  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
-  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
-  const refresh = (reason, opts) => current() ? run(reason, opts) : null;
-  await publish({
-    phase: "running", token, error: "", round: 0, total: rounds, modelId, providerId, account,
-    stage: "bank", bankCached: existsSync(FP_BANK), requestsDone: 0, requestsTotal: 0, roundDone: 0, roundTotal: 0, detail: "",
-  });
-  // 取消监听必须在动态 import / 首次参考库下载之前建立，否则准备阶段没有取消消费者。
-  const cancel = fingerprintCancelWatch(options.configDir || "", token, hostSignal);
-  const stopBeat = jobHeartbeat("fingerprint", token, hostEpoch);
-  const owner = newOwner(process.pid);
-  let lastWrite = 0;
-  const earlyAbort = async () => {
-    if (cancel.signal.reason === "restart" || hostSignal.aborted || !current()) return;
-    await markFingerprintDone(token, hostEpoch);
-    await fpRunStore.clear();
-    await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
-    log.info("fingerprint cancelled while preparing", { token });
-  };
-  try {
-    const fp = await import("./lib/fingerprint.mjs");
-    if (cancel.signal.aborted) { await earlyAbort(); return; }
-    const gateway = String(options.fingerprintGateway || FP_GATEWAY);
-    // 新测试先核对账号与模型；接手的旧运行已经有 pin，就直接沿用，
-    // 不重新挑账号（账号在重启期间被改名/停用也不会换人）。
-    let pin = String(info.accountPin || "");
-    let targetModel = providerId + "/" + (modelApiId || modelId);
-    let targetAccount = account;
-    if (!pin) {
-      // 在加载 6.7MB 参考库之前先核对账号与模型：目标写错、账号没开、
-      // 模型不在目录里时当场失败，不花额度也不做无用的解析。
-      await publish({ phase: "running", token, stage: "preflight", detail: "正在核对账号与模型…" });
-      const pre = await fp.preflightFingerprint({
-        url: gateway, providerId, modelApiId: modelApiId || modelId, account,
-        signal: cancel.signal,
-      });
 
-      if (!pre.ok) {
-        // 准备阶段取消不是「测试失败」：和后面的早退一样按 cancelled 收尾，
-        // 页面显示已取消，历史里不会多一条错误。
-        if (pre.cancelled || pre.code === "cancelled" || cancel.signal.aborted) { await earlyAbort(); return; }
-        throw new Error(pre.error);
-      }
-      if (cancel.signal.aborted) { await earlyAbort(); return; }
-      pin = String(pre.pin || "");
-      targetModel = pre.model;
-      // 历史与实际模型映射用页面传的账号标识（和 rows 一致）；只有页面
-      // 没给账号（单账号供应商）时才退回账号接口的显示名。
-      targetAccount = account || pre.account;
-      log.info("fingerprint target pinned", { providerId, model: targetModel, account: targetAccount });
-    } else {
-      log.info("fingerprint resumed with saved pin", { providerId, model: targetModel, account });
-    }
-    await publish({ phase: "running", token, stage: "bank", pinnedAccount: targetAccount, accountMatched: true });
-    let bank;
-    if (options.fpTestDetector) bank = { detector: options.fpTestDetector, builtAt: "2027-01-01T00:00:00.000Z" };
-    else {
-      // 首次下载无法注入 SDK 内部 signal；先让取消状态立即收尾，下载 promise
-      // 留在后台自行结束，绝不能等它返回后才发题或把取消改写成失败。
-      const loading = (options.fpTestBankLoader ? options.fpTestBankLoader(FP_BANK) : fp.loadFpDetector(FP_BANK)).then((value) => ({ value }), (error) => ({ error }));
-      let notify;
-      const aborted = new Promise((resolve) => {
-        notify = () => resolve("aborted");
-        if (cancel.signal.aborted) notify();
-        else cancel.signal.addEventListener("abort", notify, { once: true });
-      });
-      const loaded = await Promise.race([loading, aborted]);
-      cancel.signal.removeEventListener("abort", notify);
-      if (loaded === "aborted") { await earlyAbort(); return; }
-      if (loaded.error) throw loaded.error;
-      bank = loaded.value;
-    }
-    if (cancel.signal.aborted) { await earlyAbort(); return; }
-    if (!current()) return;
-    if (bank.builtAt) {
-      const meta = await fp.fpBankMeta(FP_BANK);
-      const builtAt = meta?.builtAt || bank.builtAt;
-      await mutateState((st) => {
-        const count = meta?.count || st.fpBank?.count || 0;
-        if (!st.fpBank || st.fpBank.builtAt !== builtAt || st.fpBank.count !== count) st.fpBank = { builtAt, at: Date.now(), count };
-      });
-    }
-    log.info("fingerprint bank ready", { builtAt: bank.builtAt, stub: !!options.fpTestDetector });
-    await publish({ phase: "running", token, bankAt: bank.builtAt, stage: "ready" });
-    if (cancel.signal.aborted) { await earlyAbort(); return; }
-    const out = await fp.runResumableFingerprint({
-      store: fpRunStore, token, owner,
-      meta: { providerId, modelId, modelApiId: modelApiId || modelId, modelName, account: targetAccount, accountPin: pin },
-      rounds,
-      detector: bank.detector,
-      url: gateway,
-      // 用账号接口返回的规范 id（<供应商>/<模型>）；接手续跑时沿用运行文件里的。
-      model: targetModel,
-      account: targetAccount,
-      accountPin: pin,
-      requirePin: true,
-      signal: cancel.signal,
-      // 并发数与样本状态逐条发布，不再按 200ms 节流：用户点取消、切模型、看完成数
-      // 都依赖每一条 attempt 事件。只对纯心跳做合并，终局事件绝不延迟。
-      concurrency: 3,
-      onProgress: (p) => {
-        const now = Date.now();
-        // 样本事件不再整批丢弃：queued / running / retry / failed / done 每一条都
-        // 更新页面可见的状态与完成数。只有纯心跳（没有样本字段）才做合并。
-        const hasSample = p.stage === "sample" || Number.isFinite(p.requestsDone) || p.sampleState;
-        if (!hasSample && now - lastWrite < 200) return;
-        lastWrite = now;
-        void publish({
-          phase: "running", token, stage: p.stage || "round", round: p.round || 0, total: p.total || rounds,
-          requestsDone: p.requestsDone || 0, requestsTotal: p.requestsTotal || 0,
-          roundDone: p.roundDone || 0, roundTotal: p.roundTotal || 0, failed: p.failed || 0,
-          sample: p.sample || 0, sampleState: p.sampleState || "", attempt: p.attempt || 0,
-          retryDelayMs: p.retryDelayMs || 0, detail: p.sampleState === "queued" && p.retryDelayMs ? "等待重试…" : "",
-        });
-      },
-    });
-    if (!out.owned) { log.info("fingerprint owned by another host", { token }); return; }
-    if (out.restarted) {
-      // dispose 已中断在飞请求；释放心跳所有权，让新宿主不必等 12 秒 stale。
-      const latest = await fpRunStore.read().catch(() => null);
-      if (latest && latest.owner?.id === owner.id) {
-        latest.owner.at = 0;
-        latest.phase = "running";
-        latest.stage = "retry";
-        await fpRunStore.write(latest).catch(() => {});
-      }
-      log.info("fingerprint handed to next host", { token });
-      return;
-    }
-    if (!current()) return;
-    if (out.cancelled) {
-      await markFingerprintDone(token, hostEpoch);
-      await fpRunStore.clear();
-      await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
-      log.info("fingerprint cancelled", { token });
-      await refresh("manual", { forceSave: true });
-      return;
-    }
-    if (out.interrupted) {
-      await publish({ phase: "running", token, stage: "retry", detail: "宿主重启打断了这一轮，正在接着跑…", error: "" });
-      log.warn("fingerprint interrupted", { token });
-      return;
-    }
-    if (out.error) {
-      await markFingerprintDone(token, hostEpoch);
-      await fpRunStore.clear();
-      await publish({ phase: "error", token, stage: "", error: out.error });
-      log.warn("fingerprint failed", { token, msg: out.error });
-      await refresh("manual", { forceSave: true });
-      return;
-    }
-    const record = fp.fingerprintRecord({
-      providerId, account, modelId, modelName, rounds: out.rounds || rounds,
-      decision: out.decision, prediction: out.prediction, predictionName: out.predictionName,
-      results: out.results, samples: out.samples, bankAt: bank.builtAt,
-    });
-    const history = await readFingerprints();
-    if (!current()) return;
-    history.unshift(record);
-    await writeFingerprints(history);
-    if (!current()) return;
-    await publish({
-      phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction,
-      stage: "", requestsDone: out.samples?.length || 0, total: out.rounds || rounds, detail: "",
-    });
-    await markFingerprintDone(token, hostEpoch);
-    if (!current()) return;
-    await fpRunStore.clear();
-    log.info("fingerprint done", { token, decision: record.decision, prediction: record.prediction });
-    await refresh("manual", { forceSave: true });
-  } finally {
-    stopBeat();
-    cancel.stop();
-  }
-}
-
-// 运行文件已经跑到终局、只是收尾没写完（比如写完 job 就被杀）：
-// 直接从运行文件补记录，不再发请求。
-async function finishFromRunFile(token, runFile, hostEpoch, hostSignal) {
-  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
-  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
-  if (runFile.phase === "done") {
-    const fp = await import("./lib/fingerprint.mjs");
-    const merged = fp.mergeAnalyses(runFile.rounds.map((r) => r.analysis).filter(Boolean));
-    const samples = runFile.rounds.flatMap((r) => r.samples.map((s) => ({
-      ok: s.state === "done", error: s.state === "done" ? null : s.error || "请求失败",
-      numbers: s.numbers, expected_count: s.expected_count, ms: s.ms, model: s.model || null,
-    })));
-    const record = fp.fingerprintRecord({
-      providerId: runFile.providerId, account: runFile.account, modelId: runFile.modelId, modelName: runFile.modelName,
-      rounds: runFile.rounds.length, decision: merged.decision,
-      prediction: merged.results[0]?.model || null, predictionName: merged.results[0]?.display_name || null,
-      results: merged.results, samples,
-    });
-    const history = await readFingerprints();
-    if (!current()) return;
-    history.unshift(record);
-    await writeFingerprints(history);
-    if (!current()) return;
-    await publish({ phase: "done", token, recordAt: record.at, decision: record.decision, prediction: record.prediction, stage: "", detail: "" });
-  } else if (runFile.phase === "cancelled") {
-    await publish({ phase: "cancelled", token, stage: "", error: "", detail: "" });
-  } else {
-    await publish({ phase: "error", token, stage: "", error: runFile.error || "测试失败" });
-  }
-  await markFingerprintDone(token, hostEpoch);
-  if (current()) await fpRunStore.clear();
-}
-
-// 决定要不要开始 / 接手一次指纹测试，然后把它丢到后台。
-async function manageFingerprint(options, run, hostEpoch, hostSignal) {
-  const req = options?.irFingerprint;
-  const token = num(req?.token) || 0;
-  if (!token || fpTask || hostEpoch !== activeHostEpoch || hostSignal.aborted) return;
-  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
-  const publish = (patch) => updateJob("fingerprint", patch, hostEpoch);
-  const done = () => markFingerprintDone(token, hostEpoch);
-  const clearRun = async () => { if (current()) await fpRunStore.clear(); };
-  const st = await loadState();
-  if (!current()) return;
-  const last = num(st.lastFingerprint) || 0;
-  const job = (readJSON(JOBS) || {}).fingerprint || {};
-  const runFile = await readRun(FP_RUN);
-  if (!current()) return;
-  const sameRun = !!runFile && Number(runFile.token) === token;
-  const running = sameRun && runFile.phase === "running";
-  if (job.token === token && ["done", "cancelled", "error"].includes(job.phase)) {
-    // 收尾做完了，只差记 token。
-    await done();
-    await clearRun();
-    return;
-  }
-  if (cancelTokenOf(options) === token) {
-    // 页面点过取消：清掉运行文件、把 token 记成已处理，免得下一任宿主又跑起来。
-    await clearRun();
-    await done();
-    await publish({ phase: "cancelled", token, stage: "", round: 0, error: "", detail: "" });
-    log.info("fingerprint cancelled before start", { token });
-    return;
-  }
-  if (sameRun && runFile.phase !== "running") { await finishFromRunFile(token, runFile, hostEpoch, hostSignal); return; }
-  if (!running && token <= last) {
-    // 处理过、没有运行文件、job 却还挂着 running：上一个宿主死在收尾前。
-    if (job.token === token && job.phase === "running") {
-      await publish({ phase: "error", token, stage: "", error: "宿主重启打断了这次测试的收尾。重新点「开始测试」即可。" });
-    }
-    return;
-  }
-  const providerId = String(req?.providerId || runFile?.providerId || "").trim();
-  const modelId = String(req?.modelId || runFile?.modelId || "").trim();
-  if (!providerId || !modelId) {
-    await done();
-    await publish({ phase: "error", token, error: "请选择要测试的模型" });
-    return;
-  }
-  const rounds = Math.max(1, Math.min(3, num(req?.rounds) || num(runFile?.rounds?.length) || 1));
-  const info = {
-    token, providerId, modelId, rounds,
-    modelApiId: String(req?.modelApiId || runFile?.modelApiId || modelId),
-    modelName: String(req?.modelName || runFile?.modelName || modelId),
-    // 接手旧运行时，页面这次没带账号就沿用运行文件里的账号；
-    // 已拿到的 pin 也一并沿用：宿主重启不该把测试换到另一个账号。
-    account: req?.account ? String(req.account) : String(runFile?.account || ""),
-    accountPin: sameRun && runFile ? String(runFile.accountPin || "") : "",
-  };
+// 指纹长采样不在共享 Bun 宿主里发送：原静态页确认后提交一次性意图，
+// 独立 Node 工作进程经本机网关发题；静态进度读取与取消不依赖网页联网。
+// 本机 DSH 桥接：服务是独立常驻进程（宿主是短命的），这里只负责发现/拉起、
+// 推送设置和跑一次真正的往返测试。状态写进 jobs.bridge 供设置页显示指示灯。
+let bridgeLaunch = null;
+let bridgeTestedAt = 0;
+let bridgeCheckedAt = 0;
+let bridgeDigest = "";
+async function manageBridge(options, epoch = null) {
+  const testToken = num(options?.irBridgeTestAt) || 0;
+  if (bridgeLaunch) return;
+  // 每 10 秒的待办轮询不该反复拉起进程或重写状态文件；有新的测试 token 时立刻跑。
+  const digest = JSON.stringify(options?.settings || {});
+  if (testToken <= bridgeTestedAt && bridgeDigest === digest && Date.now() - bridgeCheckedAt < 20_000) return;
+  bridgeDigest = digest; bridgeCheckedAt = Date.now();
   const task = (async () => {
-    try { await fingerprintTask(options, run, info, hostEpoch, hostSignal); }
-    catch (err) {
-      if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
-      const message = String(err?.message || err || "测试失败").slice(0, 300);
-      log.warn("fingerprint task failed", { msg: message });
-      await markFingerprintDone(token, hostEpoch);
-      await fpRunStore.clear();
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: message }, hostEpoch);
-    } finally { if (fpTask === task) fpTask = null; }
+    try {
+      const mod = await import("./lib/bridge-host.mjs");
+      const started = await mod.ensureBridge({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
+      if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
+      if (started.reason === "missing_runner") {
+        await updateJob("bridge", { phase:"error", connected:false, checkedAt:Date.now(), error:"缺少本机桥接组件，请完整安装 IR 插件。" }, epoch);
+        return;
+      }
+      const settings = options?.settings || {};
+      const keywords = Array.isArray(settings.upstreamKeywords) ? settings.upstreamKeywords : [];
+      await mod.publishBridgeState({ pluginDir: DIR, configDir: options?.configDir || "", settings, keywords });
+      const state = await loadState();
+      bridgeTestedAt = Math.max(bridgeTestedAt, num(state.lastBridgeTestAt) || 0);
+      if (testToken && testToken > bridgeTestedAt) {
+        bridgeTestedAt = testToken;
+        await mutateState(s => { s.lastBridgeTestAt = testToken; });
+        await updateJob("bridge", { phase: "testing", token: testToken, connected: false, error: "" }, epoch);
+        const result = await mod.testBridge({ pluginDir: DIR, token: testToken });
+        await updateJob("bridge", { phase: result.connected ? "connected" : "error", token: testToken,
+          connected: result.connected === true, peer: result.peer || "", checkedAt: result.checkedAt || Date.now(),
+          error: result.connected ? "" : String(result.error || "未连接") }, epoch);
+        return;
+      }
+      const status = await mod.bridgeStatus({ pluginDir: DIR });
+      await updateJob("bridge", { phase: status.phase, connected: status.connected === true, peer: status.peer || "",
+        checkedAt: status.checkedAt || Date.now(), verifiedAt: status.verifiedAt || 0, error: status.error || "",
+        serviceStarted: started.started === true, running: started.running === true }, epoch);
+    } catch (err) {
+      await updateJob("bridge", { phase: "error", connected: false, error: String(err?.message || err).slice(0, 200) }, epoch);
+    } finally { if (bridgeLaunch === task) bridgeLaunch = null; }
   })();
-  fpTask = task;
+  bridgeLaunch = task;
+  await task;
 }
 
+let fpServiceLaunch = null;
+async function manageFingerprint(options, run, hostEpoch, hostSignal) {
+  const request = options?.irFingerprint, token = num(request?.token) || 0;
+  if (!token || hostSignal.aborted || hostEpoch !== activeHostEpoch || fpServiceLaunch) return;
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  if (request.transport !== "page" || request.intent !== "sample-v1") {
+    const st = await loadState();
+    if (token > (num(st.lastFingerprint) || 0) && current()) {
+      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "旧版测试请求已停用，请重新点「开始测试」" }, hostEpoch);
+      await markFingerprintDone(token, hostEpoch);
+    }
+    return;
+  }
+  const task = (async () => {
+    try {
+      const { managePageFingerprint } = await import("./lib/fp-host.mjs");
+      const job = await managePageFingerprint({ root: DIR, request, cancel: options.irFingerprintCancel,
+        gateway: options.fingerprintGateway || FP_GATEWAY });
+      if (!current() || !job || job.token !== token) return;
+      const previous = jobsCache?.fingerprint;
+      if (!previous || previous.token !== job.token || previous.phase !== job.phase || previous.beat !== job.beat) await updateJob("fingerprint", job, hostEpoch);
+      if (["done", "error", "cancelled"].includes(job.phase)) await markFingerprintDone(token, hostEpoch);
+    } catch {
+      if (current()) await updateJob("fingerprint", { phase: "error", token, stage: "", error: "本机指纹工作进程启动失败，请确认 Node 可用后重测" }, hostEpoch);
+    } finally { if (fpServiceLaunch === task) fpServiceLaunch = null; }
+  })();
+  fpServiceLaunch = task;
+  await task;
+}
 // 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
 // 失败不动旧缓存，所以断网只是更新不成功，测试照样能用。
 // 宿主要是中途被杀，token 不会被记成已处理，下一次 boot 会自动再试一次；
@@ -1982,6 +1745,8 @@ export default function IntelligentRoutingPlugin(input, options) {
     await manageFingerprintAction(opts);
     await manageFpBank(opts, run);
     await manageCompressRule(opts, run);
+    // Companion startup/tests must never gate a data refresh on this short-lived host.
+    void manageBridge(opts, hostEpoch);
   };
   const boot = async () => {
     if (disposed) return;
@@ -2139,8 +1904,7 @@ export default function IntelligentRoutingPlugin(input, options) {
       disposed = true;
       pluginDisposed = true;
       hostAbort.abort("restart");
-      const pendingFingerprint = fpTask;
-      if (pendingFingerprint) await Promise.race([pendingFingerprint, new Promise((resolve) => setTimeout(resolve, 2000))]);
+
       for (const t of timers) { clearTimeout(t); clearInterval(t); }
       timers.length = 0;
       try { await flushUsageIndex(USAGE_INDEX); } catch (err) { log.error("flush index failed", { msg: err?.message }); }

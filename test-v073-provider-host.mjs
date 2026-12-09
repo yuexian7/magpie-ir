@@ -31,7 +31,9 @@ try {
   const payload = () => { const text = readFileSync(join(WORK, "page", "data.js"), "utf8"); const marker = "window.__IR_DATA__ = "; return JSON.parse(text.slice(text.indexOf(marker) + marker.length).trim().slice(0, -1)); };
   let data;
   for (let i = 0; i < 200; i++) {
-    if (existsSync(join(WORK, "page", "data.js"))) {
+    // data.js is staged before the middleware. data-version.js is the actual
+    // commit signal for the pair; observing data alone races the subsequent rename.
+    if (existsSync(join(WORK, "page", "data-version.js")) && existsSync(join(WORK, "page", "data.js"))) {
       data = payload();
       if (data.rows?.some((r) => r.providerId === "qoder-cn-plugin")) break;
     }

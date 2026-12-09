@@ -4,6 +4,15 @@ page/data.js
 page/data-version.js
 page/jobs.js
 page/fingerprints.js
+page/fp-service.js
+page/fp-progress.js
+.ir-fp-mailbox/
+.ir-bridge-token
+.ir-bridge-info.json
+.ir-bridge-state.json
+.ir-bridge-avoid.json
+.ir-fp-service-*.json
+ir-bridge.json
 routing.mjs
 .ir-state.json
 .intelligent-routing-state.json
@@ -27,3 +36,5 @@ research/*
 .dsh-vision-router/
 _magpie-plugins-doc.html
 %SystemDrive%/
+# 本地可恢复回收站：被替换的旧实现移到这里，不进版本库
+.trash/

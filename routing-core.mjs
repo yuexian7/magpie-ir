@@ -5,7 +5,10 @@ var DAY = 86400000;
 
 function stripKey(k) {
   if (typeof k !== "string") return "";
-  var i = k.indexOf("#");
+  // magpie 的 rest 身份：单 key 是 provider，多 key 是 provider#keyid，
+  // 订阅账户是 provider@account。模型 restID 另为 key/model，不在 seat.key。
+  var i = k.indexOf("#"), a = k.indexOf("@");
+  if (a >= 0 && (i < 0 || a < i)) i = a;
   return i < 0 ? k : k.slice(0, i);
 }
 
@@ -281,9 +284,7 @@ export function make(DATA) {
       // 五个指标并列时，先比最快到期/重置；免费和没有到期的模型垫底。
       return tieMetrics ? tail(a, b) : a.pos - b.pos;
     });
-    missing.sort(function (a, b) {
-      return tail({ idx: a, pos: cand.indexOf(a) }, { idx: b, pos: cand.indexOf(b) });
-    });
+    // 缺少主指标时不借其它指标重排：升序/降序都稳定留在本规则末尾。
     var out = [];
     for (i = 0; i < known.length; i++) out.push(known[i].idx);
     for (i = 0; i < missing.length; i++) out.push(missing[i]);
@@ -293,25 +294,29 @@ export function make(DATA) {
   // 规则 4 只排序、不淘汰：前三列过滤后留下的全部候选都按该列的指标
   // 排进这条优先级，指标相同保持路由组原顺序，缺指标的按原顺序垫底。
   // 仍未被任何规则选中的模型才进入后面的优先级，最后统一兜底。
-  function order(scheme, pool, seats, why, preview, ruleReports) {
+  function order(scheme, pool, seats, why, preview, ruleReports, stageReports) {
     var n = seats.length, all = [], infos = [], used = [], unknown = [], out = [], i, j;
     for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i])); used.push(false); }
     if (!n) return [];
     var steps = scheme && scheme.steps && scheme.steps.length ? scheme.steps : [{ billing: "any", account: "any", filter: "any", sort: "order" }];
     for (j = 0; j < steps.length; j++) {
-      var st = validStep(steps[j]), cand = [], matching = [];
+      var st = validStep(steps[j]), cand = [], matching = [], billed = [], available = [], input = [];
       var billing = st.billing || "any", filter = st.filter || "any", account = st.account || "any", sort = st.sort || "order";
-      if (preview) {
-        // 规则展示列出全部适用模型，即使它已被更早的规则选中；
-        // 真正的运行时候选仍只从未选模型中取，保证优先级语义不变。
-        for (i = 0; i < n; i++) if (matchBilling(billing, infos[i]) && matchFilter(filter, infos[i])) matching.push(i);
-        for (i = 0; i < matching.length; i++) if (!used[matching[i]]) cand.push(matching[i]);
-      } else {
-        for (i = 0; i < n; i++) if (!used[i] && matchBilling(billing, infos[i]) && matchFilter(filter, infos[i])) cand.push(i);
+      // 四列按 1→2→3→4 串联；后列只缩小前列的结果，不能用额度筛选
+      // 先替账户代表挑一个其它模型，也不能把规则 1 未允许的免费重新引入。
+      for (i = 0; i < n; i++) {
+        if (!used[i]) input.push(i);
+        if (matchBilling(billing, infos[i])) { billed.push(i); if (!used[i]) available.push(i); }
       }
-      var allShown = preview ? sortedCandidates(sort, accountFilter(account, matching, seats, infos), seats, infos) : [];
-      if (!cand.length) { if (preview && ruleReports) ruleReports.push({ index: j, candidates: allShown, remaining: [], selected: [] }); continue; }
-      cand = accountFilter(account, cand, seats, infos);
+      var represented = accountFilter(account, available, seats, infos);
+      for (i = 0; i < represented.length; i++) if (matchFilter(filter, infos[represented[i]])) cand.push(represented[i]);
+      var allShown = [];
+      if (preview) {
+        matching = accountFilter(account, billed, seats, infos);
+        var applicable = [];
+        for (i = 0; i < matching.length; i++) if (matchFilter(filter, infos[matching[i]])) applicable.push(matching[i]);
+        allShown = sortedCandidates(sort, applicable, seats, infos);
+      }
       var shown = sortedCandidates(sort, cand, seats, infos);
       // 随机只在真实运行时打乱；预览保持稳定，便于和规则逐条对照。
       // 交换下标用独立变量 r，不能复用外层规则序号 j，否则会打乱后续规则。
@@ -326,6 +331,7 @@ export function make(DATA) {
         out.push(shown[i]); used[shown[i]] = true; if (why) why[shown[i]] = j;
       }
       if (preview && ruleReports) ruleReports.push({ index: j, candidates: allShown, remaining: shown.slice(), selected: selected });
+      if (preview && stageReports) stageReports.push({ index: j, input: input.slice(), billing: available.slice(), account: represented.slice(), filter: cand.slice(), sort: shown.slice() });
     }
     // 前三列没有命中的模型按路由组原顺序兜底；缺排序指标不等于
     // 可以跳过这条优先级，它已经在对应规则里按原顺序排在已知指标之后。
@@ -357,11 +363,17 @@ export function make(DATA) {
     // rules[i] = { index, candidates:[modelIndex...], remaining:[...], selected:[...] }。
     // candidates 是全部适用模型；remaining 是尚未被更早规则选中的模型。
     fn.explain = function (pool, seats) {
-      var why = {}, ruleReports = [], i;
-      var seq = order(scheme, pool, seats, why, true, ruleReports);
+      var why = {}, ruleReports = [], stageReports = [], i;
+      var seq = order(scheme, pool, seats, why, true, ruleReports, stageReports);
       var steps = [];
       for (i = 0; i < seq.length; i++) steps.push(why[seq[i]] == null ? -1 : why[seq[i]]);
-      return { seq: seq, steps: steps, rules: ruleReports };
+      // sort 是规则排序（避让前）；final 是本规则候选在最终下发排列中的
+      // 相对顺序。最终排列仍可因正当的休息/上游避让跨优先级延后。
+      for (i = 0; i < stageReports.length; i++) {
+        var members = stageReports[i].sort;
+        stageReports[i].final = seq.filter(function (idx) { return members.indexOf(idx) >= 0; });
+      }
+      return { seq: seq, steps: steps, rules: ruleReports, stages: stageReports, fallback: seq.filter(function (idx) { return why[idx] == null; }), randomized: !!(scheme && scheme.steps && scheme.steps.some(function (st) { return st.sort === "random"; })) };
     };
     return fn;
   }

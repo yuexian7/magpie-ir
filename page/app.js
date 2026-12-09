@@ -665,6 +665,7 @@
     const cur = $("#page-" + state.tab);
     if (cur) store.set("scroll." + state.tab, cur.scrollTop);
     state.tab = page;
+    syncBridgePolling();
     store.set("tab", page);
     for (const p of PAGES) {
       const el = $("#page-" + p);
@@ -1775,12 +1776,33 @@
   const abandonedJobs = new Map();   // kind → token
   const PENDING_MS = 25000;
   function markPending(kind, token) { pendingJobs.set(kind, { token, at: Date.now() }); }
+  let jobsRead = null;
+  function readJobsSnapshot() {
+    if (!jobsRead) jobsRead = inject("jobs.js?_=" + Date.now(), "ir-jobs")
+      .then(() => ({ ...(window.__IR_JOBS__ || {}) })).finally(() => { jobsRead = null; });
+    return jobsRead;
+  }
   async function loadJobs() {
     try {
-      await inject("jobs.js?_=" + Date.now(), "ir-jobs");
-      const host = { ...(window.__IR_JOBS__ || {}) };
+      const host = await readJobsSnapshot();
       delete host.probe;
       const merged = { ...host };
+      // 常驻 Node 的静态进度脚本只读取当前 token；缺文件不抹掉已显示的进度。
+      const fpToken = Number(state.options.irFingerprint?.token || state.jobs?.fingerprint?.token || 0);
+      if (fpToken && window.IRFingerprintPage?.progress) {
+        const previous = state.jobs?.fingerprint;
+        if (!merged.fingerprint && Number(previous?.token) === fpToken) merged.fingerprint = previous;
+        try {
+          const worker = await window.IRFingerprintPage.progress(fpToken, (src) => inject(src, "ir-fp-progress"));
+          const current = merged.fingerprint;
+          const stamp = (job) => Number(job?.updatedAt || job?.beat || job?.finishedAt || 0);
+          if (worker && Number(worker.token) === fpToken &&
+              (!current || Number(current.token) === fpToken && stamp(worker) >= stamp(current))) {
+            merged.fingerprint = worker;
+            pendingJobs.delete("fingerprint");
+          }
+        } catch {}
+      }
       // 放弃过的旧任务：宿主后来补写的旧结果直接忽略，不再混进本轮提示。
       for (const [kind, token] of abandonedJobs) {
         const h = merged[kind];
@@ -1789,7 +1811,7 @@
       for (const [kind, p] of pendingJobs) {
         const h = merged[kind];
         const sameToken = h && Number(h.token) === Number(p.token);
-        const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled");
+        const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled" || kind === "bridge" && ["connected", "disconnected"].includes(h.phase));
         const expired = Date.now() - p.at > PENDING_MS;
         if (terminal) { pendingJobs.delete(kind); continue; }
         if (expired) {
@@ -1797,10 +1819,10 @@
           abandonedJobs.set(kind, p.token);
           // 宿主没回话（可能刚被 magpie 重启、或这次动作没被读到）：给出明确结论，
           // 不再让按钮和提示永远停在「进行中」。
-          merged[kind] = { phase: "timeout", token: p.token, error: "宿主没有回应这次操作，可能刚重启过；再点一次就会重试" };
+          merged[kind] = { phase: kind === "bridge" ? "error" : "timeout", connected: false, token: p.token, error: "宿主没有回应这次操作，可能刚重启过；再点一次就会重试" };
           continue;
         }
-        merged[kind] = { ...(h || {}), phase: "running", token: p.token, local: true };
+        merged[kind] = { ...(h || {}), phase: kind === "bridge" ? "testing" : "running", token: p.token, local: true };
       }
       state.jobs = merged;
     } catch {}
@@ -1897,14 +1919,14 @@
   async function pollJobs() {
     clearTimeout(jobPollTimer);
     const before = JSON.stringify(state.jobs || {});
-    const settingsBefore = JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null]);
+    const settingsBefore = JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null, state.jobs?.bridge || null]);
     await loadJobs();
     maybeResumeStaleJobs();
     const after = JSON.stringify(state.jobs || {});
     if (before !== after) {
-      // 设置页只关心压缩/模型库这两个任务；指纹在后台跑时不必每 700ms
+      // 设置页只关心压缩、模型库和本机桥接任务；指纹在后台跑时不必每 700ms
       // 重画整页（会打断用户正在勾选的压缩模型列表）。
-      if (state.tab === "settings" && settingsBefore !== JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null])) renderSettings();
+      if (state.tab === "settings" && settingsBefore !== JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null, state.jobs?.bridge || null])) renderSettings();
       const g = state.jobs?.groups;
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
@@ -1938,7 +1960,7 @@
         state.fpBusy = false;
         fpState.cancelling = false;
         toast("指纹测试失败：" + (f.error || "未知错误"), "bad");
-        if (state.tab === "fingerprint") renderFingerprint();
+        void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
       }
       if (f && f.phase === "cancelled" && !seenNotice(ft)) {
         state.fpBusy = false;
@@ -1991,7 +2013,7 @@
       }
     }
     const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
-    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || pendingJobs.size > 0;
+    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
     if (active) jobPollTimer = setTimeout(pollJobs, 700);
   }
@@ -2366,22 +2388,38 @@
           price: model.price ?? info.price,
           intelligence: model.intelligence ?? info.intelligence,
           ttft: model.ttft ?? info.ttft,
+          tps: model.tps ?? info.tps,
+          releasedAt: model.releasedAt ?? info.releasedAt,
         });
       }
       // entry.model 是原始模型 ID；行内匹配结果叫 model，另存一份 ID 供标签兜底。
       return { ...entry, entryModel: typeof entry.model === "string" ? entry.model : "", info, row, model };
     });
 
-    const hasExpiry = (info) => !!(info && finite(info.expireAt) && info.expireAt > nowMs && (!finite(info.expireLeft) || info.expireLeft > 0));
-    const matchBilling = (rule, info) => rule === "any" || !!(info && info.type === rule);
+    const DAY = 86400000;
+    // 与 routing-core.mjs 对齐：免费没有套餐到期时间，仍算“有额度”，
+    // 只是规则 4 排序时按不过期垫底。
+    const hasExpiry = (info) => !!(info && info.type !== "free" && finite(info.expireAt) && info.expireAt > nowMs &&
+      (!finite(info.expireLeft) || info.expireLeft > 0) && (info.expireLeft == null || info.expireLeft > 0));
+    // 规则 1 的组合计费只匹配它列出的两种 type。
+    const matchBilling = (rule, info) => {
+      if (rule === "any") return true;
+      if (!info) return false;
+      if (rule === "freeAndFreePlan") return info.type === "free" || info.type === "freePlan";
+      if (rule === "freePlanAndPlan") return info.type === "freePlan" || info.type === "plan";
+      return info.type === rule;
+    };
     const matchFilter = (rule, info) => {
       if (rule === "any") return true;
       if (!info) return false;
       if (rule === "contextOver272k") return finite(info.context) && info.context > 272000;
       if (rule === "contextMax272k") return finite(info.context) && info.context <= 272000;
+      const expiryRule = rule === "expiring" || rule === "expiring24h" || rule === "expiring3d" || rule === "expiring7d";
+      if (!expiryRule) return false;
+      if (info.type === "free") return true;
       if (!hasExpiry(info)) return false;
       if (rule === "expiring") return true;
-      const span = rule === "expiring24h" ? 86400000 : rule === "expiring3d" ? 3 * 86400000 : rule === "expiring7d" ? 7 * 86400000 : 0;
+      const span = rule === "expiring24h" ? DAY : rule === "expiring3d" ? 3 * DAY : rule === "expiring7d" ? 7 * DAY : 0;
       return span > 0 && info.expireAt - nowMs <= span;
     };
     const priceTierOf = (info) => {
@@ -2402,12 +2440,14 @@
       Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
       Strong: ["ability", "strong"], MidAbility: ["ability", "mid"], Weak: ["ability", "weak"],
     };
+    // 缺价格/能力数据时 keep 和 drop 都不能放它过去。
     const matchModelFilter = (rule, info) => {
       if (rule === "any") return true;
       const m = /^(keep|drop)([A-Za-z]+)$/.exec(String(rule || ""));
       if (!m || !hasOwn(MODEL_FILTER_TIER, m[2])) return true;
       const spec = MODEL_FILTER_TIER[m[2]];
       const tier = spec[0] === "price" ? priceTierOf(info) : abilityTierOf(info);
+      if (tier == null) return false;
       return m[1] === "keep" ? tier === spec[1] : tier !== spec[1];
     };
     const metric = (rule, info) => {
@@ -2417,6 +2457,7 @@
       if (rule === "expiringEnduranceLeast") return hasExpiry(info) && finite(info.expireTokens) && info.expireTokens > 0 ? info.expireTokens : null;
       const total = finite(info.totalTokens) ? info.totalTokens : info.left;
       if (rule === "totalEnduranceMost") return finite(total) && total > 0 ? -total : null;
+      if (rule === "enduranceMost") { if (info.type === "free") return -1e15; return finite(total) && total > 0 ? -total : null; }
       if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
       if (rule === "pricey") return finite(info.price) ? -info.price : info.type === "free" ? 0 : null;
       if (rule === "cheap") return info.type === "free" ? 0 : finite(info.price) ? info.price : null;
@@ -2426,29 +2467,72 @@
       return null;
     };
     const accountOf = (model) => model.info?.account || model.row?.account || model.provider;
+    // 缺指标时的稳定伪随机：同一组候选每次刷新都一样，但不用第一个冒充随机。
+    const stablePick = (indices) => {
+      let best = indices[0], bestHash = 0;
+      indices.forEach((idx, i) => {
+        const m = models[idx];
+        const text = String(accountOf(m) || "") + "|" + String(m.info?.model || m.entryModel || m.provider || idx);
+        let h = 2166136261;
+        for (let c = 0; c < text.length; c++) { h ^= text.charCodeAt(c); h = (h * 16777619) >>> 0; }
+        if (i === 0 || h < bestHash) { best = idx; bestHash = h; }
+      });
+      return best;
+    };
+    const accountFallback = (sort, indices) => {
+      let best = null, candidates = [];
+      if (sort === "pricey" || sort === "cheap") {
+        indices.forEach((idx) => {
+          const rate = models[idx].info?.rate;
+          if (!finite(rate) || rate <= 0) return;
+          if (best == null || (sort === "pricey" ? rate > best : rate < best)) { best = rate; candidates = [idx]; }
+          else if (rate === best) candidates.push(idx);
+        });
+      } else if (sort === "smartest") {
+        indices.forEach((idx) => {
+          const at = models[idx].info?.releasedAt;
+          if (!finite(at) || at <= 0) return;
+          if (best == null || at > best) { best = at; candidates = [idx]; }
+          else if (at === best) candidates.push(idx);
+        });
+      }
+      return candidates.length ? stablePick(candidates) : stablePick(indices);
+    };
+    // 规则 2：模型筛选先剔档，account* 再按账户留一个代表；代表缺指标时
+    // 用倍率 / 发布日期兜底，最后才稳定伪随机，保证每个账户至少留一个。
     const accountFilter = (rule, candidates) => {
-      if (rule === "any" || !/^account/.test(String(rule || ""))) return candidates.slice();
+      if (rule === "any") return candidates.slice();
+      if (!/^account/.test(String(rule || ""))) return candidates.filter((idx) => matchModelFilter(rule, models[idx].info));
       const sort = rule === "accountSmartest" ? "smartest" : rule === "accountPriciest" ? "pricey" : "cheap";
-      const byAccount = new Map();
+      const byAccount = new Map(), order = [];
       for (const idx of candidates) {
         const key = accountOf(models[idx]);
-        if (!byAccount.has(key)) byAccount.set(key, { idx, value: metric(sort, models[idx].info) });
-        else {
-          const cur = byAccount.get(key), value = metric(sort, models[idx].info);
-          if (value != null && (cur.value == null || value < cur.value)) byAccount.set(key, { idx, value });
-        }
+        const value = metric(sort, models[idx].info);
+        if (!byAccount.has(key)) { byAccount.set(key, { idx, value }); order.push(key); continue; }
+        const cur = byAccount.get(key);
+        if (value != null && (cur.value == null || value < cur.value)) { cur.idx = idx; cur.value = value; }
       }
-      return Array.from(byAccount.values()).map((x) => x.idx);
+      return order.map((key) => {
+        const group = byAccount.get(key);
+        return group.value == null
+          ? accountFallback(sort, candidates.filter((idx) => accountOf(models[idx]) === key))
+          : group.idx;
+      });
     };
+    // 规则 4 只排序：已知指标升序；五指标并列先比最快到期/重置；
+    // 缺主指标不借其它指标重排，升序降序都稳定留在本规则末尾。
     const sortedCandidates = (rule, candidates) => {
       if (rule === "order" || rule === "random") return candidates.slice();
+      const tieMetrics = ["pricey", "cheap", "smartest", "speed", "durable"].includes(rule);
       const known = [], missing = [];
       candidates.forEach((idx, pos) => {
         const value = metric(rule, models[idx].info);
         if (value == null || !Number.isFinite(value)) missing.push(idx);
         else known.push({ idx, value, pos });
       });
-      known.sort((a, b) => a.value - b.value || a.pos - b.pos);
+      const expiryRank = (idx) => (hasExpiry(models[idx].info) ? models[idx].info.expireAt : Infinity);
+      const tail = (a, b) => (expiryRank(a.idx) - expiryRank(b.idx)) || a.pos - b.pos;
+      known.sort((a, b) => (a.value - b.value) || (tieMetrics ? tail(a, b) : a.pos - b.pos));
       return known.map((x) => x.idx).concat(missing);
     };
     const ruleColumns = Array.isArray(group.ruleColumns) ? group.ruleColumns : [];
@@ -2457,24 +2541,31 @@
       return { key: col.key, label: col.label || col.key, value: col.options?.[value]?.name || value || "不限制" };
     });
     const steps = Array.isArray(scheme?.steps) && scheme.steps.length ? scheme.steps : [{ billing: "any", account: "any", filter: "any", sort: "order" }];
-    const used = new Set(), order = [], stepAt = [], rules = [];
+    const used = new Set(), order = [], stepAt = [], rules = [], stages = [];
     steps.forEach((rawStep, index) => {
       const step = { billing: "any", account: "any", filter: "any", sort: "order", ...rawStep };
-      const applicable = models.map((_, idx) => idx).filter((idx) => matchBilling(step.billing, models[idx].info) && matchFilter(step.filter, models[idx].info) && matchModelFilter(step.account, models[idx].info));
-      const allShown = sortedCandidates(step.sort, accountFilter(step.account, applicable));
-      const remaining = applicable.filter((idx) => !used.has(idx));
-      const candidates = sortedCandidates(step.sort, accountFilter(step.account, remaining));
-      // 规则 4 只排序：这条优先级把过滤后的所有候选按指标排进来，
-      // 不是只挑第一个。后面的规则只能拿尚未被前面选中的模型。
+      const all = models.map((_, idx) => idx);
+      const input = all.filter((idx) => !used.has(idx));
+      // 四列按 1→2→3→4 串联：后列只缩小前列结果，不能用额度筛选
+      // 先替账户代表挑另一个模型，也不能把规则 1 未允许的模型带回来。
+      const billed = input.filter((idx) => matchBilling(step.billing, models[idx].info));
+      const represented = accountFilter(step.account, billed);
+      const filtered = represented.filter((idx) => matchFilter(step.filter, models[idx].info));
+      const candidates = sortedCandidates(step.sort, filtered);
       const selected = candidates.slice();
       for (const idx of selected) if (!used.has(idx)) { used.add(idx); order.push(idx); stepAt[idx] = index; }
-      rules.push({ index, step, label: ruleLabel(step), applicable: allShown, remaining, candidates, selected, runtimeSelected: candidates[0] ?? null, runtimeRandom: step.sort === "random" });
+      // applicable 只用于“适用模型是否已被前序规则选走”的提示，同样按四列串联。
+      const applicable = sortedCandidates(step.sort, accountFilter(step.account, all.filter((idx) => matchBilling(step.billing, models[idx].info)))
+        .filter((idx) => matchFilter(step.filter, models[idx].info)));
+      rules.push({ index, step, label: ruleLabel(step), applicable, remaining: candidates, candidates, selected, runtimeSelected: candidates[0] ?? null, runtimeRandom: step.sort === "random" });
+      stages.push({ index, input, billing: billed, account: represented, filter: filtered, sort: candidates, final: [] });
     });
     const fallback = [];
     // 前三列都没命中的模型按组内原顺序兜底，不因缺排序指标被丢掉。
     for (let idx = 0; idx < models.length; idx++) if (!used.has(idx)) fallback.push(idx);
     for (const idx of fallback) { order.push(idx); stepAt[idx] = -1; }
-    // 与运行时一致：正在避让的供应商排到最后，但不会丢失模型。
+    // 与运行时一致：正在避让/休息的模型排到最后，但不会丢失模型。
+    // AVOID/MODEL_AVOID 是中间件进程内状态，页面只有 DATA.avoid 与 resting。
     const avoid = routingData.avoid || {};
     const kept = [], deferred = [];
     for (const idx of order) {
@@ -2485,7 +2576,8 @@
       else kept.push(idx);
     }
     const finalOrder = kept.concat(deferred);
-    return { ...group, models, rules, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback };
+    for (const stage of stages) stage.final = finalOrder.filter((idx) => stage.sort.includes(idx));
+    return { ...group, models, rules, stages, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback };
   }
 
   function previewGroupContext(group) {
@@ -2518,8 +2610,8 @@
   function previewModelCell(model) {
     const label = previewModelLabel(model);
     return '<span class="rp-pn">' + esc(label.provider) + "</span>" +
-      (label.account ? '<span class="rp-acct" title="' + esc(label.account) + '">' + esc(label.account) + "</span>" : "") +
-      '<span class="rp-model">' + esc(label.name) + "</span>" +
+      (label.account && label.account !== label.provider ? '<span class="rp-acct" title="' + esc(label.account) + '">' + esc(label.account) + "</span>" : "") +
+      '<span class="rp-model">' + esc(label.name) + (finite(model.info?.tps) && model.info.tps > 0 ? '<span class="rp-speed"> ' + Math.round(model.info.tps) + 'tok/s</span>' : '') + "</span>" +
       (model.via ? '<span class="rp-via">子路由组 ' + esc(model.via) + "</span>" : "");
   }
 
@@ -2544,23 +2636,6 @@
     const why = source === "inferred" ? inferredTitle({ ...m, perUnitFrom: info.perUnitFrom || m?.perUnitFrom }) : manualSourceTitle(source);
     const star = ["manual", "shared", "inferred"].includes(source) ? manualStar(why) : "";
     return '<span class="perv"><span class="mono">' + esc(fmtTok(value, cnUnits())) + "</span>" + star + "</span>";
-  }
-
-  function previewMetric(rule, model) {
-    if (rule === "order") return "组内原顺序";
-    if (rule === "random") return "组内原顺序（运行时随机）";
-    const info = model.info || {};
-    if (rule === "soonest") return hasOwn(info, "expireAt") && finite(info.expireAt) ? (fmtExpiry(info.expireAt)?.text || "无") : "无";
-    if (rule === "expiringEnduranceMost" || rule === "expiringEnduranceLeast") return finite(info.expireTokens) ? "≈ " + fmtTok(info.expireTokens, cnUnits()) + " token" : "无";
-    if (rule === "totalEnduranceMost" || rule === "totalEnduranceLeast") return finite(info.totalTokens) ? "≈ " + fmtTok(info.totalTokens, cnUnits()) + " token" : "无";
-    if (rule === "pricey" || rule === "cheap") {
-      if (!finite(info.price)) return "无";
-      return info.price > 0 ? "$" + fmtNum(info.price, false) + " /M" : "免费";
-    }
-    if (rule === "smartest") return finite(info.intelligence) ? "能力 " + (+info.intelligence.toFixed(1)) : "无";
-    if (rule === "speed") return finite(info.ttft) ? fmtTok(info.ttft, cnUnits()) + " ms" : "无";
-    if (rule === "durable") return finite(info.perUnit) ? fmtTok(info.perUnit, cnUnits()) + " token" : "无";
-    return "无";
   }
 
   function previewExpirySource(model) {
@@ -2621,47 +2696,26 @@
       det.innerHTML = '<div class="empty-card"><span class="t">' + esc(raw.name || raw.id) + ' 里还没有模型</span><span class="d">把模型放进这个路由组后即可预览。</span></div>';
       return;
     }
-    const mkRow = (idx, k, metricText) => {
-      const model = preview.models[idx];
-      return "<tr>" +
-        '<td class="rp-i">' + (k + 1) + "</td>" +
-        '<td class="rp-p">' + previewModelCell(model) + "</td>" +
-        '<td class="rp-q">' + previewQuotaCell(model) + "</td>" +
-        '<td class="rp-u">' + previewPerUnitCell(model) + "</td>" +
-        '<td class="rp-e">' + previewExpiryCell(model) + "</td>" +
-        (metricText != null ? '<td class="rp-metric">' + esc(metricText) + "</td>" : "") +
-        "</tr>";
+    const mkRow = (idx, k) => {
+      const model = preview.models[idx], ability = model.info?.intelligence ?? model.model?.intelligence;
+      return '<tr><td class="rp-i">' + (k + 1) + '</td><td class="rp-p">' + previewModelCell(model) + '</td>' +
+        '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
+        '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(+ability.toFixed(1)) : '<span class="dim">—</span>') + '</td></tr>';
     };
-    const headFor = (withMetric) => "<tr><th>#</th><th>供应商 / 模型</th><th>账号额度</th><th>1额度约耗</th><th>最快过期</th>" + (withMetric ? "<th>规则指标</th>" : "") + "</tr>";
-    // 按规则分组：每条规则只显示它新选中的模型，后面的规则绝不重复前面的模型。
-    const byStep = new Map();
-    preview.order.forEach((idx, k) => {
-      const st = preview.steps[k];
-      const key = st == null || st < 0 ? -1 : st;
-      if (!byStep.has(key)) byStep.set(key, []);
-      byStep.get(key).push(idx);
-    });
+    const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约耗 token</th><th>最快过期</th><th>模型能力</th></tr>';
+    const tableFor = (indices) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k)).join('') + '</tbody></table>';
+    const stageNames = [['billing', '1 · 计费方式'], ['account', '2 · 账户/模型'], ['filter', '3 · 适用额度'], ['sort', '4 · 排序']];
     const ruleSections = (preview.rules || []).map((rule) => {
-      const picked = byStep.get(rule.index) || [];
-      let runtime = "";
-      if (picked.length && rule.runtimeSelected != null && rule.step.sort !== "order") {
-        const chosen = previewModelLabel(preview.models[rule.runtimeSelected]);
-        runtime = rule.runtimeRandom ? "运行时随机选择；下面按组内原顺序展示" : "运行时优先选择：" + chosen.provider + " · " + chosen.name;
-      }
-      const body = picked.length
-        ? '<table class="rp-table"><thead>' + headFor(true) + "</thead><tbody>" +
-          picked.map((idx, k) => mkRow(idx, k, previewMetric(rule.step.sort, preview.models[idx]))).join("") + "</tbody></table>"
-        : '<p class="rp-note">该规则没有新增模型' + (rule.applicable.length ? "（适用模型已被前序规则选走）" : "（没有适用模型）") + "</p>";
-      return '<section class="rp-rule"><h4>第 ' + (rule.index + 1) + " 条规则</h4>" +
-        '<div class="rp-ruleset">' + previewRuleChips(rule.label) + "</div>" +
-        (runtime ? '<p class="rp-runtime">' + esc(runtime) + "</p>" : "") + body + "</section>";
-    }).join("");
-    const fallbackPicked = byStep.get(-1) || [];
-    const fallbackSection = fallbackPicked.length
-      ? '<section class="rp-rule rp-fallback"><h4>兜底顺序</h4><p class="rp-runtime">没有被任何规则选中的模型，按组内原顺序排在最后</p>' +
-        '<table class="rp-table"><thead>' + headFor(false) + "</thead><tbody>" +
-        fallbackPicked.map((idx, k) => mkRow(idx, k, null)).join("") + "</tbody></table></section>"
-      : "";
+      const stage = preview.stages?.[rule.index] || {};
+      const picked = stage.final || rule.selected || [];
+      const phases = stageNames.map(([key, title]) => '<details class="rp-stage"><summary>' + title + ' · ' + (stage[key]?.length || 0) + ' 个模型</summary>' +
+        (stage[key]?.length ? tableFor(stage[key]) : '<p class="rp-note">这一列没有适用模型</p>') + '</details>').join('');
+      const runtime = rule.runtimeRandom ? '<p class="rp-runtime">实际请求随机选择；此处保持组内原顺序供逐模型模拟核对。</p>' : '';
+      return '<section class="rp-rule"><h4>第 ' + (rule.index + 1) + ' 条规则</h4><div class="rp-ruleset">' + previewRuleChips(rule.label) + '</div>' + runtime + phases +
+        (picked.length ? tableFor(picked) : '<p class="rp-note">该规则没有新增模型' + (rule.applicable.length ? '（适用模型已被前序规则选走）' : '（没有适用模型）') + '</p>') + '</section>';
+    }).join('');
+    const fallbackSection = preview.fallback.length ? '<section class="rp-rule rp-fallback"><h4>兜底顺序</h4><p class="rp-runtime">没有被任何规则选中的模型；避让中的模型会延后。</p>' + tableFor(preview.order.filter((idx) => preview.fallback.includes(idx))) + '</section>' : '';
+    const finalSection = '<section class="rp-rule rp-final"><h4>最终顺序 · 逐模型模拟</h4>' + tableFor(preview.order) + '</section>';
     const now = routeDisplay(raw.routing);
     const same = now === s.name;
     const note = same
@@ -2670,8 +2724,8 @@
     det.innerHTML = '<div class="rp-head"><h3>' + esc(raw.name || raw.id) + "</h3>" +
       '<span class="dim">' + esc(now) + " · 会话保持 " + esc(raw.affinity || "自动") + " · 上下文 " + esc(raw.context || "自动") + " · 共 " + preview.order.length + " 个模型</span></div>" +
       note +
-      ruleSections + fallbackSection +
-      '<p class="rp-note">每条规则按该规则的排序列出所有尚未被更早规则选中的模型；同一指标相同的模型保持路由组原顺序。所有规则都没选中的模型进入「兜底顺序」。</p>' +
+      ruleSections + fallbackSection + finalSection +
+      '<p class="rp-note">每条规则按该规则的排序列出所有尚未被更早规则选中的模型。四列依次缩小候选，缺指标稳定放在本规则末尾；已知指标并列时按规则比较到期时间。所有规则都没选中的模型进入「兜底顺序」。预览包含页面未保存的本地覆盖，不代表宿主最后保存的状态。</p>' +
       '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>';
   }
 
@@ -3160,15 +3214,29 @@
     clearTimeout(jobPollTimer);
     pollJobs();
     toast("正在启动指纹测试…");
-    await flushSave(false);
-    clearTimeout(jobPollTimer);
-    pollJobs();
-    renderFingerprint();
+    try {
+      if (!window.IRFingerprintPage?.launch) throw new Error("指纹测试启动脚本未加载，请重新打开插件页面");
+      await window.IRFingerprintPage.launch({
+        request: state.options.irFingerprint,
+        setOptions: async (request) => {
+          state.options = { ...state.options, irFingerprint: request };
+          const saved = await flushSave(false);
+          if (!saved) throw new Error("指纹测试启动请求未保存");
+        },
+      });
+    } catch (err) {
+      pendingJobs.delete("fingerprint");
+      state.fpBusy = false;
+      state.jobs = { ...state.jobs, fingerprint: { phase: "error", token, error: String(err?.message || err) } };
+      renderFingerprint();
+      toast("指纹测试启动失败：" + String(err?.message || err), "bad");
+    }
   }
   // 取消正在跑的测试：页面立即恢复测试前的样子，取消意图同时写进 options。
   // 宿主可能正 await 着，magpie 也会因为 options.set 重启宿主；新宿主看到
   // 取消 token 会把这次测试按「已取消」收尾，旧宿主在飞的请求随 dispose 中断。
   function fpCancel() {
+    window.IRFingerprintPage?.cancel();
     const job = state.jobs?.fingerprint || {};
     if (job.phase !== "running" || !job.token) return;
     const token = Number(job.token);
@@ -3293,11 +3361,12 @@
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
           (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
-        '</div>' + progress +
+        '</div>' + progress + '<div id="fpDialogue" aria-live="polite"></div>' +
       '</section>' +
       (openRecord ? fpResultCard(openRecord)
         : '<div class="empty-card"><span class="t">还没有指纹结果</span><span class="d">选定模型后点「开始测试」，完成后这里会列出与参考库最相似的前 10 个模型。测试前不会改动 magpie 的任何配置。</span></div>') +
       (records.length ? fpHistoryCard(records) : "");
+    window.IRFingerprintPage?.renderDialogue(document.getElementById("fpDialogue"), job);
   }
   function fpResultCard(record) {
     const results = Array.isArray(record.results) ? record.results : [];
@@ -3455,8 +3524,54 @@
   }
 
   // ── 设置 ────────────────────────────────────────────
-  // 只做一次：把「跟随 upstreamGuard」的老配置补成显式的 messageGuard。
-  let guardMigrated = false;
+  const BRIDGE_POLL_MS = 10000;
+  const BRIDGE_STALE_MS = 45000;
+  let bridgePollTimer = 0;
+  let bridgePollGeneration = 0;
+  let bridgeMarkup = "";
+  function bridgePageVisible() { return state.tab === "settings" && !document.hidden; }
+  function updateBridgeStatus() {
+    const el = document.getElementById("bridgeInfo");
+    if (!el) return;
+    const next = bridgeStatusMarkup();
+    if (next !== bridgeMarkup) { el.innerHTML = next; bridgeMarkup = next; }
+  }
+  async function pollBridgeStatus(generation) {
+    if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+    try {
+      const snapshot = await readJobsSnapshot();
+      if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+      if (!pendingJobs.has("bridge")) state.jobs = { ...state.jobs, bridge: snapshot.bridge || null };
+    } catch { /* 保留旧时间戳，超过有效期自动降为未确认。 */ }
+    if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+    updateBridgeStatus();
+    bridgePollTimer = setTimeout(() => pollBridgeStatus(generation), BRIDGE_POLL_MS);
+  }
+  function syncBridgePolling() {
+    clearTimeout(bridgePollTimer);
+    const generation = ++bridgePollGeneration;
+    if (bridgePageVisible()) {
+      updateBridgeStatus();
+      void pollBridgeStatus(generation);
+    }
+  }
+  document.addEventListener("visibilitychange", syncBridgePolling);
+  addEventListener("pagehide", () => { clearTimeout(bridgePollTimer); bridgePollGeneration++; });
+  addEventListener("pageshow", syncBridgePolling);
+  function bridgeStatusMarkup() {
+    const bridge = state.jobs?.bridge || {};
+    const checkedAt = Number(bridge.checkedAt) || 0;
+    const expiresAt = Number(bridge.expiresAt) || (checkedAt ? checkedAt + BRIDGE_STALE_MS : 0);
+    const stale = !expiresAt || Date.now() >= expiresAt;
+    const testing = bridge.phase === "testing";
+    const online = !testing && !stale && (bridge.connected === true || bridge.phase === "connected");
+    const text = testing ? "正在测试" : stale ? "未确认（状态已过期）" : online ? "已连接" : bridge.phase === "error" ? "连接异常" : "未连接";
+    return '<div class="bridge-status" role="status" aria-live="polite"><span class="bridge-lamp' + (online ? ' online' : !testing && !stale && bridge.phase === 'error' ? ' error' : '') + '" aria-hidden="true"></span><b>本机 DSH</b><span>' + text + '</span>' +
+      '<button class="btn" type="button" data-bridge-test' + (testing ? ' disabled' : '') + '>' + (testing ? '<span class="rp-spin" aria-hidden="true"></span> 测试中…' : '测试连通性') + '</button></div>' +
+      (bridge.checkedAt ? '<p class="setting-note">上次检查 ' + esc(fmtTime(bridge.checkedAt) || '') + (bridge.peer ? ' · ' + esc(bridge.peer) : '') + '</p>' : '') +
+      (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
+      (!online ? '<p class="setting-note warning-note">未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与避让；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续由本机桥接服务负责。</p>');
+  }
   function renderSettings(focusKey) {
     // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
     // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
@@ -3514,13 +3629,7 @@
     const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";
     const guardOn=st.upstreamGuard===true;
     const keywords=Array.isArray(st.upstreamKeywords)?st.upstreamKeywords:["API不可调用"];
-    // 老配置只有一个开关：messageGuard 缺省时跟随 upstreamGuard。这里把那个
-    // 有效值落成显式的，之后两张卡各管各的，不会再「一起亮、一起灭」。
-    if(st.messageGuard===undefined&&guardOn&&!guardMigrated){
-      guardMigrated=true;
-      state.settings={...state.settings,messageGuard:true};
-      touchConfig();
-    }
+    // 只呈现旧配置有效值；渲染绝不自动写入设置。
     const messageOn=st.messageGuard===true;
     const messageKeywords=Array.isArray(st.messageKeywords)?st.messageKeywords:[];
     const rowHtml=(r)=>{
@@ -3533,25 +3642,27 @@
       '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
       '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
       '<p class="setting-note"><b>能力指数</b>：续航页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当依赖；之后每次刷新模型库，按 新依赖分 ÷ 旧依赖分 × 原值（四舍五入、夹在 0–100）同步，并重新挑依赖。例：A=60，依赖 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
-      '<section class="set-group"><div class="set-group-head"><h2>上游回复（content）异常时跳过</h2><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
+      '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-group-body" id="bridgeInfo">'+bridgeStatusMarkup()+'</div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
       '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
       '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
-      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效；不影响下面的上游错误处理。")+'</p></div></section>'+
-      '<section class="set-group"><div class="set-group-head"><h2>上游错误（message）处理</h2><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
-      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于错误包装，和上一张卡的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的避让。400/403/404/422 是硬拒绝：出现一次就避让 15 分钟，下次请求不再先撞同一个模型。</p>'+
+      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效；不影响下面的上游错误处理。")+'</p></div></div>'+
+      '<div class="set-subsection"><div class="set-subhead"><h3>上游错误（message）处理</h3><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
+      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别错误包装（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于错误包装，和上面的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的避让。400/403/404/422 是硬拒绝：出现一次就避让 15 分钟，下次请求不再先撞同一个模型。</p>'+
       '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<p class="setting-note"><b>自动重发尚不可用</b>：0.8.0 的文本匹配重发方案已安全停用；即使保留旧开关，也不会改写模型。当前仅检测异常并记录避让，不承诺自动重发或当次改道。公开中间件缺少可信会话标识和流结束回调，不能安全推断另一条同文本请求是重试。</p></div></section>'+
+      '<p class="setting-note">上游异常自动继续需要本机 DSH 连通，并以本机桥接服务执行结果为准；离线时仅检测异常并记录避让，不推断同文本请求是重试，不承诺当次改道。</p></div></div></section>'+
       '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按续航从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
       '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
-      '<section class="set-group"><div class="set-group-head"><h2>图片重复发送</h2><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复发送"></button></div>'+
-      '<div class="set-group-body"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p>'+
-      '<div class="set-row"><div class="lbl"><b>JPEG 标准化</b><span>发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改</span></div><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
-      '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></section>';
+      '<section class="set-group image-group"><div class="set-group-head"><h2>图片预处理</h2></div><div class="set-subsection"><div class="set-subhead"><h3>图片重复请求</h3><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复请求"></button></div>'+
+      '<div class="set-group-body"><p class="setting-note">同一 magpie session 中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张内联图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p></div></div>'+
+      '<div class="set-subsection"><div class="set-subhead"><h3>JPEG 标准化</h3><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
+      '<div class="set-group-body"><p class="setting-note">发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改。</p>'+
+      '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></div></section>';
+    bridgeMarkup = bridgeStatusMarkup();
     // 重画完成后把滚动位置放回去。下一帧只在「确实被布局夹回 0」时补一次：
     // 不能无条件写回，否则用户在这一帧里滚到别处也会被拽回旧位置。
     if (pageEl) {
@@ -3564,6 +3675,16 @@
     }
   }
   $("#settings").addEventListener("click",async(e)=>{
+    if(e.target.closest("[data-bridge-test]")){
+      const token=Date.now();
+      state.options={...state.options,irBridgeTestAt:token};
+      markPending("bridge",token);
+      state.jobs={...state.jobs,bridge:{...state.jobs?.bridge,phase:"testing",token}};
+      renderSettings();
+      const saved=await flushSave(false);
+      if(!saved){pendingJobs.delete("bridge");state.jobs={...state.jobs,bridge:{phase:"error",connected:false,error:"连通性测试请求未保存，请重试",token}};renderSettings();return;}
+      clearTimeout(jobPollTimer);pollJobs();return;
+    }
     if(e.target.closest("[data-library-refresh]")){
       const token=Date.now();state.options={...state.options,irLibraryRefreshAt:token};
       state.jobs={...state.jobs,library:{phase:"downloading",receivedBytes:0,totalBytes:null}};

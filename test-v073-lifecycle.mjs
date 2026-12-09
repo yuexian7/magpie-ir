@@ -1,134 +1,44 @@
-import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const SRC = dirname(fileURLToPath(import.meta.url));
-const roots = [];
-const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
-const waitFor = async (fn, ms = 8000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    let value = null;
-    try { value = await fn(); } catch { value = null; }
-    if (value) return value;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error("waitFor timeout");
-};
-let hits = 0, delay = 0;
-const pins = [];
-// 0.7.5：指纹先查 /v1/magpie/accounts 拿账号 pin，再带 X-Magpie-Account
-// 发题。只有 POST 才算「发了一道题」；GET 是核对，不计入 hits。
-const server = createServer((req, res) => {
-  if (req.method === "GET" && String(req.url || "").startsWith("/v1/magpie/accounts")) {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ data: [{ provider: "p", id: "a1", pin: "p/a1", label: "a", user: "a", on: true, models: [{ id: "p/m" }] }] }));
-    return;
-  }
-  req.resume(); req.on("end", () => {
-    hits++;
-    pins.push(req.headers["x-magpie-account"]);
-    setTimeout(() => {
-      if (res.destroyed) return;
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write("data: " + JSON.stringify({ model: "p/m", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
-      res.write("data: [DONE]\n\n"); res.end();
-    }, delay);
-  });
-});
-await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const gateway = "http://127.0.0.1:" + server.address().port;
-const detector = { builtAt: "2027-01-01T00:00:00.000Z", analyze: (outputs) => ({ decision: "scored", used_outputs: outputs.length, results: [{ model: "x", display_name: "X", score: 0.9 }] }) };
-function workspace(name) {
-  const work = mkdtempSync(join(tmpdir(), name)); roots.push(work);
-  const cfg = join(work, "cfg"); mkdirSync(cfg);
-  for (const f of ["host.js", "routing-core.mjs", "package.json"]) cpSync(join(SRC, f), join(work, f));
-  for (const d of ["lib", "page", "vendor"]) cpSync(join(SRC, d), join(work, d), { recursive: true });
-  const write = (file, value) => writeFileSync(join(cfg, file), JSON.stringify(value, null, 2));
-  write("providers.json", { providers: [{ id: "p", models: ["m"] }], groups: [], groupOrder: [] });
-  write("plugin-providers.json", [{ id: "p", name: "P", accounts: [{ accountId: "a" }], models: [{ id: "m", name: "M", rate: 1 }] }]);
-  write("quotas.json", {}); write("quota-history.json", {}); write("credits-daily.json", {}); write("settings.json", {});
-  writeFileSync(join(cfg, "usage.jsonl"), "");
-  return { work, cfg };
-}
-function publisher(cfg) {
-  return (options) => {
-    const { fpTestDetector, fpTestBankLoader, ...plain } = options;
-    const tmp = join(cfg, "plugins.tmp");
-    writeFileSync(tmp, JSON.stringify({ plugins: [{ spec: join(cfg, ".."), options: plain }] }));
-    renameSync(tmp, join(cfg, "plugins.json"));
-  };
-}
-const base = (token) => ({ disableModelLibrary: true, manualPollMs: 20, quotaPollMs: 60000, irRefreshAt: 0,
-  fingerprintGateway: gateway, irFingerprint: { token, providerId: "p", modelId: "m", modelName: "M", rounds: 1 },
-  schemes: [{ id: "builtin-endurance", name: "Smart", builtin: true, enabled: true, steps: [] }], settings: {} });
-
+// Host lifecycle acceptance for static page intents and private detached worker.
+// Pure resume/ownership/retry tests remain in fp-run core suites.
+import assert from 'node:assert/strict';
+import {cpSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {runPageWorker} from './lib/fp-service.mjs';
+import {prepare,dir,putOnce,finish,terminal} from './lib/fp-mailbox.mjs';
+import {fakeGateway,tempRoot,request,until,sleep,history,json} from './research/fp-test-support.mjs';
+const gw=await fakeGateway({hold:true});const root=tempRoot('ir-v073-mailbox-');const cfg=join(root,'cfg');mkdirSync(cfg);
+cpSync('host.js',join(root,'host.js'));cpSync('routing-core.mjs',join(root,'routing-core.mjs'));
+for(const f of ['providers.json','quotas.json','quota-history.json','credits-daily.json','settings.json'])writeFileSync(join(cfg,f),JSON.stringify(f==='providers.json'?{providers:[{id:'p',models:['m']}],groups:[]}:{}));
+writeFileSync(join(cfg,'plugin-providers.json'),JSON.stringify([{id:'p',name:'P',accounts:[{accountId:'a'}],models:[{id:'m',name:'M',rate:1}]}]));writeFileSync(join(cfg,'usage.jsonl'),'');
+let active=request(7100000002),options={disableModelLibrary:true,manualPollMs:20,quotaPollMs:60000,irRefreshAt:0,fingerprintGateway:gw.url,irFingerprint:active,schemes:[],settings:{}};
+const save=()=>writeFileSync(join(cfg,'plugins.json'),JSON.stringify({plugins:[{spec:root,options}]}));
+const host=(await import(pathToFileURL(join(root,'host.js')).href)).default;
+const plugins=[];const launch=()=>{save();const p=host({directory:cfg},options);plugins.push(p);return p;};
+const jobs=()=>json(join(root,'.ir-jobs.json'))||{};
 try {
-  // 参考库准备阶段取消：loader 被人为停住，取消必须直接终局且不能发任何题。
-  {
-    const { work, cfg } = workspace("ir-v073-bank-");
-    const publish = publisher(cfg);
-    let release;
-    const barrier = new Promise((resolve) => { release = resolve; });
-    const token = 7_100_000_001;
-    const options = { ...base(token), fpTestBankLoader: () => barrier };
-    publish(options);
-    const host = (await import(pathToFileURL(join(work, "host.js")).href)).default;
-    const plugin = host({ directory: cfg }, options);
-    const jobs = () => readJson(join(work, ".ir-jobs.json")) || {};
-    await waitFor(() => jobs().fingerprint?.stage === "bank" ? true : null);
-    publish({ ...options, irFingerprintCancel: { token: token + 1, of: token } });
-    const cancelled = await waitFor(() => jobs().fingerprint?.phase === "cancelled" ? jobs().fingerprint : null, 3000);
-    assert.equal(cancelled.token, token);
-    assert.equal(hits, 0);
-    assert.equal(readJson(join(work, ".ir-state.json")).lastFingerprint, token);
-    assert.equal(existsSync(join(work, ".ir-fp-run.json")), false);
-    release({ detector, builtAt: detector.builtAt });
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(jobs().fingerprint.phase, "cancelled");
-    assert.equal(hits, 0);
-    await plugin.dispose();
-    console.log("ok bank preparation cancellation has no requests or late writes");
-  }
-
-  // options.set 重建宿主不是用户取消：dispose 中断旧请求、释放 owner，下一实例立即续跑。
-  {
-    const { work, cfg } = workspace("ir-v073-restart-");
-    const publish = publisher(cfg);
-    const token = 7_100_000_002;
-    const options = { ...base(token), fpTestDetector: detector };
-    publish(options); hits = 0; delay = 2000;
-    const host = (await import(pathToFileURL(join(work, "host.js")).href)).default;
-    const first = host({ directory: cfg }, options);
-    await waitFor(() => hits >= 3 ? true : null);
-    // 每个请求都必须带账号 pin（URL 编码后的 “p/a1”），否则 magpie 会自己路由。
-    assert.equal(pins.length, 3);
-    assert.equal(pins.every((p) => decodeURIComponent(String(p || "")) === "p/a1"), true);
-    await first.dispose();
-    const handoff = readJson(join(work, ".ir-fp-run.json"));
-    assert.equal(handoff.phase, "running");
-    assert.equal(handoff.owner.at, 0);
-    assert.equal(handoff.rounds[0].samples.some((s) => s.state === "done"), false);
-    assert.equal(readJson(join(work, ".ir-state.json")).lastFingerprint || 0, 0);
-
-    hits = 0; delay = 0;
-    const second = host({ directory: cfg }, options);
-    const jobs = () => readJson(join(work, ".ir-jobs.json")) || {};
-    const done = await waitFor(() => jobs().fingerprint?.phase === "done" ? jobs().fingerprint : null, 5000);
-    assert.equal(done.token, token);
-    assert.equal(hits, 3);
-    // 先等终局收尾：job 写 done 之后才清理运行文件，不能在这两步之间检查。
-    await waitFor(() => !existsSync(join(work, ".ir-fp-run.json")) ? true : null, 3000);
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(jobs().fingerprint.phase, "done");
-    await second.dispose();
-    console.log("ok restart handoff resumes immediately and late writes stay done");
-  }
-} finally {
-  server.close();
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
-}
-console.log("fingerprint v0.7.3 lifecycle ok");
+ // Bank cancellation must complete without waiting for the loader, and late
+ // loader completion cannot open the gateway or publish a result.
+ const bankRoot=tempRoot(),token=7100000001;prepare(bankRoot,token);putOnce(join(dir(bankRoot,token),'request.json'),{target:request(token),gateway:gw.url,at:Date.now()});
+ let release;const barrier=new Promise(r=>release=r);
+ const pending=runPageWorker({root:bankRoot,token,preflight:async()=>({ok:true,pin:'fixture-pin',model:'p/m',account:'a'}),detectorLoader:()=>barrier});
+ await until('bank',()=>json(join(dir(bankRoot,token),'status.json'))?.stage==='bank');finish(bankRoot,{token,phase:'cancelled'});await pending;
+ release({detector:{analyze(){throw new Error('not called');}}});await sleep(100);assert.equal(gw.seen.chats,0);assert.equal(terminal(bankRoot,token).job.phase,'cancelled');assert.equal(history(bankRoot).length,0);
+ console.log('ok bank cancellation has no requests or late history');
+ // Real host starts worker once; dispose/reload leaves its existing sockets
+ // alive and does not dispatch a second set of potentially billable samples.
+ const first=launch();await until('three requests',()=>gw.seen.chats===3);const pid=json(join(dir(root,active.token),'worker.json')).pid;
+ assert.equal(gw.seen.pins.every(p=>p==='fixture-pin-0'),true);await first.dispose();const second=launch();await sleep(150);
+ assert.equal(gw.seen.chats,3);assert.equal(gw.seen.aborted,0);assert.equal(json(join(dir(root,active.token),'worker.json')).pid,pid);
+ gw.release();await until('host harvest',()=>jobs().fingerprint?.phase==='done');assert.equal(gw.seen.chats,3);assert.equal(history(root).length,1);assert.equal(history(root)[0].samples.length,3);await until('terminal cursor committed',()=>json(join(root,'.ir-state.json'))?.lastFingerprint===active.token);assert.equal(json(join(root,'.ir-state.json')).lastFingerprint,active.token);
+ console.log('ok host restart preserves worker and fixed-account requests without replay');
+ // Explicit page cancel token gets relayed by the current host, truly aborts
+ // sockets, never publishes a late result, and new token immediately retests.
+ gw.hold();active=request(active.token+1);options={...options,irFingerprint:active};save();await until('next three',()=>gw.seen.chats===6);
+ options={...options,irFingerprintCancel:{token:active.token+1,of:active.token}};save();await until('cancelled job',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='cancelled');await until('upstream aborted',()=>gw.seen.aborted===3);
+ gw.release();await sleep(100);assert.equal(history(root).length,1);
+ active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;save();await until('retest done',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='done');assert.equal(gw.seen.chats,9);assert.equal(history(root).length,2);
+ const progress=readFileSync(join(root,'page','fp-progress.js'),'utf8');assert.equal(progress.includes('fixture-pin'),false);assert.equal(progress.includes('NO_RAW_UPSTREAM_TEXT'),false);assert.equal(progress.includes('dialogue'),true);
+ await second.dispose();console.log('ok explicit cancellation interrupts upstream; immediate new token retests once');
+}finally{for(const p of plugins)await p.dispose();const {managePageFingerprint}=await import('./lib/fp-host.mjs');await managePageFingerprint({root,request:active,cancel:{of:active.token},gateway:gw.url});await gw.close();}
+console.log('fingerprint static-page lifecycle ok');

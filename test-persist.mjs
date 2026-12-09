@@ -9,40 +9,28 @@
 // 为什么要在临时目录里跑：host 把结果写到「自己所在目录」的 page/data.js，
 // 而真实的 magpie 进程每 30 秒也会写同一份文件。直接读会被它覆盖，
 // 测试就会时对时错。复制一份插件到临时目录，各写各的，结果才确定。
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// 配置目录：优先环境变量，否则用 Windows 用户目录（bash 里的 $HOME 可能是沙箱假路径）
-const CFG = process.env.IR_CFG || join(homedir(), ".config", "magpie");
+// Isolate the *configuration* as well as the plugin output. With the real
+// plugins.json, the watcher legitimately replaces the fixture options at any time.
 const SRC = dirname(fileURLToPath(import.meta.url));
 const WORK = mkdtempSync(join(tmpdir(), "ir-persist-"));
-
-// 只复制 host 需要的那几样，别把 research 里的大文件拖进来
+const CFG = join(WORK, "cfg"); mkdirSync(CFG); mkdirSync(join(WORK, "page"));
 for (const f of ["host.js", "routing-core.mjs", "package.json"]) cpSync(join(SRC, f), join(WORK, f));
-for (const d of ["lib", "page"]) cpSync(join(SRC, d), join(WORK, d), { recursive: true });
-// 复制进来的 page/data.js 是「上一轮真实数据」的快照，里面本来就带着真实配置。
-// 不删掉的话，等待循环第一轮就会读到它并立刻判定通过，测的其实是 magpie 里
-// 已经存着的配置，而不是本用例写进去的那份（之前 10 条全挂的根因）。
-for (const f of ["data.js", "data-version.js", "jobs.js"]) rmSync(join(WORK, "page", f), { force: true });
-rmSync(join(WORK, "routing.mjs"), { force: true });
-rmSync(join(WORK, ".ir-state.json"), { force: true });
-
-// 账号不写死在代码里：从 magpie 的 plugin-providers.json 取第一个账号做验收样本，
-// 换机器或换账号都能跑；也可以用环境变量直接指定。
-function firstAccount(providerId) {
-  try {
-    const list = JSON.parse(readFileSync(join(CFG, "plugin-providers.json"), "utf8"));
-    const p = list.find((x) => x && x.id === providerId);
-    return p && p.accounts && p.accounts[0] ? String(p.accounts[0].accountId || "") : "";
-  } catch { return ""; }
-}
-const ACC = process.env.IR_FIXTURE_ACC || firstAccount("dumate") || "fixture-account";
-const TYPE_KEY = "dumate|" + ACC + "|kimi-k31";
-const SCOPE_KEY = "dumate|" + ACC + "|kimi-k31";
-const QUOTA_KEY = process.env.IR_FIXTURE_QUOTA || "workbuddy|" + (firstAccount("workbuddy") || "fixture-account");
+cpSync(join(SRC, "lib"), join(WORK, "lib"), { recursive: true });
+const save = (name, x) => writeFileSync(join(CFG, name), JSON.stringify(x));
+const ACC = "sample-account", WB = "quota-account";
+const TYPE_KEY = "dumate|" + ACC + "|kimi-k31", SCOPE_KEY = TYPE_KEY, QUOTA_KEY = "workbuddy|" + WB;
+const providers = [{ id: "dumate", models: ["kimi-k31"] }, { id: "workbuddy", models: ["model-w"] }];
+save("providers.json", { providers, groups: [] });
+save("plugin-providers.json", providers.map((p,i) => ({ id:p.id, name:p.id, accounts:[{accountId:i ? WB : ACC}], models:p.models.map(id=>({id,name:id,rate:1})) })));
+const window = (name, limit) => ({ name, limit, amount: limit, display: limit + " 积分" });
+save("quotas.json", { ["dumate/"+ACC]:{quota:{plan:"试用", windows:[window("通用", 1000)]}}, ["workbuddy/"+WB]:{quota:{windows:[window("通用", 800), window("奖励", 200)]}} });
+for (const f of ["quota-history.json", "credits-daily.json", "settings.json"]) save(f, {});
+writeFileSync(join(CFG,"usage.jsonl"), "");
 
 const opts = {
   disableModelLibrary: true,
@@ -55,6 +43,7 @@ const opts = {
 };
 
 const plugin = (await import(pathToFileURL(join(WORK, "host.js")).href)).default;
+save("plugins.json", { plugins: [{ spec: WORK, options: opts }] });
 const p = plugin({ directory: CFG }, opts);
 
 // 等到 page/data.js 真的写出「带了我的配置」的那一版，而不是死等 4 秒。
@@ -109,6 +98,7 @@ if (wb) {
   eq("总剩余额度跟着 w0 走", wb.totalLeft, q0 ? q0.left : null);
 } else { console.log("跳过 WorkBuddy：这行不存在"); }
 
-rmSync(WORK, { recursive: true, force: true });
+// The fixture must exercise all persistence checks, even on a clean machine.
+if (!m || !wb || pass + fail !== 11) throw new Error("synthetic persistence fixture incomplete");
 console.log("pass:", pass, "fail:", fail);
 process.exit(fail ? 1 : 0);
