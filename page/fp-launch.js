@@ -30,7 +30,7 @@
       const rows = Array.isArray(job?.dialogue) ? job.dialogue.slice(0, 9) : [];
       if (!rows.length) return;
       const heading = document.createElement('h3');
-      heading.textContent = '本次测试对话'; box.append(heading);
+      heading.textContent = '后台聊天测试对话'; box.append(heading);
       for (const item of rows) {
         const row = document.createElement('details'); row.open = true;
         const title = document.createElement('summary');

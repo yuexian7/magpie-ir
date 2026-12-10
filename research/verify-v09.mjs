@@ -10,6 +10,10 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 if (process.argv.includes('--staged')) {
   const temp = mkdtempSync(join(tmpdir(),'ir-v09-release-')), work=join(temp,'package'), home=join(temp,'home'), cfg=join(home,'.config','magpie');
   mkdirSync(work); mkdirSync(cfg,{recursive:true});
+  // Chrome resolves its default Windows profile from USERPROFILE/AppData. A
+  // synthetic home must be structurally valid or debugging rejects every profile.
+  mkdirSync(join(home,'AppData','Local'),{recursive:true});
+  mkdirSync(join(home,'AppData','Roaming'),{recursive:true});
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   const tree=git('write-tree'); git('checkout-index','--all','--prefix='+work.split('\\').join('/')+'/');
   if(tree!==git('write-tree'))throw new Error('index changed while exporting');

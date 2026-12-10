@@ -26,7 +26,11 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 
 // ---------------------------------------------------------------- 需求 3
 {
-  const lib = JSON.parse(readFileSync(join(HERE, ".ir-model-library.json"), "utf8"));
+  // Explicit deterministic fixture: a clean release clone has no maintainer cache.
+  const lib = { models: [
+    {id:"deepseek-v4-flash",name:"DeepSeek V4 Flash",providerId:"deepseek",releaseDate:"2026-04-24"},
+    {id:"deepseek-v4.1-flash-1017",name:"DeepSeek V4.1 Flash 1017",providerId:"deepseek",releaseDate:"2026-10-17"},
+  ] };
   const ix = createModelIndex(lib);
   const id = (q) => ix.lookup({ id: q })?.id || null;
   // 用户原话：deepseek-flash 一般指最新版的 deepseek flash。

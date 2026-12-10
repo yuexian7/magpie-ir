@@ -25,8 +25,8 @@ export function tempRoot(prefix='ir-fp-offline-'){
   seedBank(root);return root;
 }
 export const readAsset=(root,file,fallback='')=>existsSync(join(root,'page',file))?readFileSync(join(root,'page',file),'utf8'):fallback;
-export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id:'m'}]}],hold=false}={}){
-  const seen={accounts:0,chats:0,aborted:0,pins:[],auth:[],models:[],questions:[]};
+export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id:'m'}]}],hold=false,chatStatus=200,servedModel,omitStop=false,chunked=false}={}){
+  const seen={accounts:0,chats:0,ordinary:0,pages:0,aborted:0,pins:[],auth:[],models:[],questions:[],cookies:[],origins:[]};
   const pending=new Set();let held=hold;
   const srv=createServer(async(req,res)=>{
     const url=new URL(req.url,'http://127.0.0.1');
@@ -34,10 +34,19 @@ export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id
       seen.accounts++;const data=rows.map((r,i)=>({provider:r.providerId,label:r.account||r.providerId,pin:'fixture-pin-'+i,id:'account-'+i,on:true,models:r.models.map(m=>({id:r.providerId+'/'+(m.apiId||m.id)}))}));
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data}));return;
     }
-    if(req.method!=='POST'||url.pathname!=='/v1/chat/completions'){res.writeHead(404).end();return;}
-    let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);seen.chats++;seen.pins.push(req.headers['x-magpie-account']);seen.auth.push(req.headers.authorization);seen.models.push(body.model);seen.questions.push(body.messages.at(-1)?.content);
+    if(req.method==='GET'&&url.pathname==='/deepseek-chat/'){seen.pages++;res.writeHead(200,{'content-type':'text/html'});res.end('<!doctype html><title>magpie chat</title><script src="page.js"></script><main>offline built-in chat fixture</main>');return;}
+    if(req.method==='GET'&&url.pathname==='/deepseek-chat/page.js'){res.writeHead(200,{'content-type':'text/javascript'}).end('/* fixture page script: never automatically sends a message */');return;}
+    const dedicated=url.pathname==='/deepseek-chat/anthropic/v1/messages';
+    if(req.method!=='POST'||(!dedicated&&url.pathname!=='/v1/chat/completions')){res.writeHead(404).end();return;}
+    if(!dedicated)seen.ordinary++;
+    let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);seen.chats++;seen.pins.push(req.headers['x-magpie-account']);seen.auth.push(req.headers.authorization);seen.models.push(body.model);seen.questions.push(body.messages.at(-1)?.content);seen.cookies.push(req.headers.cookie);seen.origins.push(req.headers.origin);
     const send=()=>{pending.delete(send);if(res.destroyed)return;const values=Array.from({length:310},(_,i)=>String(1+(i*7+12)%355)).join(', ');
-      res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({model:body.model,choices:[{delta:{content:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');};
+      if(chatStatus!==200){res.writeHead(chatStatus,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'fixture failure'}}));return;}
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      if(!dedicated){res.end('data: '+JSON.stringify({model:body.model,choices:[{delta:{content:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');return;}
+      const events=[{type:'message_start',message:{model:servedModel??body.model,usage:{input_tokens:10}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'}},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:310}},...(!omitStop?[{type:'message_stop'}]:[])];
+      const stream=events.map(e=>'event: '+e.type+'\r\ndata: '+JSON.stringify(e)+'\r\n\r\n').join('');
+      if(chunked){for(let i=0;i<stream.length;i+=17)res.write(stream.slice(i,i+17));res.end();}else res.end(stream);};
     res.on('close',()=>{pending.delete(send);if(!res.writableEnded)seen.aborted++;});
     if(held)pending.add(send);else send();
   });

@@ -349,6 +349,19 @@
 - 真正运行 DSH 对端 heartbeat 0.1.1，与源码 0.2.0 不一致。配套 0.2.1 加 DSH Settings 原生入口、显式测试不被在途轮询吞掉、echo 后读健康快照；安装资产需通过原生插件管理器更新，不能只改源码。
 - IR 全量 test-*.mjs 0 个失败文件；生成中间件沙箱静态闸门、桥接 HTTP/跨项目恢复闭环、图片 18 项回归通过。跨项目用真实 IR 服务与 DSH 引擎从两个方向分别测试，断言发起端、时间、结果相同且测试不发会话消息。
 
+## 0.9.4 后台聊天修复
+
+- 用户要求：不再重复原指纹请求链路，后台使用 Magpie 内置聊天网页发三轮；失败只提供手动重试；DSH 不显示开发工作区；卸载旧独立图片规范化。
+- 实际入口 `/deepseek-chat/`，页面脚本 `/deepseek-chat/page.js`，专用消息路径 `/deepseek-chat/anthropic/v1/messages`。后台独立 Node 进程启动隔离 headless Chromium，加载实际网页后在页面内发同源请求，不使用真实用户浏览器、不创建前台 iframe，不回退普通 Chat Completions。
+- 默认三轮，每轮三题串行；每题一次。失败事件在采样状态落下后中止队列，内部停止映射为失败而不是用户取消。重试按钮重新确认额度并创建新 token，重载只读在途进度，不自动补题。
+- UI 同 token 的真实后台新鲜心跳可解除启动等待；本地/缺失/过期/未来心跳不可冒充后台应答。按所选账号模型映射取 API ID，避免借用别的账号同名模型。
+- 上游证据：`chatInner` 使用 request.Clone 并保留 `x-magpie-account`，只删除内容/编码/beta/cookie 等头；账号固定依赖这一 pin 契约。聊天 `message_start.model` 来自页面 cookie 选择，不是内部上游返回模型的独立认证，不能夸大身份验证。源码参考 https://github.com/yetone/magpie/blob/main/internal/gateway/chatpage.go 与 https://github.com/yetone/magpie/blob/main/internal/gateway/chatpage_messages.go 。
+- DSH-UAC 0.2.2 删除 UI 和设置默认的 irWorkspace，忽略历史字段，使用 Magpie 标准 ir-bridge 发现；源码构建及 80 项测试、离线包安装/payload/Cordis/SDK/Desktop 等价门禁通过。真实本机官方 CLI 更新尝试一次遇到 `ERR_PNPM_NO_OFFLINE_META`（devtools-protocol 元数据缺失），没有绕过供应链政策或转在线重试；profile 四个配置文件和其它插件版本未变，实际安装仍 0.2.1。
+- 旧 `magpie-image-normalize@1.0.0` 的唯一注册已删除，54→53，其它条目/lockfile/IR集成实现未动。9 个文件可恢复移至 Magpie `.trash` 隔离目录，逐文件哈希一致；真实 `magpie plugin list` 无旧条目或加载错误。
+
+- 单次真实三轮尝试在首题停止：私有 status 的挑战原文与网关 request-archive 原文精确匹配；该请求 agent 为 deepseek-chat、路径 `/v1/messages → /v1/chat/completions`，HTTP 403（上游 API 令牌余额受限），不是本轮 499。只发首题，无自动重试或后续题；真实三轮成功及参考库命中未验证。不能把离线九题成功当成实机成功。
+- 补修失败进度：未发出的八题由 runner 标记取消，但 UI 已完成请求数按实际 dialogue done/failed 计算，不再显示 9/9。错误只展示白名单 code 与有效 HTTP 数字，不回显上游任意正文。
+
 ## 发布记录
 
 - 0.9.3：修复中间件 Node 依赖导致整份未加载；精确终端回执落盘移到 Node 服务；图片失败/并发/MIME 边界；双侧最近显式测试共享显示及 5 秒可见轮询。实机 `magpie plugin list` 已无加载错误并列出完整钩子/策略。
@@ -424,7 +437,7 @@
 ## 已知限制
 
 - `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
-- 指纹测试速度取决于上游；插件负责钉账号、发标准 Chat Completions 请求、超时重试和可恢复取消。
+- 指纹测试速度取决于上游；0.9.4 用独立后台浏览器加载内置聊天网页，通过专用 Messages 链路采样；固定账号，失败不自动重试，可取消。
   preflight 需要 magpie 提供 `/v1/magpie/accounts`；旧版本 magpie 返回 404 时会提示升级，不会退化成自由路由。
 - 页面只读静态文件；新版本第一次刷新由宿主重建 `data.js`，旧数据里的 0 会在这之后消失。
 - 压缩规则的预勾选只认当前仍启用的模型；规则里引用了已停用模型时不会预勾选，也不会在写入时带上。

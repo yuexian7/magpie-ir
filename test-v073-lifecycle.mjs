@@ -27,17 +27,17 @@ try {
  console.log('ok bank cancellation has no requests or late history');
  // Real host starts worker once; dispose/reload leaves its existing sockets
  // alive and does not dispatch a second set of potentially billable samples.
- const first=launch();await until('three requests',()=>gw.seen.chats===3);const pid=json(join(dir(root,active.token),'worker.json')).pid;
+ const first=launch();await until('one serial request',()=>gw.seen.chats===1);const pid=json(join(dir(root,active.token),'worker.json')).pid;
  assert.equal(gw.seen.pins.every(p=>p==='fixture-pin-0'),true);await first.dispose();const second=launch();await sleep(150);
- assert.equal(gw.seen.chats,3);assert.equal(gw.seen.aborted,0);assert.equal(json(join(dir(root,active.token),'worker.json')).pid,pid);
+ assert.equal(gw.seen.chats,1);assert.equal(gw.seen.aborted,0);assert.equal(json(join(dir(root,active.token),'worker.json')).pid,pid);
  gw.release();await until('host harvest',()=>jobs().fingerprint?.phase==='done');assert.equal(gw.seen.chats,3);assert.equal(history(root).length,1);assert.equal(history(root)[0].samples.length,3);await until('terminal cursor committed',()=>json(join(root,'.ir-state.json'))?.lastFingerprint===active.token);assert.equal(json(join(root,'.ir-state.json')).lastFingerprint,active.token);
  console.log('ok host restart preserves worker and fixed-account requests without replay');
  // Explicit page cancel token gets relayed by the current host, truly aborts
  // sockets, never publishes a late result, and new token immediately retests.
- gw.hold();active=request(active.token+1);options={...options,irFingerprint:active};save();await until('next three',()=>gw.seen.chats===6);
- options={...options,irFingerprintCancel:{token:active.token+1,of:active.token}};save();await until('cancelled job',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='cancelled');await until('upstream aborted',()=>gw.seen.aborted===3);
+ gw.hold();active=request(active.token+1);options={...options,irFingerprint:active};save();await until('next serial request',()=>gw.seen.chats===4);
+ options={...options,irFingerprintCancel:{token:active.token+1,of:active.token}};save();await until('cancelled job',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='cancelled');await until('upstream aborted',()=>gw.seen.aborted===1);
  gw.release();await sleep(100);assert.equal(history(root).length,1);
- active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;save();await until('retest done',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='done');assert.equal(gw.seen.chats,9);assert.equal(history(root).length,2);
+ active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;save();await until('retest done',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='done');assert.equal(gw.seen.chats,7);assert.equal(history(root).length,2);
  const progress=readFileSync(join(root,'page','fp-progress.js'),'utf8');assert.equal(progress.includes('fixture-pin'),false);assert.equal(progress.includes('NO_RAW_UPSTREAM_TEXT'),false);assert.equal(progress.includes('dialogue'),true);
  await second.dispose();console.log('ok explicit cancellation interrupts upstream; immediate new token retests once');
 }finally{for(const p of plugins)await p.dispose();const {managePageFingerprint}=await import('./lib/fp-host.mjs');await managePageFingerprint({root,request:active,cancel:{of:active.token},gateway:gw.url});await gw.close();}

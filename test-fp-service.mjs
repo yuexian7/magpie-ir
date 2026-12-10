@@ -17,21 +17,22 @@ try {
  assert.equal(await managePageFingerprint({root,gateway:gw.url}),null);
  assert.equal(gw.seen.accounts,0);assert.equal(gw.seen.chats,0);
  const started=await tick();assert.equal(started.phase,'running');
- await until('three pinned requests',()=>gw.seen.chats===3);
+ await until('one serial pinned request',()=>gw.seen.chats===1);
  const s=json(join(dir(root,active.token),'status.json'));
- assert.equal(s.dialogue.length,3);assert.equal(s.dialogue.every(d=>d.question.length>50&&d.state==='running'),true);
+ assert.equal(s.dialogue.length,1);assert.equal(s.dialogue.every(d=>d.question.length>50&&d.state==='running'),true);
  // repeated host reload/polls are idempotent, not extra gateway samples.
- await Promise.all([tick(),tick(),tick()]);assert.equal(gw.seen.chats,3);
- assert.deepEqual(gw.seen.pins,['fixture-pin-0','fixture-pin-0','fixture-pin-0']);
- assert.equal(gw.seen.auth.every(x=>x==='Bearer magpie'),true);
+ await Promise.all([tick(),tick(),tick()]);assert.equal(gw.seen.chats,1);
+ assert.deepEqual(gw.seen.pins,['fixture-pin-0']);
+ assert.equal(gw.seen.auth.every(x=>x==='Bearer magpie-deepseek-chat'),true);
+ assert.equal(gw.seen.ordinary,0);assert.equal(gw.seen.pages,1);
  const cancel=await managePageFingerprint({root,request:active,cancel:{of:active.token},gateway:gw.url});assert.equal(cancel.phase,'cancelled');
- await until('abort closes gateway sockets',()=>gw.seen.aborted===3);gw.release();await sleep(150);
+ await until('abort closes gateway socket',()=>gw.seen.aborted===1);gw.release();await sleep(150);
  assert.equal((await tick()).phase,'cancelled');assert.equal(history(root).length,0);
  // New generation can start immediately after cancellation without waiting on
  // abandoned response callbacks; late old polling cannot replace new progress.
  active=request(active.token+1);await tick();
  await until('new generation terminal',async()=>['done','error'].includes((await tick())?.phase));
- assert.equal((await tick()).phase,'done');assert.equal(gw.seen.chats,6);assert.equal(history(root).length,1);
+ assert.equal((await tick()).phase,'done');assert.equal(gw.seen.chats,4);assert.equal(history(root).length,1);
  const progress=readFileSync(join(root,'page','fp-progress.js'),'utf8');
  assert.equal(progress.includes('fixture-pin'),false);assert.equal(progress.includes('Bearer'),false);assert.equal(progress.includes('NO_RAW_UPSTREAM_TEXT'),false);assert.equal(progress.includes('sk-offlineSentinel'),false);
  const completed=json(join(dir(root,active.token),'terminal.json'));assert.equal(completed.job.dialogue.length,3);assert.equal(completed.job.dialogue.every(d=>d.answer.length>300&&d.state==='done'),true);

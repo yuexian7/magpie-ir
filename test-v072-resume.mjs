@@ -5,7 +5,7 @@
 //   * 两个上游开关各管各的（正文检测 / 错误处理互不牵连）；
 //   * 设置页的日志路径行不会被挤成单字列。
 import { createServer } from "node:http";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -196,7 +196,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   for (const d of ["lib", "page", "vendor"]) cpSync(join(SRC, d), join(WORK, d), { recursive: true });
   for (const f of ["data.js", "data-version.js", "jobs.js", "fingerprints.js"]) {
     const p = join(WORK, "page", f);
-    if (existsSync(p)) rmSync(p, { force: true });
+    if (existsSync(p)) renameSync(p, p + ".fixture-original");
   }
   const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(value, null, 2));
   write("providers.json", { providers: [{ id: "p", models: ["m"] }], groups: [], groupOrder: [] });
@@ -207,10 +207,11 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   write("settings.json", {});
   writeFileSync(join(CFG, "usage.jsonl"), "", "utf8");
 
-  // 假网关：回答一段带数字的 SSE；慢速模式下先拖一会儿，方便测取消。
-  // 0.7.5 起宿主会先 GET /v1/magpie/accounts 拿 pin，再带 pin 发题；
-  // 这里只把 POST 计进 hits（「发了几道题」）。
-  let hits = 0, delay = 0;
+  // 假网关提供后台内置聊天网页、脚本和 Anthropic SSE；GET 不算发题。
+  // 挂起当前串行 POST，确保取消先于任何回答完成。
+  let hits = 0, held = false;
+  const pendingResponses = new Set();
+  const releaseResponses = () => { held = false; for (const send of [...pendingResponses]) send(); };
   const pins = [];
   const server = createServer((req, res) => {
     if (req.method === "GET" && String(req.url || "").startsWith("/v1/magpie/accounts")) {
@@ -218,18 +219,40 @@ const SRC = dirname(fileURLToPath(import.meta.url));
       res.end(JSON.stringify({ data: [{ provider: "p", id: "a1", pin: "p/a1", label: "a", user: "a", on: true, models: [{ id: "p/m" }] }] }));
       return;
     }
+    const path = new URL(req.url, "http://127.0.0.1").pathname;
+    if (req.method === "GET" && path === "/deepseek-chat/") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end('<!doctype html><title>magpie chat</title><script src="page.js"></script><main>offline chat</main>');
+      return;
+    }
+    if (req.method === "GET" && path === "/deepseek-chat/page.js") {
+      res.writeHead(200, { "content-type": "text/javascript" });
+      res.end("/* offline page script; never sends a message automatically */");
+      return;
+    }
+    if (req.method !== "POST" || path !== "/deepseek-chat/anthropic/v1/messages") { res.writeHead(404).end(); return; }
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
+      const request = JSON.parse(body);
       hits++;
       pins.push(req.headers["x-magpie-account"]);
-      setTimeout(() => {
+      const send = () => {
+        pendingResponses.delete(send);
         if (res.destroyed) return;
+        const values = Array.from({ length: 310 }, (_, i) => String(1 + (i * 7 + 12) % 355)).join(", ");
+        const events = [
+          { type: "message_start", message: { model: request.model, usage: { input_tokens: 10 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: values } },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 310 } },
+          { type: "message_stop" },
+        ];
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write("data: " + JSON.stringify({ model: "p/m", choices: [{ delta: { content: "答案是 42 和 7。" } }] }) + "\n\n");
-        res.write("data: [DONE]\n\n");
-        res.end();
-      }, delay);
+        res.end(events.map(e => "event: " + e.type + "\r\ndata: " + JSON.stringify(e) + "\r\n\r\n").join(""));
+      };
+      res.on("close", () => { pendingResponses.delete(send); });
+      if (held) pendingResponses.add(send); else send();
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -267,19 +290,20 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   ok('worker publishes actual dialogue',readFileSync(join(WORK,'page','fp-progress.js'),'utf8').includes('dialogue'));
   // Host reload during options.set is not user cancellation. New token still
   // terminates on explicit cancel, not on disposing the dispatching host.
-  const T2=T1+1;delay=350;const before=hits;
+  const T2=T1+1;held=true;const before=hits;
   options={...options,irFingerprint:{...request,token:T2}};publish();
-  await waitFor(()=>hits>=before+3,'in-flight requests');
+  await waitFor(()=>hits===before+1,'one serial in-flight request');
   options={...options,irFingerprintCancel:{token:T2+1,of:T2}};publish();
   await waitFor(()=>jobsOf().fingerprint?.token===T2&&jobsOf().fingerprint.phase==='cancelled','cancel terminal');
-  await new Promise(r=>setTimeout(r,500));eq('cancel late response stays terminal',jobsOf().fingerprint.phase,'cancelled');
+  releaseResponses();await new Promise(r=>setTimeout(r,100));eq('cancel late response stays terminal',jobsOf().fingerprint.phase,'cancelled');
+  eq('cancel stops queued serial samples',hits,before+1);
   eq('cancel does not publish history',(readJson(join(WORK,'.ir-fingerprints.json'))?.records||[]).length,1);
   await plugin.dispose();
   const T3=7_000_000_103;
   options={...options,irFingerprint:{token:T3,providerId:'p',modelId:'m',rounds:1}};delete options.irFingerprintCancel;publish();
   const plugin2=host({directory:CFG},options);
   const reconciled=await waitFor(()=>jobsOf().fingerprint?.token===T3&&jobsOf().fingerprint.phase==='error'?jobsOf().fingerprint:null,'legacy intent rejection');
-  ok('legacy path explicitly rejected',/旧版|停用/.test(reconciled?.error||''));eq('legacy request adds no samples',hits,before+3);
+  ok('legacy path explicitly rejected',/旧版|停用/.test(reconciled?.error||''));eq('legacy request adds no samples',hits,before+1);
   await plugin2.dispose();
 
   // 3.4 参考库更新被连续打断：到次数就停，不再永远「更新中」。
@@ -322,7 +346,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   ok("日志行标签保留最小宽度", /\.set-row \.lbl \{[^}]*min-width: 12ch/.test(css));
   ok("日志值可以省略而不撑开", /\.set-row \.val \{[^}]*text-overflow: ellipsis/.test(css));
   ok("进度按请求显示", app.includes("已返回") && app.includes("个请求"));
-  ok("宿主没回音时有提示", app.includes("正在尝试恢复"));
+  ok("后台没回音时可取消且不会自动重试", app.includes("仍在等待后台进度；可取消测试") && app.includes("不会自动重试"));
   ok("取消有上限", app.includes("fpState.cancelTimer"));
 }
 
