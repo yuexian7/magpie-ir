@@ -3536,7 +3536,7 @@
   }
 
   // ── 设置 ────────────────────────────────────────────
-  const BRIDGE_POLL_MS = 10000;
+  const BRIDGE_POLL_MS = 5000;
   const BRIDGE_STALE_MS = 45000;
   let bridgePollTimer = 0;
   let bridgePollGeneration = 0;
@@ -3575,13 +3575,16 @@
     const checkedAt = Number(bridge.checkedAt) || 0;
     const expiresAt = Number(bridge.expiresAt) || (checkedAt ? checkedAt + BRIDGE_STALE_MS : 0);
     const stale = !expiresAt || Date.now() >= expiresAt;
+    const linkTest = bridge.linkTest || {};
+    const origin = linkTest.from === "magpie-ir" ? "IR" : linkTest.from === "dsh-upstream-auto-continue" ? "DSH" : "";
+    const recentTest = origin && Number(linkTest.at) > 0 ? '<p class="setting-note">最近双向测试 · ' + origin + " 发起 · " + esc(fmtTime(linkTest.at) || "") + " · " + (linkTest.phase === "verified" ? "已通过" : linkTest.phase === "testing" ? "正在验证" : "未通过（已过期）") + "</p>" : "";
     const testing = bridge.phase === "testing";
     const online = !testing && !stale && (bridge.connected === true || bridge.phase === "connected");
     const text = testing ? "正在测试" : stale ? "未确认（状态已过期）" : online ? "已连接" : bridge.phase === "error" ? "连接异常" : "未连接";
     return '<div class="bridge-status" role="status" aria-live="polite"><span class="bridge-lamp' + (online ? ' online' : !testing && !stale && bridge.phase === 'error' ? ' error' : '') + '" aria-hidden="true"></span><b>本机 DSH</b><span>' + text + '</span>' +
       '<button class="btn" type="button" data-bridge-test' + (testing ? ' disabled' : '') + '>' + (testing ? '<span class="rp-spin" aria-hidden="true"></span> 测试中…' : '测试连通性') + '</button></div>' +
       (bridge.checkedAt ? '<p class="setting-note">上次检查 ' + esc(fmtTime(bridge.checkedAt) || '') + (bridge.peer ? ' · ' + esc(bridge.peer) : '') + '</p>' : '') +
-      (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
+      recentTest + (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
       (!online ? '<p class="setting-note warning-note">未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续由本机连接服务负责。</p>');
   }
   function renderSettings(focusKey) {
@@ -3670,7 +3673,7 @@
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
       '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group image-group"><div class="set-group-head"><h2>图片预处理</h2></div><div class="set-subsection"><div class="set-subhead"><h3>图片重复请求</h3><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复请求"></button></div>'+
-      '<div class="set-group-body"><p class="setting-note">同一 magpie 会话中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张图片会被移除。新图片始终保留，文字、工具结果和消息顺序不变。</p></div></div>'+
+      '<div class="set-group-body"><p class="setting-note">同一 magpie 会话中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张图片会被移除。新图片保留；同轮重复的新图只留最后一份。文字、工具结果和消息顺序不变。</p><p class="setting-note">同一批旧图首次移除会改变缓存前缀，之后相同变换可保持稳定；每张新图、记录淘汰或插件重载仍可能再次改变前缀，实际缓存命中由上游决定。缓存不是图片记忆：后续仍要看图或切换模型时请关闭本项；再次主动附上同图也会被去掉。</p></div></div>'+
       '<div class="set-subsection"><div class="set-subhead"><h3>JPEG 标准化</h3><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
       '<div class="set-group-body"><p class="setting-note">发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改。</p>'+
       '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></div></section>';

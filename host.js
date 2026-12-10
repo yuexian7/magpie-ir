@@ -34,6 +34,7 @@ import { makeLogger } from "./lib/log.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
+import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups } from "./lib/route-preview.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
@@ -58,7 +59,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.2";
+const VERSION = "0.9.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -232,14 +233,10 @@ function routingSource(routingData) {
 import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
 import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
 import { createBridgeResponse } from "./lib/bridge-response.mjs";
-import { recordAvoid } from "./lib/avoid-journal.mjs";
-import { fileURLToPath } from "node:url";
-const AVOID_FILE = fileURLToPath(new URL("./.ir-avoid.jsonl", import.meta.url));
-// 判定出上游异常后做两件事：立刻改内存里的排序（本次请求就已生效），
-// 再落一笔盘（宿主/网关重启后照样排最后，不会让「继续」又撞同一个模型）。
+// moejs 没有 Node API / fetch / 定时器，绝不能在此导入落盘模块。
+// 实际终端回执由长驻 Node 桥接服务持久化；普通网关错误由宿主读 usage。
 function noteGuardHit(provider, model) {
   try { markGuardHit(provider, model, 300000); } catch (e) {}
-  try { recordAvoid(AVOID_FILE, provider, model, Date.now() + 300000); } catch (e) {}
 }
 const BRIDGE_RESPONSE = createBridgeResponse(DATA.guard, { onHit: noteGuardHit });
 const GUARD = makeGuard(DATA.guard, { onHit: noteGuardHit });
@@ -977,7 +974,12 @@ async function refresh(options, reason, readOpts = {}) {
   // 页面和 boot 跳过都靠它判断，先写版本会让别人读到还没有 routing.mjs 的中间态。
   let routingSaved = true;
   if (routingData) {
-    try { await writeIfChanged(ROUTING_MJS, routingSource(routingData)); }
+    try {
+      const source = routingSource(routingData);
+      const problems = await auditTree({ root: DIR, entry: ROUTING_MJS, source, readFile: (file) => readFile(file, "utf8") });
+      if (problems.length) throw new Error("middleware sandbox audit: " + problems.join("; "));
+      await writeIfChanged(ROUTING_MJS, source);
+    }
     catch (err) { routingSaved = false; log.error("routing source failed", { msg: err?.message }); }
   } else routingSaved = false;
 
@@ -1415,7 +1417,7 @@ async function manageBridge(options, epoch = null) {
   if (bridgeLaunch) return;
   // 每 10 秒的待办轮询不该反复拉起进程或重写状态文件；有新的测试 token 时立刻跑。
   const digest = JSON.stringify(options?.settings || {});
-  if (testToken <= bridgeTestedAt && bridgeDigest === digest && Date.now() - bridgeCheckedAt < 20_000) return;
+  if (testToken <= bridgeTestedAt && bridgeDigest === digest && Date.now() - bridgeCheckedAt < 5_000) return;
   bridgeDigest = digest; bridgeCheckedAt = Date.now();
   const task = (async () => {
     try {
@@ -1437,13 +1439,13 @@ async function manageBridge(options, epoch = null) {
         await updateJob("bridge", { phase: "testing", token: testToken, connected: false, error: "" }, epoch);
         const result = await mod.testBridge({ pluginDir: DIR, token: testToken });
         await updateJob("bridge", { phase: result.connected ? "connected" : "error", token: testToken,
-          connected: result.connected === true, peer: result.peer || "", checkedAt: result.checkedAt || Date.now(),
+          connected: result.connected === true, peer: result.peer || "", linkTest: result.linkTest || null, checkedAt: result.checkedAt || Date.now(),
           error: result.connected ? "" : String(result.error || "未连接") }, epoch);
         return;
       }
       const status = await mod.bridgeStatus({ pluginDir: DIR });
       await updateJob("bridge", { phase: status.phase, connected: status.connected === true, peer: status.peer || "",
-        checkedAt: status.checkedAt || Date.now(), verifiedAt: status.verifiedAt || 0, error: status.error || "",
+        checkedAt: status.checkedAt || Date.now(), verifiedAt: status.verifiedAt || 0, linkTest: status.linkTest || null, error: status.error || "",
         serviceStarted: started.started === true, running: started.running === true }, epoch);
     } catch (err) {
       await updateJob("bridge", { phase: "error", connected: false, error: String(err?.message || err).slice(0, 200) }, epoch);
@@ -1883,6 +1885,11 @@ export default function IntelligentRoutingPlugin(input, options) {
   const t0 = setTimeout(boot, 80);
   if (t0.unref) t0.unref();
   timers.push(t0);
+
+  // 双侧测试共享桥接 proof；独立轻量轮询，不能等 10 秒待办/数据刷新。
+  const bridgeWatch = setInterval(() => { if (!disposed) void manageBridge(opts, hostEpoch); }, 5000);
+  if (bridgeWatch.unref) bridgeWatch.unref();
+  timers.push(bridgeWatch);
 
   // 手动刷新：页面把 irRefreshAt 写进 options；这里只 stat/读一个小文件。
   // 如果 magpie 在 options.set 时就重启了宿主，boot 已经把 token 记下，这里不会重复刷新。

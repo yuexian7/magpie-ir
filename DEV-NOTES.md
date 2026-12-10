@@ -341,7 +341,17 @@
   取消排在终局之前、进度写失败不中止请求、界面无被审术语。
 - 全量 test-*.mjs 全绿。
 
+## 0.9.3 验证与根因
+
+- 实际 Magpie CLI 报错：middleware cannot resolve node:fs/promises，来源为生成的 routing.mjs → avoid-journal.mjs。此前只用 Node import 验证绕过了真正的 moejs 沙箱，属于验收缺口。
+- 去除生成中间件的 Node IO；新增 middleware-audit 整图闸门及生成文件回归。终端、eligible、精确匹配的桥接回执在 Node companion 落盘，defer ACK 等待该写入。普通用量错误仍由 host 聚合；没有回执的正文异常不虚构跨请求持久化。
+- 图片：保留原产品策略，增加失败完成回滚、无图 pending 清理、重叠批次 fail-open、Gemini image MIME 闸门。回归证明固定旧图 R2/R3 变换稳定，新图 B 仍有下一轮变化；未测供应商缓存收益。
+- 真正运行 DSH 对端 heartbeat 0.1.1，与源码 0.2.0 不一致。配套 0.2.1 加 DSH Settings 原生入口、显式测试不被在途轮询吞掉、echo 后读健康快照；安装资产需通过原生插件管理器更新，不能只改源码。
+- IR 全量 test-*.mjs 0 个失败文件；生成中间件沙箱静态闸门、桥接 HTTP/跨项目恢复闭环、图片 18 项回归通过。跨项目用真实 IR 服务与 DSH 引擎从两个方向分别测试，断言发起端、时间、结果相同且测试不发会话消息。
+
 ## 发布记录
+
+- 0.9.3：修复中间件 Node 依赖导致整份未加载；精确终端回执落盘移到 Node 服务；图片失败/并发/MIME 边界；双侧最近显式测试共享显示及 5 秒可见轮询。实机 `magpie plugin list` 已无加载错误并列出完整钩子/策略。
 
 - 0.9.2：修复用户本轮报告的七项问题。
   - 指纹 499 的真正根因（已实证，不是猜测）：magpie 的插件宿主是所有插件共用的

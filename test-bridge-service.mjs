@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBridgeService } from "./lib/bridge-service.mjs";
 import { ensureBridge } from "./lib/bridge-host.mjs";
+import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 
 let pass = 0, fail = 0;
 const ok = (name, value, extra) => { if (value) pass++; else { fail++; console.log("FAIL", name, extra ?? ""); } };
@@ -40,7 +41,8 @@ const dir = mkdtempSync(join(tmpdir(), "ir-bridge-"));
 const missing = await ensureBridge({pluginDir:dir, version:"0.9.0", magpieUrl:upstreamUrl, nodePath:"not-an-executable"});
 ok("incomplete install refuses to dispatch a missing runner", !missing.running && !missing.started && missing.reason === "missing_runner");
 const calls = [];
-const service = createBridgeService({ pluginDir: dir, port: 0, magpieUrl: upstreamUrl,
+let clock = Date.now();
+const service = createBridgeService({ pluginDir: dir, port: 0, magpieUrl: upstreamUrl, now: () => clock,
   verifyRoute: async () => true,
   defer: async (t) => { calls.push(t); return { applied: true, revision: "rev1", until: t.until, routedModel: "good-model", groupId: "g" }; } });
 await service.start();
@@ -79,6 +81,7 @@ ok("receipt keeps source", rec.body?.receipt?.source === "message" && rec.body?.
 ok("defer rejects mismatch", (await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "other", source: "message" }, auth)).status === 409);
 const d1 = await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "bad-model", source: "message" }, auth);
 ok("defer applies", d1.body?.applied === true && d1.body?.routedModel === "good-model", d1.body);
+ok("matched terminal receipt persists actual leaf before defer ACK", (await readAvoid(join(dir, AVOID_FILE)))["prov|bad-model"] > Date.now());
 const d2 = await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "bad-model", source: "message" }, auth);
 ok("defer is idempotent", d2.body?.applied === true && d2.body?.replay === true && calls.length === 1);
 
@@ -129,10 +132,29 @@ ok('live token stays unchanged', readFileSync(join(dir,'.ir-bridge-token'),'utf8
 
 const challenge = (await post("/v1/test", { peer: "magpie-ir" }, auth)).body?.challenge;
 ok("test issues challenge", /^[a-f0-9]{32}$/.test(challenge || ""));
+let linkTest = (await get("/v1/health", auth)).body?.linkTest;
+ok("IR-side explicit test is shared as pending", linkTest?.from === "magpie-ir" && linkTest.phase === "testing" && linkTest.at === clock);
+ok("shared test excludes challenge secret", !JSON.stringify(linkTest).includes(challenge));
 ok("heartbeat echo verifies", (await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue", version: "0.1.0", echo: challenge }, auth)).body?.ok === true);
 ok("verified recorded", (await get("/v1/health", auth)).body?.verifiedAt > 0);
+linkTest = (await get("/v1/health", auth)).body?.linkTest;
+ok("IR-side echo updates shared result", linkTest?.phase === "verified" && linkTest.verifiedAt === clock);
 ok("wrong echo rejected", (await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue", echo: "deadbeef" }, auth)).body?.ok === true && (await get("/v1/health", auth)).body?.verifiedAt > 0);
 
+const dshChallenge = (await post("/v1/test", { peer: "dsh-upstream-auto-continue", version: "0.2.1" }, auth)).body.challenge;
+linkTest = (await get("/v1/health", auth)).body.linkTest;
+ok("DSH-side explicit test replaces previous shared result", linkTest.from === "dsh-upstream-auto-continue" && linkTest.phase === "testing" && linkTest.verifiedAt === 0);
+await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue", echo: challenge }, auth);
+ok("old challenge cannot prove new shared test", (await get("/v1/health", auth)).body.linkTest.phase === "testing");
+clock += 20_001;
+await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue", echo: dshChallenge }, auth);
+ok("expired echo does not prove test", (await get("/v1/health", auth)).body.linkTest.phase === "expired");
+const freshChallenge = (await post("/v1/test", { peer: "dsh-upstream-auto-continue" }, auth)).body.challenge;
+await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue", echo: freshChallenge }, auth);
+ok("fresh DSH test succeeds after expired test", (await get("/v1/health", auth)).body.linkTest.phase === "verified");
+const afterTest = (await get("/v1/health", auth)).body.linkTest;
+await post("/v1/heartbeat", { peer: "dsh-upstream-auto-continue" }, auth);
+ok("ordinary heartbeat does not overwrite explicit test", JSON.stringify((await get("/v1/health", auth)).body.linkTest) === JSON.stringify(afterTest));
 await service.stop();
 upstream.close();
 // Retain isolated fixture for recovery; no deletion of user files.

@@ -121,4 +121,38 @@ ok("malformed and empty bodies are ignored", () => {
   assert.equal(next.messages[0].content.length, 0);
   pass++; console.log("ok failed responses do not commit image hashes");
 }
+ok("same old image output stays stable after first removal; new image changes again", () => {
+  const d = createImageDeduper();
+  d.request(chat([text("A"), image()]), "stable"); d.response("stable");
+  const r2 = chat([text("A"), image()]); d.request(r2, "stable"); d.response("stable");
+  const r3 = chat([text("A"), image()]); d.request(r3, "stable"); d.response("stable");
+  assert.deepEqual(r3, r2);
+  const r4 = chat([text("A"), image(), text("B"), image(other)]);
+  d.request(r4, "stable"); d.response("stable");
+  assert.equal(r4.messages[0].content.length, 3);
+  const r5 = chat([text("A"), image(), text("B"), image(other)]);
+  d.request(r5, "stable"); d.response("stable");
+  assert.equal(r5.messages[0].content.length, 2);
+});
+ok("failed image then successful text cannot mark failed image as seen", () => {
+  const d = createImageDeduper();
+  d.request(chat([image()]), "failure"); d.response("failure", {success:false});
+  d.request(chat([text("next")]), "failure"); d.response("failure");
+  const b = chat([image()]); d.request(b, "failure");
+  assert.equal(b.messages[0].content.length, 1);
+});
+ok("overlapping same-session completions commit neither image", () => {
+  const d = createImageDeduper();
+  d.request(chat([image()]), "overlap"); d.request(chat([image(other)]), "overlap");
+  d.response("overlap"); d.response("overlap", {success:false});
+  const b = chat([image(), image(other)]); d.request(b, "overlap");
+  assert.equal(b.messages[0].content.length, 2);
+});
+ok("Gemini audio inline data must never be removed", () => {
+  const d = createImageDeduper(), part = {inlineData:{mimeType:"audio/wav",data:png}};
+  const b = () => ({contents:[{role:"user",parts:[part]}]});
+  d.request(b(), "audio"); d.response("audio");
+  const next = b(); assert.equal(d.request(next, "audio"), undefined);
+  assert.equal(next.contents[0].parts.length, 1);
+});
 console.log("image dedupe ok:", pass, "pass");

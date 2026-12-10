@@ -11,7 +11,7 @@ import {pathToFileURL} from 'node:url';
 import {createBridgeService} from './lib/bridge-service.mjs';
 import {createBridgeRuntime} from './lib/bridge-runtime.mjs';
 import {createBridgeResponse} from './lib/bridge-response.mjs';
-import {testBridge} from './lib/bridge-host.mjs';
+import {testBridge, bridgeStatus} from './lib/bridge-host.mjs';
 const dsh=process.env.IR_TEST_DSH || 'D:/WorkSpace/DSH插件/dsh-upstream-auto-continue';
 if(!existsSync(join(dsh,'lib','bridge.js')) || !existsSync(join(dsh,'test','helpers','harness.js'))){
   console.log('SKIP cross-project acceptance: companion DSH checkout not found; set IR_TEST_DSH to run it');
@@ -42,10 +42,19 @@ try {
  const conn=await discoverBridge(root);const client=new BridgeClient(conn);await client.heartbeat();await client.heartbeat();
  assert.equal((await client.health()).roundtrip,true);
  // The IR host's test needs its own exact challenge to be echoed by the DSH client.
- const checking=testBridge({pluginDir:root});const heartbeat=setInterval(()=>void client.heartbeat(),200);
- try{assert.equal((await checking).connected,true);}finally{clearInterval(heartbeat);}
  const h=harness({selection:{provider:'magpie',model:'group/g'}});h.engine.discover=async()=>conn;h.engine.clientFactory=()=>client;
- await h.engine.connect(true);const a=beginTurn(h);const issued=await dispatch(h,{model:'group/g',baseURL:conn.providerBaseURL});assert.ok(issued.requestId);
+ const checking=testBridge({pluginDir:root});const heartbeat=setInterval(()=>void h.engine.connect(),200);
+ try{assert.equal((await checking).connected,true);}finally{clearInterval(heartbeat);}
+ await h.engine.connect();
+ for(const by of ['magpie-ir','dsh-upstream-auto-continue']) {
+   if(by==='dsh-upstream-auto-continue') assert.equal(await h.engine.connect(true),true);
+   const ir=await bridgeStatus({pluginDir:root}), dshStatus=h.engine.status();
+   assert.equal(ir.connected,true);assert.deepEqual(dshStatus.lamps,{dshToIr:'green',irToDsh:'green'});
+   assert.equal(ir.linkTest.from,by);assert.equal(ir.linkTest.phase,'verified');
+   assert.deepEqual(dshStatus.linkTest,ir.linkTest,'both sides must show the same explicit test, time and result');
+   assert.equal(h.sent.length,0,'connectivity tests cannot send a message');
+ }
+ const a=beginTurn(h);const issued=await dispatch(h,{model:'group/g',baseURL:conn.providerBaseURL});assert.ok(issued.requestId);
  const send=async(headers,model='group/g')=>{
   const res=await fetch(conn.providerBaseURL+'/chat/completions',{method:'POST',headers:{...Object.fromEntries(headers),'authorization':'Bearer fixture-magpie','content-type':'application/json'},body:JSON.stringify({model,messages:[{role:'user',content:'synthetic'}]})});return {status:res.status,text:await res.text()};
  };

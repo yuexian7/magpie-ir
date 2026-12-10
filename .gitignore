@@ -11,6 +11,8 @@ page/fp-progress.js
 .ir-bridge-info.json
 .ir-bridge-state.json
 .ir-bridge-avoid.json
+.ir-avoid.jsonl
+.ir-avoid.jsonl.*
 .ir-fp-service-*.json
 ir-bridge.json
 routing.mjs

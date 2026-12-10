@@ -24,6 +24,6 @@ export async function onRequest(body, ctx) {
 export async function onResponse(reply, ctx) {
   const status = Number(ctx?.status ?? reply?.status ?? 0);
   const failed = status >= 400 || reply?.ok === false || !!reply?.error || (Array.isArray(reply?.errors) && reply.errors.length > 0);
-  if (dedupeOn(ctx) && !failed) images.response(ctx?.session);
+  if (dedupeOn(ctx)) images.response(ctx?.session, { success: !failed });
   return undefined;
 }
