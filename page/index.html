@@ -41,9 +41,10 @@
                 <span class="h h-expiry group-start" role="columnheader" title="最快过期或重置的额度及时间。账号行是额度，模型行是估算 token">最快过期</span>
                 <span class="h h-num h-perunit group-start" role="columnheader" title="1 额度约合多少 token，按缓存读 99%、输入输出 1:1 统一换算后便于横向比较。带 * 的是手动指定或换算的估算值">1 额度约合 token</span>
                 <span class="h h-num h-ability group-start" role="columnheader" title="模型库能力评分；点按可填写 0–100 的人工值，模型库更新时按参照比例同步">能力评分</span>
-                <span class="h group-start" role="columnheader">计费方式</span>
+                <span class="h h-num h-rate group-start" role="columnheader" title="供应商提供的模型倍率；供应商没给时按模型库缓存读取价推算">模型倍率</span>
+                <span class="h" role="columnheader">计费方式</span>
+                <span class="h h-calllimit" role="columnheader" title="仅聊天：请求带工具定义时跳过这个模型，不排到队尾">调用限制</span>
                 <span class="h" role="columnheader" title="模型按通用、限时或专属额度估算可用量">适用额度</span>
-                <span class="h h-num" role="columnheader">模型倍率</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的 token；下方是缓存命中率">消耗 token</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的额度">消耗额度</span>
               </div>

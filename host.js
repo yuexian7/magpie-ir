@@ -30,7 +30,8 @@ import { createHash } from "node:crypto";
 import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
 import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/schemes.mjs";
 import { dueForProbe, probeOnce } from "./lib/probe.mjs";
-import { makeLogger } from "./lib/log.mjs";
+import { makeLogger, readOps } from "./lib/log.mjs";
+import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURES } from "./lib/activity-scan.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
@@ -47,6 +48,8 @@ const ROUTING_MJS = join(DIR, "routing.mjs");
 const USAGE_INDEX = join(DIR, ".ir-usage-index.json");
 const STATE = join(DIR, ".ir-state.json");
 const LOG_FILE = join(DIR, ".ir-log.txt");
+// 归档扫描游标：只记录「已经看完哪个归档」，不缓存任何事件内容。
+const ACTIVITY_FILE = join(DIR, ".ir-activity.json");
 const MODEL_LIBRARY = join(DIR, ".ir-model-library.json");
 const JOBS = join(DIR, ".ir-jobs.json");
 const JOBS_JS = join(PAGE, "jobs.js");
@@ -59,7 +62,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.4";
+const VERSION = "0.9.5";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -189,7 +192,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly) {
   return {
     v: VERSION,
     pools,
@@ -208,6 +211,9 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
     retry: retry || { enabled: false, windowMs: 300000 },
+    // 仅聊天模型：group id → ["provider|model"]。中间件在带工具定义的请求上
+    // 把它们标记一次，策略排序时挪到队尾（不删除，换不了仍可用）。
+    chatOnly: chatOnly || {},
   };
 }
 
@@ -246,11 +252,46 @@ const RETRY = createRetryRouter({
   windowMs: DATA.retry && DATA.retry.windowMs,
   pools: DATA.pools, avoid: DATA.avoid,
 });
+// 这次请求要交给哪个路由组：group/<id>、组 id、组名都认。
+function askedGroupId(body) {
+  var m = String((body && body.model) || "");
+  if (m.indexOf("magpie/") === 0) m = m.slice(7);
+  var gid = m.indexOf("group/") === 0 ? m.slice(6) : "";
+  if (!gid && m && m.indexOf("/") < 0 && DATA.compact && DATA.compact.groups) {
+    gid = DATA.compact.groups[m] || DATA.compact.groups[m.toLowerCase()] || "";
+  }
+  var colon = gid.indexOf(":");
+  if (colon > 0) gid = gid.slice(0, colon);
+  return gid;
+}
+// 带工具定义 = 智能体要操作电脑。Responses 的 tools、Chat 的 tools、
+// 强制 tool_choice 都算；纯聊天请求不带这些字段。
+function carriesTools(body) {
+  if (!body || typeof body !== "object") return false;
+  if (Array.isArray(body.tools) && body.tools.length) return true;
+  if (body.tool_choice != null && body.tool_choice !== "none") return true;
+  if (Array.isArray(body.input) && body.functions && body.functions.length) return true;
+  return false;
+}
+// 仅聊天模型：路由前先把它们排到队尾（不删除，换不了仍可用）。
+// 每次请求先清空上一轮的标记，只有这一次请求生效。
+function applyChatOnly(body) {
+  try { clearChatOnly(); } catch (e) { return; }
+  if (!carriesTools(body)) return;
+  var gid = askedGroupId(body);
+  var map = (DATA.chatOnly || {})[gid];
+  if (!gid || !map || !map.length) return;
+  for (var i = 0; i < map.length; i++) {
+    var cut = String(map[i]).indexOf("|");
+    if (cut > 0) { try { markChatOnly(map[i].slice(0, cut), map[i].slice(cut + 1)); } catch (e) {} }
+  }
+}
 // 压缩请求改到插件自己的路由组：组里只有一个按续航排序的策略。
 // 路由组自己的 compact 规则、或请求已经是这个组时不改（magpie 优先）。
 export function onRequest(body, ctx) {
   try {
     if (!ctx) ctx = {};
+    applyChatOnly(body);
     var bridgeBody = BRIDGE_RESPONSE.onRequest(body, ctx);
     if (bridgeBody) body = bridgeBody;
     var target = compactTarget(body, ctx, DATA.compact);
@@ -285,7 +326,7 @@ export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
   // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
   // 下一次请求就排到最后，不必等宿主重算（真异常能立即换人）。
   return `// 由 host.js 生成，请勿手改。改路由方案请在插件页面里改。
-import { make, noteUsage, markGuardHit } from "./routing-core.mjs";
+import { make, noteUsage, markGuardHit, markChatOnly, clearChatOnly } from "./routing-core.mjs";
 const DATA = ${json};
 export const strategies = make(DATA);
 // 旧键只给仍写着 IR/smart / IR/endurance 的路由组使用。非枚举属性不会
@@ -578,7 +619,7 @@ function routingKey(o) {
   return createHash("sha1")
     .update(JSON.stringify([
       o?.schemes ?? null, o?.typeOverrides ?? null, o?.scopes ?? null,
-      o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.quotaFlips ?? null, o?.abilityScores ?? null,
+      o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.quotaFlips ?? null, o?.abilityScores ?? null, o?.callLimits ?? null,
       o?.settings ?? null, o?.groupPlans ?? null,
       o?.irRefreshAt ?? null,
     ]))
@@ -685,6 +726,48 @@ async function bootQuickSkip(options) {
   } catch { return false; }
 }
 
+// 四项功能的生效记录：中间件跑在 magpie 的沙箱里，不能写文件，也不该为了
+// 记一条日志去改请求；唯一能事后核对它到底做了什么的地方是 magpie 的请求
+// 归档（存的是中间件处理之后的请求体，model  уже是 group/ir-compress 这种）。
+// 每轮只扫新增的少量归档，游标写在插件自己目录里；扫描失败不影响刷新。
+let activityBusy = false;
+let activityLastAt = 0;
+async function recordActivity({ cfg, stored, callLimits, groups }) {
+  if (activityBusy) return;
+  // 宿主可能几秒启动一次：目录扫描不能跟着每次刷新走。
+  const now = Date.now();
+  if (now - activityLastAt < 60000) return;
+  activityLastAt = now;
+  activityBusy = true;
+  try {
+    const cursor = await readActivityCursor(ACTIVITY_FILE);
+    const map = {};
+    for (const g of groups || []) {
+      if (!g || !g.id || !Array.isArray(g.members)) continue;
+      map[g.id] = { routing: g.routing || "", members: g.members };
+    }
+    const res = await scanActivity({
+      archiveDir: join(cfg, "request-archive"),
+      cursor,
+      cap: 40,
+      settings: (stored && stored.settings) || {},
+      groups: map,
+      callLimits,
+      compressGroup: String((stored && stored.compressGroup) || "ir-compress"),
+    });
+    for (const ev of res.events) {
+      log.op("activity." + ev.feature, {
+        at: ev.at, provider: ev.provider, model: ev.model, kind: ev.kind, detail: ev.detail, ref: ev.ref,
+      });
+    }
+    if (res.cursor && res.cursor !== cursor) await writeActivityCursor(ACTIVITY_FILE, res.cursor);
+  } catch (err) {
+    log.warn("activity scan failed", { msg: err && err.message });
+  } finally {
+    activityBusy = false;
+  }
+}
+
 async function refresh(options, reason, readOpts = {}) {
   const cfg = options?.configDir || null;
   if (!cfg) { log.warn("no config dir"); return null; }
@@ -741,6 +824,8 @@ async function refresh(options, reason, readOpts = {}) {
   const abilitySync = syncAbilityScores(stored.abilityScores, modelLibrary);
   const abilityScores = abilitySync.scores;
   const typeOverrides = stored.typeOverrides && typeof stored.typeOverrides === "object" ? stored.typeOverrides : {};
+  // 调用限制（按 provider|apiId 保存）：只存「仅聊天」，其它一律当无限制。
+  const callLimits = stored.callLimits && typeof stored.callLimits === "object" ? stored.callLimits : {};
   // 每个模型选的额度类型（R15）：通用 / 限时 / 专属，以及选了哪些窗口
   const scopes = stored.scopes && typeof stored.scopes === "object" ? stored.scopes : {};
   // 每一行用户手动指定的「总剩余额度」窗口（R12）
@@ -820,6 +905,39 @@ async function refresh(options, reason, readOpts = {}) {
     m.releasedAt = metrics.releasedAt;
   }
   const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
+  // 仅聊天模型：按「启用清单里的 apiId」对齐组内成员，记下每个组在带工具的
+  // 请求里要先排到队尾的是谁。只做路由排序，不改请求、不动 providers.json。
+  const chatOnly = {};
+  {
+    const apiOf = new Map();
+    const catalog = Array.isArray(pluginProviders) ? pluginProviders : (pluginProviders?.providers || []);
+    for (const p of catalog) {
+      const pid = String(p?.id || "");
+      if (!pid) continue;
+      for (const m of p.models || []) if (m?.id) apiOf.set(pid + "|" + m.id, String(m.apiId || m.id));
+    }
+    const isChatOnly = (pid, mid) => {
+      const direct = callLimits[pid + "|" + mid];
+      if (direct && direct.limit === "chat") return true;
+      const api = apiOf.get(pid + "|" + mid);
+      const byApi = api ? callLimits[pid + "|" + api] : null;
+      return !!(byApi && byApi.limit === "chat");
+    };
+    for (const g of visibleGroups) {
+      if (!g || !g.id) continue;
+      const list = [];
+      for (const raw of Array.isArray(g.members) ? g.members : []) {
+        const ref = String(raw || "").replace(/^magpie\//, "");
+        const cut = ref.indexOf("/");
+        if (cut <= 0) continue;
+        const pid = ref.slice(0, cut), mid = ref.slice(cut + 1);
+        if (!isChatOnly(pid, mid)) continue;
+        list.push(pid + "|" + (apiOf.get(pid + "|" + mid) || mid));
+        if (apiOf.get(pid + "|" + mid) && apiOf.get(pid + "|" + mid) !== mid) list.push(pid + "|" + mid);
+      }
+      if (list.length) chatOnly[g.id] = list;
+    }
+  }
   // 模型数必须按 magpie 的真实成员算：members 点名 + match 规则匹配，
   // 不能只数 placed。placed 只是顺序；match 组以前全被显示成 0。
   const resolvedPreview = previewGroups(visibleGroups, data.rows)
@@ -902,9 +1020,19 @@ async function refresh(options, reason, readOpts = {}) {
       // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
       enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
-    });
+    }, chatOnly);
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
+  }
+
+  // 先补采归档里新出现的生效记录，再读日志：本轮刚记下的也能立刻显示。
+  await recordActivity({ cfg, stored, callLimits, groups: visibleGroups });
+
+  // 四项功能的最近生效记录：直接从插件日志读，不另存状态文件。
+  const activity = {};
+  for (const feature of ACTIVITY_FEATURES) {
+    try { activity[feature] = await readOps(LOG_FILE, "activity." + feature, 10); }
+    catch { activity[feature] = []; }
   }
 
   const payload = {
@@ -929,6 +1057,12 @@ async function refresh(options, reason, readOpts = {}) {
     actualModels,
     // 人工能力指数（按 provider|apiId 保存）及当前模型库依赖；宿主已按比例同步。
     abilityScores,
+    // 调用限制：只把「仅聊天」的型号报给页面，其它没有这个键就是「无」。
+    callLimits,
+    // 四项功能的生效范围（settings.routeScopes），页面据此渲染下拉框。
+    routeScopes: (stored.settings && typeof stored.settings.routeScopes === "object" && stored.settings.routeScopes) || {},
+    // 每条功能最近 10 条生效记录，直接读插件日志里的 activity.* 操作行。
+    activity,
     groupPlans,
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
@@ -1598,23 +1732,41 @@ function deadCompressRefs(values, rows) {
   }
   return out;
 }
-// 直接从 magpie 的 plugin-providers.json 读当前还在的模型，格式与 rows 一样。
 // 保存压缩模型时用它剔除已经失效的引用——那些模型页面根本渲染不出来，
 // 用户没法取消勾选，只能由宿主在这里清掉。
+//
+// 关键：可用清单来自 providers.json 的 providers[].models，也就是用户真正
+// 勾选的模型。plugin-providers.json 只是供应商目录：关掉的、改名前的型号
+// 都还在里面，拿它当清单会把「已经关闭的模型」原样写回压缩组（用户反馈）。
+// 目录只为把 model id 映射到 apiId，两者对不上时退回 id。
 async function liveCompressRows(cfg) {
-  let list;
-  try { list = (await readJSONFile(join(cfg, "plugin-providers.json"))) || []; }
+  let providers;
+  try { providers = JSON.parse(await readFile(join(cfg, "providers.json"), "utf8")); }
   catch { return []; }
-  if (!Array.isArray(list)) list = list.providers || [];
+  const apiIds = new Map();
+  try {
+    let catalog = await readJSONFile(join(cfg, "plugin-providers.json"));
+    if (catalog && !Array.isArray(catalog)) catalog = catalog.providers || [];
+    for (const p of Array.isArray(catalog) ? catalog : []) {
+      const pid = String(p?.id || "");
+      if (!pid) continue;
+      for (const m of p.models || []) {
+        const id = String(m?.id || "");
+        if (!id) continue;
+        apiIds.set(pid + "|" + id, String(m?.apiId || id));
+      }
+    }
+  } catch {}
   const rows = [];
-  for (const p of list) {
+  for (const p of providers?.providers || []) {
     const pid = String(p?.id || "");
-    if (!pid) continue;
+    // 整个供应商关掉时，它列出来的 models 也不算可用。
+    if (!pid || p?.off === true) continue;
     const models = [];
-    for (const m of p.models || []) {
-      const id = String(m?.id || "");
+    for (const raw of Array.isArray(p.models) ? p.models : []) {
+      const id = String(typeof raw === "string" ? raw : raw?.id || "");
       if (!id) continue;
-      models.push({ id, apiId: String(m?.apiId || id) });
+      models.push({ id, apiId: apiIds.get(pid + "|" + id) || id });
     }
     if (models.length) rows.push({ providerId: pid, models });
   }

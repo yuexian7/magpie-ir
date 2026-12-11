@@ -17,6 +17,10 @@ r=run({enabled:true,keywords:["API不可调用"],messageEnabled:false},[{choices
 r=run({enabled:false,messageEnabled:false},[{type:"error",error:{message:"bad"}}]);assert.equal(r.eligible,false);
 r=run({enabled:false,messageEnabled:true},[{type:"error",error:{message:"quota exceeded"}}]);assert.equal(r.eligible,true);assert.equal(r.source,"message");
 r=run({enabled:true,keywords:["API不可调用"],messageEnabled:true},[{choices:[{delta:{content:"normal"}}]},{choices:[{finish_reason:"stop"}]}]);assert.equal(r.eligible,false);
-const config=publicConfig({messageGuard:true,upstreamGuard:true});assert.ok(config.upstreamMessage.statuses.includes(502));assert.ok(config.upstreamMessage.keywords.includes("quota exceeded"));assert.deepEqual(config.upstreamContent.keywords,["API不可调用"]);
+const config=publicConfig({messageGuard:true,upstreamGuard:true});
+// magpie 自己会换下一个候选的状态（408/429/5xx）不再进白名单：插件只在
+// 「上游 200 包里塞错误」或「magpie 直接把错误交给智能体」时才处理。
+assert.deepEqual(config.upstreamMessage.statuses,[400,401,402,403,404,406,409,422]);
+assert.ok(config.upstreamMessage.keywords.includes("quota exceeded"));assert.deepEqual(config.upstreamContent.keywords,["API不可调用"]);
 assert.equal(publicConfig({upstreamGuard:true}).upstreamMessage.enabled,false);
 console.log("bridge-response exact marker, Unicode receipts, terminal eligibility and independent defaults OK");

@@ -29,11 +29,11 @@ eq("过期的 avoid 不影响顺序", stale.s("p", seats).map((i) => seats[i].ke
 const live = make({ ...base, providers: { b: { account: "acc-b" } } });
 eq("noteUsage 前 b 正常", live.s("p", seats).map((i) => seats[i].key), ["a#m1", "b#m2", "c#m3"]);
 noteUsage({ provider: "b", status: 502 });
-eq("502 后 b 排到最后", live.s("p", seats).map((i) => seats[i].key), ["a#m1", "c#m3", "b#m2"]);
-eq("avoidUntil 记录 provider", avoidUntil("b") > Date.now(), true);
+eq("502 不写供应商避让（magpie 自己换候选）", (live.s("p", seats).map((i) => seats[i].key), avoidUntil("b")), 0);
 noteUsage({ provider: "a", status: 429 });
-eq("429 后 a 也避让", live.s("p", seats).map((i) => seats[i].key), ["c#m3", "a#m1", "b#m2"]);
-eq("400 不触发避让", (noteUsage({ provider: "z", status: 400 }), avoidUntil("z")), 0);
+eq("429 不写供应商避让", (live.s("p", seats).map((i) => seats[i].key), avoidUntil("a")), 0);
+eq("顺序保持不变", live.s("p", seats).map((i) => seats[i].key), ["a#m1", "b#m2", "c#m3"]);
+eq("400 不触发供应商级避让", (noteUsage({ provider: "z", status: 400 }), avoidUntil("z")), 0);
 
 // magpie 自己标记 resting 的候选也要排到最后（用没被避让过的候选测）
 const resting = [{ key: "x#m1", resting: true }, { key: "y#m2" }];
@@ -116,17 +116,21 @@ peg.onProvider({}, pectx);
 peg.onEvent({ choices: [{ delta: { content: "The error was fixed; still no error." } }] }, pectx);
 eq("SSE 正常正文里的 error 不触发", proseEventHits, []);
 
-// 默认状态表里的 429 / 500 直接触发。
+// 默认状态表只收 magpie 不会自己换候选的错误：429/408/5xx 不触发。
 const statusHits = [];
 const sg = makeGuard({ enabled: false, messageEnabled: true, keywords: [] }, { onHit: (p, m, k) => statusHits.push([p, m, k]) });
 const sctx = { state: {}, provider: { id: "s", model: "m1" }, status: 429 };
 sg.onProvider({}, sctx);
 sg.onResponse({ choices: [{ message: { content: "正常回答" } }] }, sctx);
-eq("429 状态触发", statusHits, [["s", "m1", "status:429"]]);
+eq("429 不触发", statusHits, []);
 const s500 = { state: {}, provider: { id: "s", model: "m2" }, status: 500 };
 sg.onProvider({}, s500);
 sg.onResponse({}, s500);
-eq("500 状态触发", statusHits, [["s", "m1", "status:429"], ["s", "m2", "status:500"]]);
+eq("500 不触发", statusHits, []);
+const s404 = { state: {}, provider: { id: "s", model: "m3" }, status: 404 };
+sg.onProvider({}, s404);
+sg.onResponse({ choices: [{ message: { content: "正常回答" } }] }, s404);
+eq("404 仍然触发（magpie 直接交给智能体）", statusHits, [["s", "m3", "status:404"]]);
 eq("messageStatuses 可自定义", (() => {
   const customHits = [];
   const cg = makeGuard({ enabled: false, messageEnabled: true, messageStatuses: [418], keywords: [] }, { onHit: (p, m, k) => customHits.push(k) });
@@ -217,12 +221,10 @@ eq("403 也算硬拒绝", (() => {
   noteUsage({ provider: "hard", model: "m-403", status: 403 });
   return modelAvoidUntil("hard", "m-403") - t > 14 * 60_000;
 })(), true);
-eq("5xx 仍是 5 分钟窗口", (() => {
-  const t = Date.now();
+eq("5xx 不记模型避让", (() => {
   noteUsage({ provider: "soft", model: "m-soft", status: 502 });
-  const left = modelAvoidUntil("soft", "m-soft") - t;
-  return left > 4 * 60_000 && left <= 5 * 60_000;
-})(), true);
+  return modelAvoidUntil("soft", "m-soft");
+})(), 0);
 
 // 持久避让表（host.js 的 recentProviderAvoid）：420 一次进表、5xx 要两次。
 const NOW = Date.now();

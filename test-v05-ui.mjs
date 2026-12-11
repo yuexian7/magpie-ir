@@ -9,10 +9,10 @@ function eq(name, got, want) { const same = JSON.stringify(got) === JSON.stringi
 
 const head = html.slice(html.indexOf('<div class="row thead"'), html.indexOf('<div class="tbody"'));
 const headers = [...head.matchAll(/role="columnheader"[^>]*>([^<]*)/g)].map((m) => m[1].trim());
-eq("可用量表恰好十列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约合 token", "能力评分", "计费方式", "适用额度", "模型倍率", "消耗 token", "消耗额度"]);
+eq("可用量表十一列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约合 token", "能力评分", "模型倍率", "计费方式", "调用限制", "适用额度", "消耗 token", "消耗额度"]);
 eq("账号 / 模型副标题保留", /账号\s*\/\s*模型/.test(head), true);
-eq("计费与额度分组跨三列", /group-billing[^>]*>计费与额度/.test(head) && css.includes(".group-billing { grid-column: 6 / span 3; }"), true);
-eq("样本用量分组跨两列", /group-sample[^>]*>样本用量/.test(head) && css.includes(".group-sample { grid-column: 9 / span 2; }"), true);
+eq("计费与额度分组跨四列", /group-billing[^>]*>计费与额度/.test(head) && css.includes(".group-billing { grid-column: 6 / span 4; }"), true);
+eq("样本用量分组跨两列", /group-sample[^>]*>样本用量/.test(head) && css.includes(".group-sample { grid-column: 10 / span 2; }"), true);
 
 ok("移除左侧栏", !html.includes("<aside") && !css.includes(".rail"));
 ok("Logo 在顶栏菜单前", html.indexOf('class="logo"') > html.indexOf('class="topbar"') && html.indexOf('class="logo"') < html.indexOf('id="tabs"'));

@@ -131,13 +131,17 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
   --billing-width: 104px;
   --scope-width: 92px;
   --rate-width: 76px;
+  --calllimit-width: 92px;
   --sample-width: 112px;
+  /* 列序：供应商｜账号剩余｜最快过期｜1 额度约合 token｜能力评分｜模型倍率｜计费方式｜调用限制｜适用额度｜两个样本列。
+     倍率是「计费与额度」组的第一列，所以这组从第 6 列起算。 */
   --grid: var(--name-width) minmax(var(--balance-width), 1.2fr)
     minmax(var(--expiry-width), 1.35fr) minmax(var(--perunit-width), 1.15fr) minmax(var(--ability-width), .7fr)
-    minmax(var(--billing-width), 1fr) minmax(var(--scope-width), 1fr) minmax(var(--rate-width), .65fr)
+    minmax(var(--rate-width), .65fr) minmax(var(--billing-width), 1fr)
+    minmax(var(--calllimit-width), .8fr) minmax(var(--scope-width), 1fr)
     repeat(2, minmax(var(--sample-width), 1fr));
   --grid-min: calc(var(--name-width) + var(--balance-width) + var(--expiry-width) + var(--perunit-width) + var(--ability-width)
-    + var(--billing-width) + var(--scope-width) + var(--rate-width) + 2 * var(--sample-width));
+    + var(--rate-width) + var(--billing-width) + var(--calllimit-width) + var(--scope-width) + 2 * var(--sample-width));
   flex: 1;
   min-height: 0;
   isolation: isolate;
@@ -164,8 +168,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .h-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
 .h-group { grid-row: 1; gap: 8px; padding-block-end: 0; color: var(--muted); font-weight: 600; }
 .h-group::before { content: ""; flex: none; width: 12px; height: 2px; background: var(--faint); }
-.group-billing { grid-column: 6 / span 3; }
-.group-sample { grid-column: 9 / span 2; }
+/* 「计费与额度」从第 6 列（模型倍率）起算共 4 列；样本组顺延到第 10 列。 */
+.group-billing { grid-column: 6 / span 4; }
+.group-sample { grid-column: 10 / span 2; }
 /* 「最快过期」不属于计费/样本两组：固定在第三列，竖向占满两行。 */
 .thead .h-expiry { grid-column: 3; grid-row: 1 / span 2; }
 .thead .h-perunit { grid-column: 4; grid-row: 1 / span 2 !important; }
@@ -173,6 +178,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .row > :nth-child(4), .row > :nth-child(5) { box-shadow: inset 1px 0 0 var(--line-2); }
 .group-start, .h-group { box-shadow: inset 1px 0 0 var(--line-2); }
 .thead > .h:not(.h-name, .h-balance, .h-expiry) { grid-row: 2; }
+/* 模型倍率是纯数据，表头也跟着居中；其它列按用户要求整表左对齐，所以只覆盖这一列。
+   表头不能用 nth-child 定位：thead 里混着两个 .h-group 标题 span（列是显式指定的），
+   DOM 序号和视觉列序对不上，只能用 index.html 给的 .h-rate 类名选。 */
+.thead .h-rate { justify-content: center; text-align: center; }
 
 .prow, .mrow { --row-surface: var(--card); min-height: 48px; background: var(--row-surface); box-shadow: inset 0 -1px 0 var(--line-2); }
 .prow { cursor: pointer; }
@@ -222,6 +231,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .num.balance .amt-unit { min-width: 0; color: var(--fg-2); font-weight: 400; overflow-wrap: anywhere; }
 /* 数值列也左对齐（按用户要求整表左对齐），仍保留等宽数字便于竖读。 */
 .num.n { align-items: flex-start; text-align: left; }
+/* 第 6 列（模型倍率）的数据同样居中：只在列内子元素上覆盖 .num 的 flex-start，
+   .num 的默认值不动，其余列继续左对齐。 */
+.row > :nth-child(6) { justify-content: center; text-align: center; align-items: center; }
+.row > :nth-child(6) .mono { text-align: center; }
 .num.balance { font-size: var(--table-emphasis-size); font-weight: 600; min-width: 0; }
 .num.balance .qchip { display: inline-block; max-width: 100%; white-space: normal; text-wrap: balance; overflow: visible; vertical-align: bottom; text-align: left; }
 .num.balance .qchip b { white-space: nowrap; }
@@ -282,6 +295,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .scope:hover { background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .scope .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
 .scope.disabled { opacity: .4; cursor: not-allowed; pointer-events: none; }
+/* 「调用限制」选择框：沿用 .scope 的胶囊语言（同样的内边距/圆角/字号），
+   但默认态「无」不着色——没有限制是常态，不该抢注意力；改成「仅聊天」才用 warn 强调，
+   因为带工具的请求会被路由跳过，属于需要留意的状态。宽度由内容决定，靠 max-width 兜住列宽。 */
+.calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--line-2); background: var(--card); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
+.calllimit:hover { border-color: var(--accent); color: var(--accent); }
+.calllimit.chat { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 .menu .it.disabled { opacity: .4; cursor: not-allowed; }
 .badge { display: inline-block; width: 4px; height: 4px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
 .badge.good { background: var(--good); }
@@ -362,8 +381,29 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 /* 九行平铺在大屏上右侧全空，看着像没加载完：分成几张卡片，
    宽屏两列并排，窄屏自动落回一列（R18）。 */
 /* 卡片高度差别大，用两栏流式排布，避免网格留下整块空白。 */
-.settings { max-width: 1080px; column-width: 360px; column-gap: 16px; }
-.settings .set-group { break-inside: avoid; margin: 0 0 16px; }
+/* 设置页固定两栏：常规设置在左，上游异常处理单独占右栏。
+   之前用多列自动分栏，哪一块落在哪一列由高度决定，没法让「图片预处理在左下」
+   「上游异常在右下」成立；左右两栏用 DOM 顺序直接决定位置，也不再受块高影响。 */
+.settings { max-width: 1080px; display: flex; align-items: flex-start; gap: 16px; }
+.settings-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.settings .set-group { margin: 0; }
+.settings .settings-col-left { order: 1; }
+.settings .settings-col-right { order: 2; }
+@media (max-width: 860px) {
+  /* 窄屏一栏到底：右栏排到左栏后面，上游异常处理仍然在最下面。 */
+  .settings { flex-direction: column; }
+  .settings-col { width: 100%; }
+}
+/* 路由生效范围：每项一行下拉框，下面跟它自己的最近记录。 */
+.scope-item { padding: 10px 0 12px; border-bottom: 1px solid var(--line-2); }
+.scope-item:last-of-type { border-bottom: 0; }
+.set-row select { height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg-2); font-size: 12px; }
+.set-row select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.activity { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 0 12px; }
+.activity-row { display: flex; align-items: baseline; gap: 10px; font-size: 12px; color: var(--fg-2); }
+.activity-row .when { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.activity-row .what { min-width: 0; overflow-wrap: anywhere; }
+.activity-empty { margin: 8px 0 0 12px; }
 .set-group { border: 1px solid var(--line); border-radius: 8px; background: var(--card); overflow: hidden; }
 .set-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px; background: var(--card-2); border-bottom: 1px solid var(--line-2); }
 .set-group-head .switch { margin: -2px 0; }
@@ -552,18 +592,20 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-chip i { color: var(--muted); font-style: normal; }
 .rp-runtime { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .rp-fallback h4 { color: var(--muted); }
-/* 默认窗口（未最大化）也要完整放下九列；只压缩留白，不隐藏列。 */
+/* 默认窗口（未最大化）也要完整放下十一列；只压缩留白，不隐藏列。
+   加了「调用限制」之后列宽按 --grid-min 汇总：1120 视口内仍然放得下，再窄交给表格横向滚动。 */
 @media (max-width: 1120px) {
   .tbl {
-    --name-width: 176px;
+    --name-width: 168px;
     --balance-width: 124px;
-    --expiry-width: 116px;
-    --billing-width: 104px;
+    --expiry-width: 112px;
+    --billing-width: 96px;
     --scope-width: 84px;
     --rate-width: 68px;
-    --perunit-width: 104px;
+    --calllimit-width: 76px;
+    --perunit-width: 100px;
     --ability-width: 78px;
-    --sample-width: 92px;
+    --sample-width: 88px;
   }
   .thead .h, .thead .h-group { padding-inline: 8px; }
   .thead .h-num { white-space: normal; }
@@ -583,7 +625,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
   .topbar { padding: 0 8px; gap: 4px; overflow-x: auto; }
   .tab { padding: 8px; min-height: 44px; }
   #reload { width: 44px; height: 44px; justify-content: center; }
-  .qchip, .chip, .scope { min-height: 44px; }
+  .qchip, .chip, .scope, .calllimit { min-height: 44px; }
   .disclosure { width: 44px; height: 44px; }
   .tbl { --name-width: clamp(132px, 34vw, 176px); }
   .thead .h-name { padding-inline-start: 12px; }

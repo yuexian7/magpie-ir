@@ -131,6 +131,8 @@
     actualModels: {},
     // 人工能力指数（provider|apiId）及模型库依赖；停用供应商时不删除。
     abilityScores: {},
+    // 调用限制（provider|apiId）：仅聊天模型遇到带工具的请求时会被路由跳过。
+    callLimits: {},
     // 200/200 等无方向等额比例的「反算修正」：键为 provider|account|quotaId。
     quotaFlips: {},
     fingerprints: [],
@@ -145,6 +147,7 @@
       actualModels: new Set(),
       abilityScores: new Set(),
       quotaFlips: new Set(),
+      callLimits: new Set(),
     },
     editRevision: 0,
     savedRevision: -1,
@@ -407,7 +410,7 @@
   // magpie.options.set 会整份替换 options 并重启宿主。写入必须串行，
   // 每次真正调用 set 前都重新克隆一份快照，确保排队的保存也写最新草稿。
   const clone = (v) => JSON.parse(JSON.stringify(v));
-  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores"];
+  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores", "callLimits"];
   let saveTimer = 0;
   let saveChain = Promise.resolve();
 
@@ -463,6 +466,7 @@
       perUnitDefaults: state.perUnitDefaults || {},
       actualModels: state.actualModels || {},
       abilityScores: state.abilityScores || {},
+      callLimits: state.callLimits || {},
       quotaFlips: state.quotaFlips || {},
       settings: state.settings || {},
     });
@@ -614,6 +618,7 @@
       reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults, true);
       reconcileOverrideMap("actualModels", d.actualModels, true);
       reconcileOverrideMap("abilityScores", d.abilityScores, true);
+      reconcileOverrideMap("callLimits", d.callLimits, true);
       reconcileOverrideMap("quotaFlips", d.quotaFlips, true);
       state.settings = asMap(d.settings);
       state.irConfigChangedAt = Number(d.irConfigChangedAt) || 0;
@@ -630,6 +635,7 @@
       // 宿主会按最新模型库依赖换算人工能力值；这里是只读快照，用户下次
       // 保存任一项配置时一并落盘，后台刷新不会自己重启宿主打断指纹测试。
       reconcileOverrideMap("abilityScores", d.abilityScores ?? state.options.abilityScores, false);
+      reconcileOverrideMap("callLimits", d.callLimits ?? state.options.callLimits, false);
       reconcileOverrideMap("quotaFlips", d.quotaFlips ?? state.options.quotaFlips, false);
       if (d.settings && typeof d.settings === "object") state.settings = clone(d.settings);
       const stamp = Number(d.irConfigChangedAt ?? state.options.irConfigChangedAt) || 0;
@@ -752,6 +758,8 @@
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
   const rowKeyOf = (r, m) => r.key || (r.providerId + "|" + r.account);
   const modelKeyOf = (r, m) => r.providerId + "|" + r.account + "|" + m.id;
+  // 调用限制说的是「这个型号能不能干带工具的活」，跟哪个账号无关，所以不带账号。
+  const callLimitKeyOf = (r, m) => r.providerId + "|" + (m.apiId || m.id);
   const usablePerUnit = (m) => !!m && m.type !== "free" && finite(m.perUnit) && m.perUnit > 0;
   const tokenUnit = (r) => /^tokens?$/i.test(String(r?.unit || "").trim());
   // 样本来源：实测、共享分摊，以及沿用上一次刷新存下来的估算。
@@ -1013,6 +1021,7 @@
         '<div class="num group-start" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
         '<div class="num" role="cell"></div>' +
+        '<div class="num" role="cell"></div>' +
         cellNum(finite(r.totalTokens) && (r.totalTokens > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtTok(r.totalTokens, cn)) + "</span>" : null, null, null, "r") +
         cellNum(finite(r.totalSpend) && (r.totalSpend > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtNum(r.totalSpend, cn)) + "</span>" : null, null, null, "r") +
       "</div>"
@@ -1195,6 +1204,40 @@
       esc(typeName(m.type)) + "</button>";
   }
 
+  // 调用限制：只有模型行能选。默认「无」；选「仅聊天」后，带工具定义的
+  // 智能体请求会在路由阶段跳过这个模型（不排到队尾，纯聊天请求照常用它）。
+  function callLimitChip(r, m) {
+    const chat = m.callLimit === "chat";
+    const title = chat
+      ? "仅聊天：请求带工具定义（智能体要操作电脑）时跳过这个模型，不排到队尾"
+      : "无限制：任何请求都可以用这个模型";
+    return '<button class="calllimit' + (chat ? " chat" : "") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
+      ' aria-label="调用限制：' + (chat ? "仅聊天" : "无") + '，点击修改" title="' + esc(title) + '">' +
+      (chat ? "仅聊天" : "无") + "</button>";
+  }
+  function setCallLimit(r, m, limit) {
+    const key = callLimitKeyOf(r, m);
+    state.callLimits = asMap(state.callLimits);
+    if (limit === "chat") {
+      state.callLimits[key] = { limit: "chat", providerId: r.providerId, modelId: m.id, apiId: m.apiId || m.id, at: Date.now() };
+    } else {
+      delete state.callLimits[key];
+    }
+    state.dirtyKeys.callLimits.add(key);
+    touchConfig();
+    m.callLimit = limit === "chat" ? "chat" : "";
+    const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
+    if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+    toast(limit === "chat" ? "已设为仅聊天：带工具的请求会跳过它" : "调用限制已恢复为无");
+  }
+  function callLimitMenu(anchor, r, m) {
+    const chat = m.callLimit === "chat";
+    openMenu(anchor, [
+      { label: "无", on: !chat, pick: () => setCallLimit(r, m, "none") },
+      { label: "仅聊天", on: chat, pick: () => setCallLimit(r, m, "chat") },
+    ]);
+  }
+
   // 模型倍率：供应商给的倍率直接用；供应商没给时由模型库缓存读取价推出
   // （同供应商里价格最低的记 1 倍），鼠标悬停说明它是怎么来的。
   function rateCell(m) {
@@ -1230,9 +1273,12 @@
         '</div><div class="id">' + esc(m.apiId || m.id) + "</div></div></div>" +
         total + cellNum(modelExpiryCell(r, m), null, null, "l", " group-start", "expiry") +
         perColumn(r, m) + cellNum(abilityCell(r, m), null, null, "r", " group-start", "ability") +
-        '<div class="num group-start" role="cell">' + typeChip(r, m) + "</div>" +
+        // 计费与额度这组从左到右：模型倍率、计费方式、调用限制、适用额度。
+        // 倍率是纯数据，靠 CSS 让这一列居中；其它三列是可点的选择框。
+        '<div class="num group-start" role="cell">' + rateCell(m) + "</div>" +
+        '<div class="num" role="cell">' + typeChip(r, m) + "</div>" +
+        '<div class="num" role="cell">' + callLimitChip(r, m) + "</div>" +
         '<div class="num" role="cell">' + scopeChip(r, m) + "</div>" +
-        cellNum(rateCell(m), null, null, "r") +
         cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
       "</div>"
     );
@@ -1269,6 +1315,7 @@
         const cfg = state.scopes[key];
         m.scope = cfg?.scope || "general";
         m.scopeWindows = Array.isArray(cfg?.windows) ? cfg.windows.slice() : null;
+        m.callLimit = state.callLimits[callLimitKeyOf(r, m)]?.limit === "chat" ? "chat" : "";
       }
       const qid = state.quotaPicks[r.key] || r.quotaAuto || r.quotaPick;
       const q = (r.quotas || []).find((x) => x.id === qid) || null;
@@ -1380,7 +1427,7 @@
   // 行点击：展开 / 收起。R7：展开一个就收起其他所有
   document.addEventListener("click", (e) => {
     const t = e.target;
-    if (t.closest("[data-type],[data-scope],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
+    if (t.closest("[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
     const pr = t.closest(".prow");
     if (!pr) return;
     const key = pr.dataset.row;
@@ -1628,6 +1675,16 @@
     items.push({ label: "恢复默认", on: !cfg || cfg.scope === "general", pick: () => setScope(r, m, "general", null) });
     return items;
   }
+
+  document.addEventListener("click", (e) => {
+    const cl = e.target.closest("[data-calllimit]");
+    if (!cl) return;
+    e.stopPropagation();
+    const r = findRowByDomKey(cl.dataset.calllimit);
+    const m = r && findModelDom(r, cl.dataset.calllimit);
+    if (!r || !m) return;
+    callLimitMenu(cl, r, m);
+  });
 
   document.addEventListener("click", (e) => {
     const sc = e.target.closest("[data-scope]");
@@ -3628,6 +3685,60 @@
       recentTest + (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
       (!online ? '<p class="setting-note warning-note">未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续由本机连接服务负责。</p>');
   }
+  // ── 路由生效范围与最近记录（R20）
+  // 四项功能各自可以在「全部路由方式」或「只在 IR 路由方式」下生效。
+  // 默认值：调用限制、上下文压缩对所有路由方式生效；上游异常处理、图片预处理
+  // 只在 IR 路由方式下生效——后两项会改写请求或回复，范围收窄更安全。
+  const ROUTE_SCOPE_ITEMS = [
+    { id: "chatLimit", name: "调用限制", note: "带工具定义的请求跳过「仅聊天」模型" },
+    { id: "compress", name: "上下文压缩模型", note: "压缩请求改走插件维护的压缩组" },
+    { id: "upstream", name: "上游异常处理", note: "识别到异常后把模型排到队尾或暂停使用" },
+    { id: "image", name: "图片预处理", note: "移除重复图片、修整非常规 JPEG" },
+  ];
+  const ROUTE_SCOPE_DEFAULT = { chatLimit: "all", compress: "all", upstream: "ir", image: "ir" };
+  function routeScopeOf(id) {
+    const cfg = state.settings && state.settings.routeScopes;
+    const v = cfg && typeof cfg === "object" ? cfg[id] : null;
+    if (v === "all" || v === "ir") return v;
+    return ROUTE_SCOPE_DEFAULT[id] || "all";
+  }
+  // 记录全部来自宿主写的插件日志，页面只读；没有记录就说没有，不编造。
+  function activityList(id) {
+    const list = state.data && state.data.activity && state.data.activity[id];
+    return Array.isArray(list) ? list.slice(0, 10) : [];
+  }
+  function activityRows(id, empty) {
+    const list = activityList(id);
+    if (!list.length) return '<p class="setting-note activity-empty">' + esc(empty) + "</p>";
+    return '<div class="activity">' + list.map((x) =>
+      '<div class="activity-row"><span class="when">' + esc(fmtTime(x && x.at) || "—") + '</span>' +
+      '<span class="what">' + esc(String((x && x.detail) || "")) + "</span></div>").join("") + "</div>";
+  }
+  // 上游异常板块用这份：只有「识别到 message/content 异常且已排到队尾」的模型。
+  function guardLogHtml() {
+    const list = activityList("upstream");
+    if (!list.length) return '<p class="setting-note activity-empty">还没有识别到异常。命中后会在这里列出模型、异常种类和时间。</p>';
+    return '<div class="activity">' + list.map((x) => {
+      const kind = x && x.kind === "message" ? "错误（message）" : "回复（content）";
+      return '<div class="activity-row"><span class="when">' + esc(fmtTime(x && x.at) || "—") + '</span>' +
+        '<span class="what"><b>' + esc(String((x && x.model) || "") || "未知模型") + "</b> · " + esc(kind) + " 异常" +
+        (x && x.detail ? '<span class="dim"> · ' + esc(String(x.detail)) + "</span>" : "") + "</span></div>";
+    }).join("") + "</div>";
+  }
+  function routeScopeHtml() {
+    const items = ROUTE_SCOPE_ITEMS.map((it) => {
+      const v = routeScopeOf(it.id);
+      return '<div class="scope-item"><div class="set-row"><div class="lbl"><b>' + esc(it.name) + "</b><span>" + esc(it.note) + "</span></div>" +
+        '<select data-routescope="' + it.id + '" aria-label="' + esc(it.name) + '的生效范围">' +
+        '<option value="all"' + (v === "all" ? " selected" : "") + ">全部路由方式均生效</option>" +
+        '<option value="ir"' + (v === "ir" ? " selected" : "") + ">仅IR路由方式生效</option>" +
+        "</select></div>" + activityRows(it.id, "还没有记录。") + "</div>";
+    }).join("");
+    return '<section class="set-group scope-group"><div class="set-group-head"><h2>路由生效范围</h2></div>' +
+      '<div class="set-group-body"><p class="setting-note">分别决定这四项功能在哪些路由方式下生效。默认前两项对所有路由方式生效；后两项只在 IR 路由方式下生效，免得改了别人的路由也跟着变。</p>' +
+      items + '<p class="setting-note">每项下面列出最近 10 条生效记录与时间，来自插件日志。</p></div></section>';
+  }
+
   function renderSettings(focusKey) {
     // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
     // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
@@ -3693,22 +3804,13 @@
       return '<div class="set-row"><div class="lbl"><b>'+esc(r.b)+"</b><span>"+esc(r.s)+"</span></div>"+ctl+"</div>";
     };
     $("#settings").innerHTML=
-      groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
+      '<div class="settings-col settings-col-left">' +
+groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
       '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></div>"+
       '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
       '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
       '<p class="setting-note"><b>能力评分</b>：可用量页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当参照；之后每次刷新模型库，按 新参照分 ÷ 旧参照分 × 原值（四舍五入、夹在 0–100）同步，并重新挑参照。例：A=60，参照 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
-      '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-group-body" id="bridgeInfo">'+bridgeStatusMarkup()+'</div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
-      '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
-      '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
-      '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
-      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效；不影响下面的上游错误处理。")+'</p></div></div>'+
-      '<div class="set-subsection"><div class="set-subhead"><h3>上游错误（message）处理</h3><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
-      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别包在这些字段里的错误（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/408/409/422/429/500/502/503/504 状态。这里的错误关键词只用于包在这些字段里的错误，和上面的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的暂停使用。400/403/404/422 是直接拒绝：出现一次就暂停使用 15 分钟，下次请求不再先撞同一个模型。</p>'+
-      '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
-      '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<p class="setting-note">上游异常自动继续需要本机 DSH 连通，并以本机连接服务执行结果为准；离线时仅检测异常并记录暂停使用，不推断同文本请求是重试，不承诺当次换到别的模型。</p></div></div></section>'+
-      '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
+'<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按可用量从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
@@ -3717,7 +3819,22 @@
       '<div class="set-group-body"><p class="setting-note">同一 magpie 会话中，首轮图片原样发送；请求成功完成后，后续轮次重复附带的同一张图片会被移除。新图片保留；同轮重复的新图只留最后一份。文字、工具结果和消息顺序不变。</p><p class="setting-note">同一批旧图首次移除会改变缓存前缀，之后相同变换可保持稳定；每张新图、记录淘汰或插件重载仍可能再次改变前缀，实际缓存命中由上游决定。缓存不是图片记忆：后续仍要看图或切换模型时请关闭本项；再次主动附上同图也会被去掉。</p></div></div>'+
       '<div class="set-subsection"><div class="set-subhead"><h3>JPEG 标准化</h3><button class="switch'+(normalizeOn?" on":"")+'" type="button" role="switch" aria-checked="'+(normalizeOn?"true":"false")+'" data-set="imageNormalize" aria-label="JPEG 标准化"></button></div>'+
       '<div class="set-group-body"><p class="setting-note">发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改。</p>'+
-      '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></div></section>';
+      '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></div></section>' +
+      routeScopeHtml() +
+      '</div><div class="settings-col settings-col-right">' +
+      '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-group-body" id="bridgeInfo">'+bridgeStatusMarkup()+'</div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
+      '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
+      '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
+      '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
+      '<p class="setting-note">'+(guardOn?"命中关键词且整段回复没有任何工具调用时，把该模型排到队尾；下一次请求按路由规则换下一个模型。不会改写回复正文。":"关闭时不检测回复内容，上面的关键词先留着，打开开关后生效；不影响下面的上游错误处理。")+'</p></div></div>'+
+      '<div class="set-subsection"><div class="set-subhead"><h3>上游错误（message）处理</h3><button class="switch'+(messageOn?" on":"")+'" type="button" role="switch" aria-checked="'+(messageOn?"true":"false")+'" data-set="messageGuard" aria-label="上游错误（message）处理"></button></div>'+
+      '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别包在这些字段里的错误（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/406/409/422 状态。这里的错误关键词只用于包在这些字段里的错误，和上面的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的暂停使用。400/403/404/422 是直接拒绝：出现一次就暂停使用 15 分钟，下次请求不再先撞同一个模型。408 超时、429 限流、5xx 和连接中断不算：magpie 自己会换下一个模型，插件不重复插手。</p>'+
+      '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
+      '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
+      '<p class="setting-note">上游异常自动继续需要本机 DSH 连通，并以本机连接服务执行结果为准；离线时仅检测异常并记录暂停使用，不推断同文本请求是重试，不承诺当次换到别的模型。</p></div></div>'+
+      '<div class="set-subsection"><div class="set-subhead"><h3>已识别异常模型</h3></div><div class="set-group-body">'+guardLogHtml()+
+      '<p class="setting-note">这里只列已经识别到 message 或 content 异常、并且被插件排到队尾的模型。429 和其它 magpie 会自己换下一个路由模型的错误不在此列——那些由 magpie 处理，插件不重复插手。</p></div></div></section>'+
+            '</div>';
     bridgeMarkup = bridgeStatusMarkup();
     // 重画完成后把滚动位置放回去。下一帧只在「确实被布局夹回 0」时补一次：
     // 不能无条件写回，否则用户在这一帧里滚到别处也会被拽回旧位置。
@@ -3837,6 +3954,20 @@
     if(!isFinite(v))v=min;v=Math.min(max,Math.max(min,Math.round(v)));inp.value=v;
     state.settings={...state.settings,[k]:v};touchConfig();
   });
+  // 生效范围是下拉框，用 change 而不是 click：键盘选择也要能保存。
+  $("#settings").addEventListener("change",(e)=>{
+    const sel=e.target.closest("[data-routescope]");
+    if(!sel)return;
+    const id=sel.dataset.routescope;
+    const value=sel.value==="ir"?"ir":"all";
+    const scopes={...((state.settings&&state.settings.routeScopes)||{})};
+    if(value===ROUTE_SCOPE_DEFAULT[id])delete scopes[id];
+    else scopes[id]=value;
+    state.settings={...state.settings,routeScopes:scopes};
+    touchConfig();
+    const item=ROUTE_SCOPE_ITEMS.find((x)=>x.id===id);
+    toast((item?item.name:"生效范围")+"已改为"+(value==="ir"?"仅IR路由方式生效":"全部路由方式均生效"));
+  });
 
   // ── 刷新 ────────────────────────────────────────────
   // 手动刷新：把时间戳写进 options，宿主看到后做一次全量重算；
@@ -3932,6 +4063,7 @@
         if (opts.perUnitDefaults && typeof opts.perUnitDefaults === "object") state.perUnitDefaults = clone(opts.perUnitDefaults);
         if (opts.actualModels && typeof opts.actualModels === "object") state.actualModels = clone(opts.actualModels);
         if (opts.abilityScores && typeof opts.abilityScores === "object") state.abilityScores = clone(opts.abilityScores);
+        if (opts.callLimits && typeof opts.callLimits === "object") state.callLimits = clone(opts.callLimits);
         if (opts.quotaFlips && typeof opts.quotaFlips === "object") state.quotaFlips = clone(opts.quotaFlips);
         if (opts.settings && typeof opts.settings === "object") state.settings = clone(opts.settings);
         state.refreshAt = Math.max(Number(opts.irRefreshAt) || 0, state.refreshAt);

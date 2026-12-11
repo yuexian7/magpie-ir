@@ -92,7 +92,9 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   for (const f of ['host.js', 'routing-core.mjs', 'hooks.mjs', 'package.json']) cpSync(join(SRC, f), join(WORK, f));
   for (const d of ['lib', 'page']) cpSync(join(SRC, d), join(WORK, d), { recursive: true });
   const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(value, null, 2));
-  write('providers.json', { providers: [{ id: 'p' }], groups: [], groupOrder: [] });
+  // 真实 providers.json 的 providers[].models 就是用户勾选的模型；供应商目录只是
+  // 型号表。清理压缩组必须以启用清单为准，所以 fixture 要按真实形状写。
+  write('providers.json', { providers: [{ id: 'p', models: ['m0'] }], groups: [], groupOrder: [] });
   write('plugin-providers.json', [{ id: 'p', name: 'Provider', accounts: [{ accountId: 'a' }], models: [
     { id: 'm0', name: 'M0', rate: 1 },
   ] }]);

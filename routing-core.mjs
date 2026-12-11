@@ -37,29 +37,37 @@ export function markModelAvoid(provider, model, ms) {
   if (!(MODEL_AVOID[k] > until)) MODEL_AVOID[k] = until;
 }
 // 上游正文命中且无工具调用：只避让这个模型，不牵连同供应商的其它模型。
-// 供应商级的 429/5xx 由 noteUsage 单独处理。
 export function markGuardHit(provider, model, ms) {
   markModelAvoid(provider, model, ms);
+}
+// 仅聊天模型：请求带工具定义（智能体要操作电脑）时，路由前先把它排到队尾。
+// 单独一张表、由中间件每次请求开始清空：只影响这一次请求，不写进避让日志，
+// 也不会像上游异常那样持续几分钟。
+var CHAT_ONLY = {};
+export function clearChatOnly() { CHAT_ONLY = {}; }
+export function markChatOnly(provider, model) {
+  var p = String(provider || ""), m = String(model || "");
+  if (p && m) CHAT_ONLY[p + "|" + m] = 1;
 }
 export function modelAvoidUntil(provider, model) {
   var k = String(provider || "") + "|" + String(model || "");
   return MODEL_AVOID[k] || 0;
 }
-// usage 行里的失败：不只看 429/5xx。供应商用 200 包一条错误、或返回
-// 401/403/404/400 这类「这个模型不能用」时，也不能让它继续挡在队列最前。
-// 先记模型级避让（同供应商的其它模型不受影响），供应商级仍处理网络/限流。
+// usage 行里的失败：供应商用 200 包一条错误、或返回 400/401/403/404 这类
+// 「这个模型不能用」时，不能让它继续挡在队列最前。
+// 429 限流、408 超时、5xx、连接中断（status 0）不在这里处理：magpie 自己会
+// 换下一个候选，插件再罚一次就是同一个失败算两遍。
 export function noteUsage(row) {
   if (!row) return;
   var st = Number(row.status) || 0;
   var err = String(row.errType || row.errorType || row.err_type || row.error_type || row.kind || "").toLowerCase();
-  var failed = st === 0 || st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|rate|quota/.test(err);
+  var failed = st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|quota/.test(err);
   var model = row.served || row.model || "";
-  // 400/403/404/422 是上游对这个模型的硬拒绝：5 分钟就让它回到队首，
-  // 下一条请求会再撞一次同样的错误。惰性错误（429/5xx/网络）仍按 5 分钟。
+  if (st === 0 || st === 408 || st === 429 || st >= 500) return;
+  // 400/403/404/422 是上游对这个模型的硬拒绝：出现一次就把它压到队尾 15 分钟，
+  // 下一条请求先去试别的模型；其它错误 5 分钟。
   var hard = st === 400 || st === 403 || st === 404 || st === 422;
   if (failed && model) markModelAvoid(row.provider, model, hard ? 900000 : 300000);
-  if (st === 429) { markAvoid(row.provider, 300000); return; }
-  if (st === 0 || st >= 500) { markAvoid(row.provider, 120000); return; }
 }
 export function avoidUntil(provider) {
   var p = String(provider || "");
@@ -344,7 +352,7 @@ export function make(DATA) {
       // magpie 传给策略的是供应商级 seat，seat 本身常常没有模型名；
       // 池子里带了模型信息，回退用它，模型级避让才不会失效。
       var seatModel = String((seat && seat.model) || (infos[out[i]] && infos[out[i]].model) || "");
-      var skip = !!(seat && seat.resting) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
+      var skip = !!(seat && seat.resting) || !!(CHAT_ONLY[pid + "|" + seatModel]) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
         !!(seatModel && avoidTable[pid + "|" + seatModel] > now) ||
         !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);
       if (skip) deferred.push(out[i]); else kept.push(out[i]);

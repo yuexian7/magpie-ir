@@ -434,6 +434,35 @@
 - 发布前验证：`node --check` 全通过；`for f in test-*.mjs` 全绿；真实配置只读核对 `select 46 / easy 25 / design 8 / code 33 / write 13 / vision 46`（随 providers.json 变化）。
 - 已推送 `main` 与标签，GitHub `releases/latest` 返回 `v0.7.4`。
 
+## 0.9.5 调用限制与路由生效范围
+
+用户要求（原话）：
+
+> “模型列表里加一列调用限制，能直接看到并改这个模型是不是只用聊天。”
+
+> “仅聊天的模型不要搞路由组的方式了……路由前就先把该模型移到队尾。”
+
+> “设置里给这几个功能加一个生效范围，默认全部生效，可以改成只在 IR 的路由方式里生效。”
+
+### 做了什么
+
+- 模型表新增「调用限制」列（第 8 列），值只有「全部 / 仅聊天」，就地切换写回插件设置。
+- 仅聊天是**模型级**限制，键为 provider|apiId，不绑账号。中间件在 onRequest 里先清空本轮的 CHAT_ONLY 表，再按目标路由组把仅聊天模型逐个 markChatOnly()；order() 排完序后统一把它们挪到队尾。不改写 body.model、不新建路由组、不写 providers.json——后者会和 filememo.Watch 的异步重载抢文件，出现「刚写就被旧值覆盖」的竞态。
+- 路由生效范围四项：调用限制、上下文压缩、上游异常处理、图片预处理。默认 all / all / ir / ir，与旧行为一致；改成 ir 时只有 IR 生成的路由方式里生效。
+- 生效记录由宿主从 request-archive/YYYY-MM-DD/*.json 反推：归档里的 request.body 是中间件处理之后的请求体，是唯一能证明中间件真的改了什么 的持久证据。新增 lib/activity-scan.mjs 增量扫描（60 秒节流、单次最多 40 个归档、单文件 >4MB 跳过、坏文件不中断、游标存 .ir-activity.json），refresh() 里写 log.op("activity.<feature>")，页面读最近 10 条。
+- 压缩组清理改以 providers.json 的 providers[].models（用户勾选的启用清单）为准；plugin-providers.json 只是型号表，里面含大量已下架条目，拿它当启用清单会漏删。
+
+### 错误码收敛（与 0.9.3 的避让逻辑配套）
+
+- lib/upstream-guard.mjs 与 lib/bridge-protocol.mjs 的默认状态白名单统一为 400/401/402/403/404/406/409/422。
+- routing-core.noteUsage() 对 0 / 408 / 429 / 500 以上直接返回：这些情况 magpie 自己会换下一个候选，插件再插一手只会让好模型被无谓地排到队尾。
+- recordActivity 同样不再把 408/429/5xx 记成「上游异常」。
+
+### 发布前验证
+
+- node --check host.js 与 page/app.js 通过。
+- 全量 test-*.mjs 54 个文件 0 失败（新增 test-activity-scan.mjs，27 项断言，覆盖压缩 / 断流 / 调用限制三类事件与游标、坏文件、超大文件跳过）。
+
 ## 已知限制
 
 - `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
