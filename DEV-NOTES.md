@@ -463,6 +463,12 @@
 - node --check host.js 与 page/app.js 通过。
 - 全量 test-*.mjs 54 个文件 0 失败（新增 test-activity-scan.mjs，27 项断言，覆盖压缩 / 断流 / 调用限制三类事件与游标、坏文件、超大文件跳过）。
 
+### 发布
+
+- 0.9.5：提交 549c608，标签 v0.9.5，Release https://github.com/yuexian7/magpie-ir/releases/tag/v0.9.5
+- 本机安装：备份 backups/before-095-1796992481267，12 个文件与源码哈希逐一比对一致，package.json 版本 0.9.5。
+- 推送时沿用免代理直连（git -c http.proxy= -c https.proxy=）；未改动任何系统代理设置。
+
 ## 已知限制
 
 - `rules`、`weights`、`effortMaps` 必须按 JSON 填写，页面与宿主都会校验；不合法时整次批量修改不写盘。
