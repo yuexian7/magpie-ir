@@ -36,7 +36,7 @@ import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRA
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
-import { previewGroups } from "./lib/route-preview.mjs";
+import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
@@ -62,7 +62,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.5";
+const VERSION = "0.9.6-preview.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -211,13 +211,14 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
     retry: retry || { enabled: false, windowMs: 300000 },
-    // 仅聊天模型：group id → ["provider|model"]。中间件在带工具定义的请求上
-    // 把它们标记一次，策略排序时挪到队尾（不删除，换不了仍可用）。
+    // 仅聊天名单：group id → ["provider|apiId"]。仅带原生能力的网关消费
+    // 请求钩子的 soft-defer 提示；不改组，不在策略运行时保存请求状态。
     chatOnly: chatOnly || {},
   };
 }
 
-function routingSource(routingData) {
+// Pure emitter: the isolated hook test loads this exact source without booting a host.
+export function routingSource(routingData) {
   // 数字只保留 4 位有效数字：额度会变，全精度会让文件一直被改写、中间件一直重载。
   const round = (o) => {
     if (typeof o !== "number") {
@@ -232,7 +233,8 @@ function routingSource(routingData) {
     return Number(o.toPrecision(4));
   };
   const json = JSON.stringify(round(routingData));
-  const guard = routingData.guard || {};
+  // Computed once per generation, not by walking every group on each request.
+  const modelHints = Object.values(routingData.chatOnly || {}).some((refs) => Array.isArray(refs) && refs.length > 0);
   // 钩子始终导出，message 与 content 分别按显式开关判断；
   // 桥接只向已绑定请求附加实际 provider 的终端回执。
   const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
@@ -252,57 +254,64 @@ const RETRY = createRetryRouter({
   windowMs: DATA.retry && DATA.retry.windowMs,
   pools: DATA.pools, avoid: DATA.avoid,
 });
-// 这次请求要交给哪个路由组：group/<id>、组 id、组名都认。
-function askedGroupId(body) {
-  var m = String((body && body.model) || "");
-  if (m.indexOf("magpie/") === 0) m = m.slice(7);
-  var gid = m.indexOf("group/") === 0 ? m.slice(6) : "";
-  if (!gid && m && m.indexOf("/") < 0 && DATA.compact && DATA.compact.groups) {
-    gid = DATA.compact.groups[m] || DATA.compact.groups[m.toLowerCase()] || "";
-  }
-  var colon = gid.indexOf(":");
-  if (colon > 0) gid = gid.slice(0, colon);
-  return gid;
+// Resolve a group hint from this hook's final body. The gateway must compare the
+// returned id with its actual final group: a later middleware can still rewrite it.
+function hintGroupId(model) {
+  if (typeof model !== "string") return "";
+  var name = model.trim();
+  if (name.indexOf("magpie/") === 0) name = name.slice(7);
+  if (name.slice(-4) === "[1m]") name = name.slice(0, -4);
+  var explicit = name.indexOf("group/") === 0;
+  if (explicit) name = name.slice(6);
+  else if (name.indexOf("/") >= 0) return ""; // provider/model, never a group alias
+  var colon = name.lastIndexOf(":");
+  if (colon > 0 && /^(off|none|minimal|low|medium|high|xhigh|max)$/i.test(name.slice(colon + 1))) name = name.slice(0, colon);
+  if (!name || explicit) return name;
+  var groups = DATA.compact && DATA.compact.groups;
+  if (!groups) return "";
+  if (!Object.prototype.hasOwnProperty.call(groups, name)) name = name.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(groups, name) && typeof groups[name] === "string" ? groups[name] : "";
 }
-// 带工具定义 = 智能体要操作电脑。Responses 的 tools、Chat 的 tools、
-// 强制 tool_choice 都算；纯聊天请求不带这些字段。
+// Same evidence as the archive scanner: tools, non-none tool_choice, or legacy functions.
 function carriesTools(body) {
-  if (!body || typeof body !== "object") return false;
-  if (Array.isArray(body.tools) && body.tools.length) return true;
-  if (body.tool_choice != null && body.tool_choice !== "none") return true;
-  if (Array.isArray(body.input) && body.functions && body.functions.length) return true;
-  return false;
+  return !!body && (Array.isArray(body.tools) && body.tools.length > 0 ||
+    body.tool_choice != null && body.tool_choice !== "none" ||
+    Array.isArray(body.functions) && body.functions.length > 0);
 }
-// 仅聊天模型：路由前先把它们排到队尾（不删除，换不了仍可用）。
-// 每次请求先清空上一轮的标记，只有这一次请求生效。
-function applyChatOnly(body) {
-  try { clearChatOnly(); } catch (e) { return; }
-  if (!carriesTools(body)) return;
-  var gid = askedGroupId(body);
-  var map = (DATA.chatOnly || {})[gid];
-  if (!gid || !map || !map.length) return;
-  for (var i = 0; i < map.length; i++) {
-    var cut = String(map[i]).indexOf("|");
-    if (cut > 0) { try { markChatOnly(map[i].slice(0, cut), map[i].slice(cut + 1)); } catch (e) {} }
+function deferChatModels(body, ctx) {
+  if (typeof ctx.deferModel !== "function" || !carriesTools(body)) return;
+  var gid = hintGroupId(body.model), groups = DATA.chatOnly;
+  if (!gid || !groups || !Object.prototype.hasOwnProperty.call(groups, gid)) return;
+  var refs = groups[gid];
+  if (!Array.isArray(refs)) return;
+  for (var i = 0; i < refs.length; i++) {
+    var ref = refs[i];
+    if (typeof ref !== "string") continue;
+    var cut = ref.indexOf("|");
+    if (cut > 0 && cut < ref.length - 1) ctx.deferModel(gid, ref.slice(0, cut), ref.slice(cut + 1));
   }
 }
-// 压缩请求改到插件自己的路由组：组里只有一个按续航排序的策略。
-// 路由组自己的 compact 规则、或请求已经是这个组时不改（magpie 优先）。
+// Existing bridge/compaction/retry behavior is independent of optional native hints.
 export function onRequest(body, ctx) {
   try {
     if (!ctx) ctx = {};
-    applyChatOnly(body);
-    var bridgeBody = BRIDGE_RESPONSE.onRequest(body, ctx);
-    if (bridgeBody) body = bridgeBody;
+    var changed = BRIDGE_RESPONSE.onRequest(body, ctx);
+    if (changed) body = changed;
     var target = compactTarget(body, ctx, DATA.compact);
     if (target && body && typeof body === "object") {
       var asked = String(body.model || "");
       body.model = target;
       try { if (!ctx.state) ctx.state = {}; ctx.state.irCompactAsked = asked; } catch (e) {}
-      return body;
+      changed = body;
+    } else {
+      // 压缩接管优先；旧文本匹配自动改道保留空操作兼容，不可重新启用。
+      changed = RETRY.onRequest(body, ctx) || changed;
     }
-    // 压缩接管优先；旧文本匹配自动改道保留空操作兼容，不可重新启用。
-    return RETRY.onRequest(body, ctx) || bridgeBody;
+    if (requestModelHints) {
+      // The hint alone never marks a field on body or changes the hook's return.
+      try { deferChatModels(changed || body, ctx); } catch (e) {}
+    }
+    return changed;
   } catch (e) {}
 }
 export function onProvider(body, ctx) {
@@ -326,8 +335,9 @@ export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
   // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
   // 下一次请求就排到最后，不必等宿主重算（真异常能立即换人）。
   return `// 由 host.js 生成，请勿手改。改路由方案请在插件页面里改。
-import { make, noteUsage, markGuardHit, markChatOnly, clearChatOnly } from "./routing-core.mjs";
+import { make, noteUsage, markGuardHit } from "./routing-core.mjs";
 const DATA = ${json};
+export const requestModelHints = ${modelHints};
 export const strategies = make(DATA);
 // 旧键只给仍写着 IR/smart / IR/endurance 的路由组使用。非枚举属性不会
 // 出现在 magpie 的路由方式选择器里，因此不会再出现两个 IR/Smart。
@@ -732,7 +742,7 @@ async function bootQuickSkip(options) {
 // 每轮只扫新增的少量归档，游标写在插件自己目录里；扫描失败不影响刷新。
 let activityBusy = false;
 let activityLastAt = 0;
-async function recordActivity({ cfg, stored, callLimits, groups }) {
+async function recordActivity({ cfg, stored, chatOnlyByGroup }) {
   if (activityBusy) return;
   // 宿主可能几秒启动一次：目录扫描不能跟着每次刷新走。
   const now = Date.now();
@@ -741,18 +751,12 @@ async function recordActivity({ cfg, stored, callLimits, groups }) {
   activityBusy = true;
   try {
     const cursor = await readActivityCursor(ACTIVITY_FILE);
-    const map = {};
-    for (const g of groups || []) {
-      if (!g || !g.id || !Array.isArray(g.members)) continue;
-      map[g.id] = { routing: g.routing || "", members: g.members };
-    }
     const res = await scanActivity({
       archiveDir: join(cfg, "request-archive"),
       cursor,
       cap: 40,
       settings: (stored && stored.settings) || {},
-      groups: map,
-      callLimits,
+      chatOnlyByGroup,
       compressGroup: String((stored && stored.compressGroup) || "ir-compress"),
     });
     for (const ev of res.events) {
@@ -905,39 +909,10 @@ async function refresh(options, reason, readOpts = {}) {
     m.releasedAt = metrics.releasedAt;
   }
   const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
-  // 仅聊天模型：按「启用清单里的 apiId」对齐组内成员，记下每个组在带工具的
-  // 请求里要先排到队尾的是谁。只做路由排序，不改请求、不动 providers.json。
-  const chatOnly = {};
-  {
-    const apiOf = new Map();
-    const catalog = Array.isArray(pluginProviders) ? pluginProviders : (pluginProviders?.providers || []);
-    for (const p of catalog) {
-      const pid = String(p?.id || "");
-      if (!pid) continue;
-      for (const m of p.models || []) if (m?.id) apiOf.set(pid + "|" + m.id, String(m.apiId || m.id));
-    }
-    const isChatOnly = (pid, mid) => {
-      const direct = callLimits[pid + "|" + mid];
-      if (direct && direct.limit === "chat") return true;
-      const api = apiOf.get(pid + "|" + mid);
-      const byApi = api ? callLimits[pid + "|" + api] : null;
-      return !!(byApi && byApi.limit === "chat");
-    };
-    for (const g of visibleGroups) {
-      if (!g || !g.id) continue;
-      const list = [];
-      for (const raw of Array.isArray(g.members) ? g.members : []) {
-        const ref = String(raw || "").replace(/^magpie\//, "");
-        const cut = ref.indexOf("/");
-        if (cut <= 0) continue;
-        const pid = ref.slice(0, cut), mid = ref.slice(cut + 1);
-        if (!isChatOnly(pid, mid)) continue;
-        list.push(pid + "|" + (apiOf.get(pid + "|" + mid) || mid));
-        if (apiOf.get(pid + "|" + mid) && apiOf.get(pid + "|" + mid) !== mid) list.push(pid + "|" + mid);
-      }
-      if (list.length) chatOnly[g.id] = list;
-    }
-  }
+  // 当前配置匹配到的仅聊天成员；不是请求级置后的执行证据。
+  // 策略与请求钩子不共享实例；配套网关消费请求钩子提示，原版网关不消费。
+  const chatOnly = buildChatOnlyByGroup(visibleGroups, data.rows, callLimits,
+    stored.settings?.routeScopes?.chatLimit === "ir" ? "ir" : "all");
   // 模型数必须按 magpie 的真实成员算：members 点名 + match 规则匹配，
   // 不能只数 placed。placed 只是顺序；match 组以前全被显示成 0。
   const resolvedPreview = previewGroups(visibleGroups, data.rows)
@@ -1026,7 +1001,7 @@ async function refresh(options, reason, readOpts = {}) {
   }
 
   // 先补采归档里新出现的生效记录，再读日志：本轮刚记下的也能立刻显示。
-  await recordActivity({ cfg, stored, callLimits, groups: visibleGroups });
+  await recordActivity({ cfg, stored, chatOnlyByGroup: chatOnly });
 
   // 四项功能的最近生效记录：直接从插件日志读，不另存状态文件。
   const activity = {};

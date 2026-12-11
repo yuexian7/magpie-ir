@@ -34,9 +34,8 @@ for (let i = 0; i < 80; i++) {
 await p.dispose();
 
 const src = readFileSync(ROUTING, "utf8");
-// DATA 块以 "};" 结束，紧跟 "export const strategies"。以前用 lastIndexOf("};")
-// 找结尾，现在生成文件里多了图片去重的代码（也有 "};"），要按锚点取。
-const m = src.match(/const DATA = (\{[\s\S]*?\});\nexport const strategies/);
+// DATA 始终是一行 JSON。允许其后出现新的命名导出，避免测试依赖策略声明相邻。
+const m = src.match(/^const DATA = (\{[^\r\n]*\});\r?$/m);
 if (!m) throw new Error("routing.mjs 里找不到 DATA 块");
 const data = JSON.parse(m[1]);
 const slugs = data.schemes.map((s) => s.slug);

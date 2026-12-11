@@ -9,7 +9,9 @@ const pack = JSON.parse(await readFile('package.json', 'utf8'));
 const dsh = pack.name === 'dsh-upstream-auto-continue';
 const repo = dsh ? pack.name : pack.name === 'magpie-intelligent-routing' ? 'magpie-ir' : '';
 const version = pack.version, tag = 'v' + version, mode = process.argv[2];
-if (!repo || !/^\d+\.\d+\.\d+$/.test(version) || !['inspect','create','release','assets','publish','verify'].includes(mode)) throw Error('unexpected repository, version or action');
+const preview = repo === 'magpie-ir' && /^\d+\.\d+\.\d+-preview\.[1-9]\d*$/.test(version);
+const modes = preview ? ['inspect','snapshot','release','assets','publish','verify'] : ['inspect','create','release','assets','publish','verify'];
+if (!repo || (!preview && !/^\d+\.\d+\.\d+$/.test(version)) || !modes.includes(mode)) throw Error('unexpected repository, version or action');
 const api = 'https://api.github.com', path = '/repos/' + owner + '/' + repo;
 const git = (...args) => execFileSync('git', args, { encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trim();
 const credential = execFileSync('git', ['credential','fill'], { input:'protocol=https\nhost=github.com\npath=' + owner + '/' + repo + '.git\n\n', encoding:'utf8', timeout:10000, stdio:['pipe','pipe','ignore'], env:{...process.env, GIT_TERMINAL_PROMPT:'0', GCM_INTERACTIVE:'never'} });
@@ -18,7 +20,7 @@ if (!secret) throw Error('no GitHub credential');
 async function call(endpoint, {method='GET', json, bytes, type, missing=false}={}) {
   const url = new URL(endpoint, api);
   if (![api,'https://uploads.github.com'].includes(url.origin)) throw Error('unexpected API origin');
-  const response = await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(18000),headers:{Authorization:'Bearer '+secret,Accept:'application/vnd.github+json','User-Agent':'ir-plugin-publisher','X-GitHub-Api-Version':'2022-11-28',...(type||json?{'Content-Type':type||'application/json'}:{})},body:bytes|| (json ? JSON.stringify(json):undefined)});
+  const response = await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(preview && bytes ? 480000 : 18000),headers:{Authorization:'Bearer '+secret,Accept:'application/vnd.github+json','User-Agent':'ir-plugin-publisher','X-GitHub-Api-Version':'2022-11-28',...(type||json?{'Content-Type':type||'application/json'}:{})},body:bytes|| (json ? JSON.stringify(json):undefined)});
   if (missing && response.status===404) return null;
   if (!response.ok) throw Error(method+' '+url.pathname+' HTTP '+response.status);
   return response.json();
@@ -28,6 +30,10 @@ const remote=await call(path,{missing:true});
 if(mode==='inspect') {
   const latest=remote ? await call(path+'/releases/latest',{missing:true}) : null;
   console.log(JSON.stringify({account:owner,repo,exists:!!remote,private:remote?.private,push:remote?.permissions?.push,latest:latest?.tag_name ?? null}));
+} else if(preview) {
+  if(remote?.permissions?.push!==true || git('remote','get-url','origin')!=='https://github.com/'+owner+'/'+repo+'.git') throw Error('unexpected preview repository');
+  const { publishPreview } = await import('./preview-release.mjs');
+  await publishPreview({call,git,path,tag,version,mode,dir:process.argv[3]});
 } else if(mode==='create') {
   if(!dsh || remote) throw Error('create only applies to a missing DSH repository');
   const ir=await call('/repos/'+owner+'/magpie-ir');

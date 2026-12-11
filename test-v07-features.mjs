@@ -1,7 +1,7 @@
 // 0.7 需求的行为测试：额度 0 的口径、决策模型排除、近似档与估算缓存、
 // 隐藏/停用过滤、路由组批量编辑、指纹测试链路（全部离线，不碰 magpie）。
 import { createServer } from "node:http";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -161,31 +161,75 @@ eq("历史只留 100 条", FP_HISTORY, 100);
   server.close();
 }
 
-// 取消：中途 abort 后不再发下一轮，也不会把半截的结果当成测试结果。
+// 取消：先由真实 HTTP 完整请求建立第一轮 barrier，再 abort。
+// 120ms 不保证 fetch 已到服务端；不以 sleep 推断请求/迟响应是否完成。
 {
-  let hits = 0;
+  let hits = 0, analyzed = 0;
+  const held = [], sockets = new Set(), events = [];
+  let arrived;
+  const firstRound = new Promise((resolve) => { arrived = resolve; });
+  // 上界只用于失败诊断，绝不作为“没有下一轮”的成功判据。
+  async function bounded(promise, stage) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(stage + " 超时：hits=" + hits + " held=" + held.length + " analyzed=" + analyzed)), 8000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   const server = createServer((req, res) => {
-    hits++;
-    setTimeout(() => {
+    const entry = { res, closed: new Promise((resolve) => res.once("close", resolve)) };
+    held.push(entry);
+    req.on("data", () => {});
+    req.on("end", () => {
+      hits++;
+      if (hits === ROUND_SIZE) arrived();
+    });
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  const ac = new AbortController();
+  let pending;
+  try {
+    await bounded(new Promise((resolve) => server.listen(0, "127.0.0.1", resolve)), "监听");
+    const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
+    const { runFingerprint } = await import("./lib/fingerprint.mjs");
+    const detector = { analyze() { analyzed++; return { decision: "scored", used_outputs: 3, results: [{ model: "x", score: 1 }] }; } };
+    pending = runFingerprint({ url, model: "p/m", account: "a", rounds: 3, detector, signal: ac.signal,
+      onProgress: (event) => events.push(event) });
+    await bounded(firstRound, "第一轮三个真实 HTTP 请求到达");
+    eq("abort 前完整收到第一轮", hits, ROUND_SIZE);
+    eq("abort 前没有比对", analyzed, 0);
+    ac.abort();
+    const out = await bounded(pending, "取消终局");
+    const snapshot = JSON.stringify(out);
+    eq("取消后标记 cancelled", out.cancelled, true);
+    eq("取消后不进行比对", analyzed, 0);
+    eq("取消后只发了第一轮的 3 个请求", hits, 3);
+    ok("取消后没有成功样本", out.samples.length > 0 && out.samples.every((s) => !s.ok));
+    eq("取消后候选为空", out.results.length, 0);
+    eq("只有第一轮启动过三个 attempt", events.filter((e) => e.event === "attempt-start").map((e) => e.roundIndex), [1, 1, 1]);
+    // 终局后才释放全部迟响应；逐连接收集 close，不能用 800ms 后退出代替。
+    const late = held.slice();
+    for (const { res } of late) {
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ choices: [{ message: { content: "答案是 42。" } }] }));
-    }, 800);
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
-  const { runFingerprint } = await import("./lib/fingerprint.mjs");
-  let analyzed = 0;
-  const detector = { analyze() { analyzed++; return { decision: "scored", used_outputs: 3, results: [{ model: "x", score: 1 }] }; } };
-  const ac = new AbortController();
-  const pending = runFingerprint({ url, model: "p/m", account: "a", rounds: 3, detector, signal: ac.signal });
-  setTimeout(() => ac.abort(), 120);
-  const out = await pending;
-  eq("取消后标记 cancelled", out.cancelled, true);
-  eq("取消后不进行比对", analyzed, 0);
-  eq("取消后只发了第一轮的 3 个请求", hits, 3);
-  ok("取消后没有成功样本", out.samples.every((s) => !s.ok));
-  eq("取消后候选为空", out.results.length, 0);
-  server.close();
+    }
+    await bounded(Promise.all(late.map((e) => e.closed)), "迟响应连接收尾");
+    eq("迟响应后仍没有后续 HTTP 请求", hits, 3);
+    eq("全部迟响应已收集", held.length, 3);
+    eq("迟响应后 detector 仍未调用", analyzed, 0);
+    eq("迟响应没有改写取消终局", JSON.stringify(out), snapshot);
+    eq("迟响应后没有新 attempt", events.filter((e) => e.event === "attempt-start").length, 3);
+  } finally {
+    ac.abort();
+    for (const { res } of held) res.destroy();
+    const closed = server.listening ? new Promise((resolve) => server.close(resolve)) : Promise.resolve();
+    for (const socket of sockets) socket.destroy();
+    await bounded(Promise.all([closed, pending?.catch(() => {})]), "HTTP 清理");
+  }
 }
 
 // 参考库更新：先写临时文件，成功才替换；失败不动旧缓存。
@@ -223,7 +267,7 @@ for (const d of ["lib", "page"]) cpSync(join(SRC, d), join(WORK, d), { recursive
 // 留着它们，宿主会以为「这轮已经刷过了」直接跳过，测到的就是旧数据。
 for (const f of ["data.js", "data-version.js", "jobs.js", "fingerprints.js"]) {
   const p = join(WORK, "page", f);
-  if (existsSync(p)) rmSync(p, { force: true });
+  if (existsSync(p)) renameSync(p, p + ".fixture-retained");
 }
 const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(value, null, 2));
 write("providers.json", {
@@ -370,7 +414,7 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
 }
 
 await plugin.dispose?.();
-rmSync(WORK, { recursive: true, force: true });
+// 保留隔离临时工作树供失败诊断；不永久删除夹具。
 
 console.log(`\n${pass} pass / ${fail} fail`);
 process.exit(fail ? 1 : 0);

@@ -40,15 +40,10 @@ export function markModelAvoid(provider, model, ms) {
 export function markGuardHit(provider, model, ms) {
   markModelAvoid(provider, model, ms);
 }
-// 仅聊天模型：请求带工具定义（智能体要操作电脑）时，路由前先把它排到队尾。
-// 单独一张表、由中间件每次请求开始清空：只影响这一次请求，不写进避让日志，
-// 也不会像上游异常那样持续几分钟。
-var CHAT_ONLY = {};
-export function clearChatOnly() { CHAT_ONLY = {}; }
-export function markChatOnly(provider, model) {
-  var p = String(provider || ""), m = String(model || "");
-  if (p && m) CHAT_ONLY[p + "|" + m] = 1;
-}
+// A previously generated routing.mjs may still import these names during an
+// upgrade. They are inert: no request preference is stored in the strategy.
+export function clearChatOnly() {}
+export function markChatOnly() {}
 export function modelAvoidUntil(provider, model) {
   var k = String(provider || "") + "|" + String(model || "");
   return MODEL_AVOID[k] || 0;
@@ -352,7 +347,7 @@ export function make(DATA) {
       // magpie 传给策略的是供应商级 seat，seat 本身常常没有模型名；
       // 池子里带了模型信息，回退用它，模型级避让才不会失效。
       var seatModel = String((seat && seat.model) || (infos[out[i]] && infos[out[i]].model) || "");
-      var skip = !!(seat && seat.resting) || !!(CHAT_ONLY[pid + "|" + seatModel]) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
+      var skip = !!(seat && seat.resting) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
         !!(seatModel && avoidTable[pid + "|" + seatModel] > now) ||
         !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);
       if (skip) deferred.push(out[i]); else kept.push(out[i]);

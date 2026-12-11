@@ -131,7 +131,7 @@
     actualModels: {},
     // 人工能力指数（provider|apiId）及模型库依赖；停用供应商时不删除。
     abilityScores: {},
-    // 调用限制（provider|apiId）：仅聊天模型遇到带工具的请求时会被路由跳过。
+    // 调用限制（provider|apiId）保存模型标记；只有支持请求级提示的网关执行置后。
     callLimits: {},
     // 200/200 等无方向等额比例的「反算修正」：键为 provider|account|quotaId。
     quotaFlips: {},
@@ -1204,13 +1204,12 @@
       esc(typeName(m.type)) + "</button>";
   }
 
-  // 调用限制：只有模型行能选。默认「无」；选「仅聊天」后，带工具定义的
-  // 智能体请求会在路由阶段跳过这个模型（不排到队尾，纯聊天请求照常用它）。
+  // 调用限制只保存配置标记；实际尝试顺序取决于网关和当前请求。
   function callLimitChip(r, m) {
     const chat = m.callLimit === "chat";
     const title = chat
-      ? "仅聊天：请求带工具定义（智能体要操作电脑）时跳过这个模型，不排到队尾"
-      : "无限制：任何请求都可以用这个模型";
+      ? "仅聊天：配套实验网关在带工具请求中优先尝试同级的其他模型，失败时仍可尝试本模型；原版网关只保存标记"
+      : "未设置仅聊天标记；是否可调用仍由 Magpie 路由与供应商能力决定";
     return '<button class="calllimit' + (chat ? " chat" : "") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
       ' aria-label="调用限制：' + (chat ? "仅聊天" : "无") + '，点击修改" title="' + esc(title) + '">' +
       (chat ? "仅聊天" : "无") + "</button>";
@@ -1228,7 +1227,7 @@
     m.callLimit = limit === "chat" ? "chat" : "";
     const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
     if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
-    toast(limit === "chat" ? "已设为仅聊天：带工具的请求会跳过它" : "调用限制已恢复为无");
+    toast(limit === "chat" ? "已设为仅聊天；带工具时置后需配套实验网关" : "已清除仅聊天标记");
   }
   function callLimitMenu(anchor, r, m) {
     const chat = m.callLimit === "chat";
@@ -3685,12 +3684,10 @@
       recentTest + (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
       (!online ? '<p class="setting-note warning-note">未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续由本机连接服务负责。</p>');
   }
-  // ── 路由生效范围与最近记录（R20）
-  // 四项功能各自可以在「全部路由方式」或「只在 IR 路由方式」下生效。
-  // 默认值：调用限制、上下文压缩对所有路由方式生效；上游异常处理、图片预处理
-  // 只在 IR 路由方式下生效——后两项会改写请求或回复，范围收窄更安全。
+  // ── 路由范围配置与最近观察记录（R20）
+  // 范围是保存的配置，不是执行凭证；观察记录必须与实际动作区分。
   const ROUTE_SCOPE_ITEMS = [
-    { id: "chatLimit", name: "调用限制", note: "带工具定义的请求跳过「仅聊天」模型" },
+    { id: "chatLimit", name: "调用限制", note: "带工具时置后但不跳过模型，需配套实验网关；此处只显示配置匹配" },
     { id: "compress", name: "上下文压缩模型", note: "压缩请求改走插件维护的压缩组" },
     { id: "upstream", name: "上游异常处理", note: "识别到异常后把模型排到队尾或暂停使用" },
     { id: "image", name: "图片预处理", note: "移除重复图片、修整非常规 JPEG" },
@@ -3702,17 +3699,25 @@
     if (v === "all" || v === "ir") return v;
     return ROUTE_SCOPE_DEFAULT[id] || "all";
   }
-  // 记录全部来自宿主写的插件日志，页面只读；没有记录就说没有，不编造。
+  // 宿主把归档观察等记录存进插件日志；不回显旧记录里未经证明的执行结论。
   function activityList(id) {
     const list = state.data && state.data.activity && state.data.activity[id];
     return Array.isArray(list) ? list.slice(0, 10) : [];
+  }
+  function activityDetail(id, x) {
+    if (id === "chatLimit") {
+      return x && x.kind === "configured-match"
+        ? String(x.detail || "按当前配置匹配；不代表历史请求已置后或跳过")
+        : "旧版调用限制记录：缺少实际尝试顺序证据，不能确认已置后或跳过";
+    }
+    return String((x && x.detail) || "");
   }
   function activityRows(id, empty) {
     const list = activityList(id);
     if (!list.length) return '<p class="setting-note activity-empty">' + esc(empty) + "</p>";
     return '<div class="activity">' + list.map((x) =>
       '<div class="activity-row"><span class="when">' + esc(fmtTime(x && x.at) || "—") + '</span>' +
-      '<span class="what">' + esc(String((x && x.detail) || "")) + "</span></div>").join("") + "</div>";
+      '<span class="what">' + esc(activityDetail(id, x)) + "</span></div>").join("") + "</div>";
   }
   // 上游异常板块用这份：只有「识别到 message/content 异常且已排到队尾」的模型。
   function guardLogHtml() {
@@ -3729,14 +3734,14 @@
     const items = ROUTE_SCOPE_ITEMS.map((it) => {
       const v = routeScopeOf(it.id);
       return '<div class="scope-item"><div class="set-row"><div class="lbl"><b>' + esc(it.name) + "</b><span>" + esc(it.note) + "</span></div>" +
-        '<select data-routescope="' + it.id + '" aria-label="' + esc(it.name) + '的生效范围">' +
-        '<option value="all"' + (v === "all" ? " selected" : "") + ">全部路由方式均生效</option>" +
-        '<option value="ir"' + (v === "ir" ? " selected" : "") + ">仅IR路由方式生效</option>" +
+        '<select data-routescope="' + it.id + '" aria-label="' + esc(it.name) + '的范围配置">' +
+        '<option value="all"' + (v === "all" ? " selected" : "") + ">配置范围：全部路由方式</option>" +
+        '<option value="ir"' + (v === "ir" ? " selected" : "") + ">配置范围：仅 IR 路由方式</option>" +
         "</select></div>" + activityRows(it.id, "还没有记录。") + "</div>";
     }).join("");
-    return '<section class="set-group scope-group"><div class="set-group-head"><h2>路由生效范围</h2></div>' +
-      '<div class="set-group-body"><p class="setting-note">分别决定这四项功能在哪些路由方式下生效。默认前两项对所有路由方式生效；后两项只在 IR 路由方式下生效，免得改了别人的路由也跟着变。</p>' +
-      items + '<p class="setting-note">每项下面列出最近 10 条生效记录与时间，来自插件日志。</p></div></section>';
+    return '<section class="set-group scope-group"><div class="set-group-head"><h2>路由范围配置与观察记录</h2></div>' +
+      '<div class="set-group-body"><p class="setting-note">这里保存各项功能的适用范围配置，不是执行状态。调用限制需配套实验网关：带工具时优先尝试同级的其他模型，失败时仍可尝试本模型；原版网关只保存标记，不执行置后。</p>' +
+      items + '<p class="setting-note">每项下面最多列出最近 10 条观察记录，由程序从归档等来源写入插件日志。调用限制按当前配置匹配历史请求，不代表当时配置、实际尝试顺序或已执行置后；旧版记录也不作为执行证据。</p></div></section>';
   }
 
   function renderSettings(focusKey) {
@@ -3966,7 +3971,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     state.settings={...state.settings,routeScopes:scopes};
     touchConfig();
     const item=ROUTE_SCOPE_ITEMS.find((x)=>x.id===id);
-    toast((item?item.name:"生效范围")+"已改为"+(value==="ir"?"仅IR路由方式生效":"全部路由方式均生效"));
+    toast((item?item.name:"范围配置")+"的范围配置已改为"+(value==="ir"?"仅 IR 路由方式":"全部路由方式")+(id==="chatLimit"?"；置后需配套实验网关":""));
   });
 
   // ── 刷新 ────────────────────────────────────────────

@@ -4,7 +4,7 @@
 // 运行：node test-activity-scan.mjs；有用例失败时 process.exitCode = 1。
 
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -243,80 +243,93 @@ await test("upstream content：兼容 Anthropic 与 Responses 的流式格式", 
   assert.deepEqual(events.map((e) => e.ref), ["2026-12-11/101059-oooo", "2026-12-11/101060-pppp"]);
 });
 
-await test("chatLimit 命中：apiId 与模型 id 两种写法都能匹配", async () => {
+await test("chatLimit：只消费当前标准名单，记录配置匹配而非执行", async () => {
   const dir = await archiveDir();
-  await putArchive(dir, "2026-12-11", "101059-rrrr", makeArchive({
+  const id = await putArchive(dir, "2026-12-11", "101059-rrrr", makeArchive({
     provider: "provB", model: "actual-model",
     request: { model: "group/g1", tools: [{ type: "function", function: { name: "f" } }] },
   }));
   const { events } = await scanActivity({
     archiveDir: dir,
-    groups: { g1: { routing: "IR/smart", members: ["p1/api-a", "p2/api-b", "p3/id-c"] } },
-    callLimits: {
-      "p1|api-a": { limit: "chat" },                                  // ref 写的就是 apiId
-      "p2|api-b": { limit: "none" },                                  // 不是仅聊天，跳过
-      "p3|api-c": { limit: "chat", providerId: "p3", modelId: "id-c", apiId: "api-c" }, // ref 写的是 id
-    },
+    chatOnlyByGroup: { g1: ["p1|api-a", "p3|api-c"] },
+    groups: { g1: { members: ["p2/wrong"] } },
+    callLimits: { "p2|wrong": { limit: "chat" } },
   });
   assert.equal(events.length, 1);
   assert.equal(events[0].feature, "chatLimit");
   assert.equal(events[0].provider, "provB");
   assert.equal(events[0].model, "actual-model");
-  assert.equal(events[0].detail, "带工具请求，跳过 2 个仅聊天模型：api-a、id-c");
+  assert.equal(events[0].kind, "configured-match");
+  assert.equal(events[0].ref, id);
+  assert.equal(events[0].at, Date.parse("2026-12-11T10:10:59.000Z"));
+  assert.equal(events[0].detail, "按当前配置匹配 2 个仅聊天模型：p1/api-a、p3/api-c；不代表历史请求已置后或跳过");
 });
 
-await test("chatLimit：超过 2 个模型名只列前两个加省略号", async () => {
+await test("chatLimit：名单去重、同名不同供应商区分、超过两个引用省略", async () => {
   const dir = await archiveDir();
   await putArchive(dir, "2026-12-11", "101059-ssss", makeArchive({
     request: { model: "group/g1", tools: [{}] },
   }));
   const { events } = await scanActivity({
     archiveDir: dir,
-    groups: { g1: { members: ["p1/a", "p1/b", "p1/c"] } },
-    callLimits: {
-      "p1|a": { limit: "chat" }, "p1|b": { limit: "chat" }, "p1|c": { limit: "chat" },
-    },
+    chatOnlyByGroup: { g1: ["p1|a", "p1|a", " p1|a ", "p2|a", "p1|c", null, {}, 1, "", "p1/invalid", "|bad", "p1|"] },
   });
   assert.equal(events.length, 1);
-  assert.equal(events[0].detail, "带工具请求，跳过 3 个仅聊天模型：a、b…");
+  assert.equal(events[0].kind, "configured-match");
+  assert.equal(events[0].detail, "按当前配置匹配 3 个仅聊天模型：p1/a、p2/a…；不代表历史请求已置后或跳过");
 });
 
-await test("chatLimit：嵌套组成员也算，循环引用不死循环", async () => {
+await test("chatLimit：不再读取旧 groups 和 callLimits，也不展开嵌套组", async () => {
   const dir = await archiveDir();
   await putArchive(dir, "2026-12-11", "101059-tttt", makeArchive({
     request: { model: "group/outer", tools: [{}] },
   }));
-  const { events } = await scanActivity({
+  const legacy = {
     archiveDir: dir,
-    groups: {
-      outer: { members: ["group/inner"] },
-      inner: { members: ["group/outer", "p9/only-chat"] }, // 故意成环
-    },
+    groups: { outer: { members: ["group/inner"] }, inner: { members: ["group/outer", "p9/only-chat"] } },
     callLimits: { "p9|only-chat": { limit: "chat" } },
-  });
+  };
+  assert.deepEqual((await scanActivity(legacy)).events, []);
+  assert.deepEqual((await scanActivity({ ...legacy, chatOnlyByGroup: { inner: ["p9|only-chat"] } })).events, []);
+  const { events } = await scanActivity({ ...legacy, chatOnlyByGroup: { outer: ["p9|only-chat"] } });
   assert.equal(events.length, 1);
-  assert.equal(events[0].detail, "带工具请求，跳过 1 个仅聊天模型：only-chat");
+  assert.equal(events[0].kind, "configured-match");
+  assert.equal(events[0].detail, "按当前配置匹配 1 个仅聊天模型：p9/only-chat；不代表历史请求已置后或跳过");
 });
 
-await test("chatLimit 未命中：无工具 / 非组模型 / 无仅聊天成员", async () => {
+await test("chatLimit 未命中：无工具 / 非组模型 / 空工具 / 未列出的组", async () => {
   const dir = await archiveDir();
-  await putArchive(dir, "2026-12-11", "101059-uuuu", makeArchive({
-    request: { model: "group/g1" }, // 没有 tools
-  }));
-  await putArchive(dir, "2026-12-11", "101060-vvvv", makeArchive({
-    request: { model: "p1/api-a", tools: [{}] }, // 不是组
-  }));
-  await putArchive(dir, "2026-12-11", "101061-wwww", makeArchive({
-    request: { model: "group/g2", tools: [] }, // 空工具数组
-  }));
-  const { events } = await scanActivity({
-    archiveDir: dir,
-    groups: { g1: { members: ["p1/api-a"] }, g2: { members: ["p1/api-a"] } },
-    callLimits: { "p1|api-a": { limit: "chat" } },
-  });
+  for (const [name, request] of [
+    ["101059-uuuu", { model: "group/g1" }],
+    ["101060-vvvv", { model: "p1/api-a", tools: [{}] }],
+    ["101061-wwww", { model: "group/g1", tools: [], tool_choice: "none" }],
+    ["101062-xxxx", { model: "group/unlisted", tools: [{}] }],
+  ]) await putArchive(dir, "2026-12-11", name, makeArchive({ request }));
+  const { events } = await scanActivity({ archiveDir: dir, chatOnlyByGroup: { g1: ["p1|api-a"] } });
   assert.equal(events.length, 0);
 });
 
+await test("chatLimit：tool_choice 与旧 functions 定义也标记配置匹配", async () => {
+  const dir = await archiveDir();
+  await putArchive(dir, "2026-12-11", "101059-choice", makeArchive({
+    request: { model: "group/g1", tool_choice: { type: "function", function: { name: "f" } } },
+  }));
+  await putArchive(dir, "2026-12-11", "101060-functions", makeArchive({
+    request: { model: "group/g1", functions: [{ name: "f" }] },
+  }));
+  const { events } = await scanActivity({ archiveDir: dir, chatOnlyByGroup: { g1: ["p1|api-a"] } });
+  assert.deepEqual(events.map((e) => e.kind), ["configured-match", "configured-match"]);
+});
+
+await test("chatLimit：缺失或畸形名单不命中、不抛出", async () => {
+  const dir = await archiveDir();
+  await putArchive(dir, "2026-12-11", "101059-invalid", makeArchive({
+    request: { model: "group/g1", tools: [{}] },
+  }));
+  for (const chatOnlyByGroup of [undefined, null, [], "invalid", { g1: null }, { g1: "p1|a" }, { g1: [null, 1, {}, "invalid"] }]) {
+    assert.deepEqual((await scanActivity({ archiveDir: dir, chatOnlyByGroup })).events, []);
+  }
+});
 await test("image：开启 imageDedupe/imageNormalize 也不产生事件", async () => {
   const dir = await archiveDir();
   await putArchive(dir, "2026-12-11", "101059-xxxx", makeArchive({
@@ -344,8 +357,7 @@ await test("同一归档可产生多条事件（chatLimit + compress + message�
     archiveDir: dir,
     settings: { compressOn: true, messageGuard: true },
     compressGroup: "ir-compress",
-    groups: { "ir-compress": { members: ["p1/api-a"] } },
-    callLimits: { "p1|api-a": { limit: "chat" } },
+    chatOnlyByGroup: { "ir-compress": ["p1|api-a"] },
   });
   assert.deepEqual(events.map((e) => e.feature).sort(), ["chatLimit", "compress", "upstream"]);
 });
@@ -434,7 +446,7 @@ await test("归档目录不存在 / 参数为空：不抛异常，cursor 原样�
   assert.deepEqual(missing, { events: [], cursor: "keep/me" });
   const empty = await scanActivity();
   assert.deepEqual(empty, { events: [], cursor: "" });
-  const junk = await scanActivity({ archiveDir: 123, settings: null, callLimits: null, cap: "x" });
+  const junk = await scanActivity({ archiveDir: 123, settings: null, chatOnlyByGroup: null, cap: "x" });
   assert.deepEqual(junk, { events: [], cursor: "" });
 });
 
@@ -471,5 +483,5 @@ await test("状态文件：写入失败不抛异常，返回 false", async () =>
 console.log("SUMMARY " + total + " failed=" + failed);
 if (failed > 0) process.exitCode = 1;
 
-// 只清理本测试自己创建的临时目录，不碰任何其它文件。
-await rm(ROOT, { recursive: true, force: true });
+// 保留临时夹具供复核；不执行删除。
+console.log("FIXTURES retained at " + ROOT);
