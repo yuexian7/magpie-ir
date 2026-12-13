@@ -413,6 +413,13 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
   ok("回执报告改了两个组", done && done.count === 2 && done.phase === "done");
 }
 
+// 0.9.8 single-group editor: empty values clear old settings, switch shares disabled.
+{
+  const token=Date.now();options={...options,irGroupEdit:{token,ids:["g1"],patch:{name:"已修改名称",note:"",affinity:"",off:[],match:[],disabled:true,context:0}}};publish();
+  await waitFor(()=>{const j=JSON.parse(readFileSync(join(WORK,"page","jobs.js"),"utf8").replace(/^window\.__IR_JOBS__\s*=\s*/,"").replace(/;\s*$/, ""));return j.groupsEdit?.token===token&&j.groupsEdit.phase==="done";},"单组编辑回执");
+  const g=JSON.parse(readFileSync(join(CFG,"providers.json"),"utf8")).groups.find(g=>g.id==="g1");
+  eq("单组名称保存",g.name,"已修改名称");eq("说明允许清空",g.note,"");eq("会话保持恢复自动",g.affinity,"");eq("成员停用允许清空",g.off,[]);eq("匹配规则允许清空",g.match,[]);eq("开关修改原生disabled",g.disabled,true);eq("窗口允许归零",g.context,0);
+}
 await plugin.dispose?.();
 // 保留隔离临时工作树供失败诊断；不永久删除夹具。
 

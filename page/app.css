@@ -774,3 +774,20 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .endurance-grid .mname .txt, .endurance-grid .mname .nmrow { width:100%; }
 .endurance-grid .real-model-chip { display:flex; flex-wrap:nowrap; width:100%; }
 .real-model-chip > span:last-child { flex:none; margin-left:6px; }
+/* 0.9.8: each opaque/sticky cell owns its grid borders; never rely on row shadows. */
+.endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"], .endurance-grid .thead > [role="columnheader"] { border-bottom:1px solid var(--line-2); border-inline-end:1px solid var(--line-2); border-inline-start:0; box-shadow:none; text-align:left; }
+.endurance-grid .row .num { align-items:flex-start; justify-content:center; text-align:left; }
+.endurance-grid .pname, .endurance-grid .mname { align-items:center; justify-content:flex-start; }
+.endurance-grid .thead .h { align-items:center; justify-content:flex-start; }
+.endurance-grid .thead .h-name, .endurance-grid .thead .h-balance { align-items:flex-start; justify-content:center; }
+.endurance-grid .row .chip, .endurance-grid .row .scope, .endurance-grid .row .expiry-chip { align-items:center; justify-content:flex-start; text-align:left; }
+.endurance-grid .row .txt { justify-content:center; text-align:left; }
+.endurance-grid .row .mono { text-align:left; }
+.group-model-picker { width:min(540px,90vw); }
+.model-provider-heading { padding:8px 12px 4px; color:var(--muted); font-size:11px; font-weight:700; }
+.group-model-option { display:flex; align-items:center; gap:8px; padding:7px 12px; cursor:pointer; }
+.group-model-option:hover { background:var(--hover); }
+.group-model-option span { min-width:0; overflow-wrap:anywhere; }
+.group-settings label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+.group-settings input, .group-settings select, .group-settings textarea { width:100%; min-width:0; box-sizing:border-box; color:var(--fg); background:var(--card); border:1px solid var(--line-2); border-radius:5px; padding:7px; }
+.group-settings textarea { min-height:64px; resize:vertical; }

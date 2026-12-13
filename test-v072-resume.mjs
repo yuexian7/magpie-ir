@@ -225,6 +225,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
       res.end('<!doctype html><title>magpie chat</title><script src="page.js"></script><main>offline chat</main>');
       return;
     }
+    if (req.method === "GET" && path === "/deepseek-chat/models") { res.writeHead(200, { "content-type": "application/json" });res.end(JSON.stringify({data:[{id:"p/m"}]}));return; }
     if (req.method === "GET" && path === "/deepseek-chat/page.js") {
       res.writeHead(200, { "content-type": "text/javascript" });
       res.end("/* offline page script; never sends a message automatically */");

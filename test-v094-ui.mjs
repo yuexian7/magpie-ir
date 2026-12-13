@@ -12,10 +12,10 @@ const section = (begin, end) => {
   return app.slice(a, b);
 };
 const fpStateCode = section('  const fpState = {', '  const fpProviderRows');
-for (const [saved, expected] of [[undefined, 3], [0, 3], [4, 3], [1, 1], [2, 2], [3, 3]]) {
+for (const [saved, expected] of [[undefined, 1], [0, 1], [4, 1], [1, 1], [2, 2], [3, 3]]) {
   const store = { get: (key, fallback) => key === 'fp.rounds' && saved !== undefined ? saved : fallback };
   const selected = new Function('store', fpStateCode + '\nreturn fpState;')(store);
-  assert.equal(selected.rounds, expected, 'default three rounds; valid user choices remain');
+  assert.equal(selected.rounds, expected, 'default one round; valid user choices remain');
 }
 
 const state = {
@@ -217,4 +217,4 @@ context.window.__IR_FP_PROGRESS__ = { token: 999 };
 assert.equal(await context.window.IRFingerprintPage.progress(1000, async () => {}), null);
 context.window.IRFingerprintPage.cancel(1000);
 await assert.rejects(() => context.window.IRFingerprintPage.launch({ request: { token: 1000 }, setOptions() {} }), /取消/);
-console.log('v0.9.4 UI: PASS manual retry + quota confirmation + new token + cancel/late recovery + default 3 rounds + no foreground chat');
+console.log('v0.9.4 UI: PASS manual retry + quota confirmation + new token + cancel/late recovery + default 1 round + no foreground chat');

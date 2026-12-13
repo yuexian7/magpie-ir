@@ -63,7 +63,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.7";
+const VERSION = "0.9.8";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -887,7 +887,10 @@ async function refresh(options, reason, readOpts = {}) {
     const rep = actualModels[r.providerId + "||" + (m.apiId || m.id)] || actualModels[r.providerId + "||" + m.id] || actualModels[r.key + "|" + m.id] || null;
     m.actual = rep && rep.id ? { id: String(rep.id), name: String(rep.name || rep.id), at: num(rep.at) || 0 } : null;
     const probe = m.actual ? { ...m, id: m.actual.id, apiId: m.actual.id, name: m.actual.name } : m;
-    const lib = libraryIndex.lookup(probe);
+    const matched = resolveRealModel(m, modelLibrary, m.actual);
+    m.realModel = matched.model;
+    m.realModelCandidates = matched.candidates;
+    const lib = matched.model;
     const metrics = modelMetrics(probe, lib);
     // 页面按 m.id 保存人工值；宿主查找时先按 apiId 再按 id，两者都命中即一致。
     const manualAbility = scoreOf(r.providerId, m.apiId, abilityScores) != null
@@ -912,7 +915,7 @@ async function refresh(options, reason, readOpts = {}) {
   const resolvedPreview = previewGroups(visibleGroups, data.rows)
     .map((g) => ({ ...g, modelCount: (g.models || []).length }));
   const countByGroup = new Map(resolvedPreview.map((g) => [String(g.id), g.modelCount]));
-  const publicGroups = visibleGroups.map((g) => ({
+  const publicGroups = visibleGroups.filter(g => g.hidden !== true).map((g) => ({
     id: g.id, name: g.name, hidden: g.hidden === true, match: g.match || [], placed: g.placed || [],
     members: g.members || [],
     routing: g.routing || "order", affinity: g.affinity || "", context: g.context || 0,
@@ -1336,19 +1339,19 @@ async function manageGroupCommit(options, run) {
 
 let groupEditBusy = false;
 // 「当前 magpie 路由组」的批量编辑：只改选中的、未隐藏的组，写前备份并原子替换。
-// 设置项覆盖 magpie 路由组编辑器里能改的字段；placed / members 是成员内容，
+// 设置项覆盖公开路由组字段及 placed / members 成员内容；
 // keys / accounts 是凭据，不在这里批量改。
 const GROUP_EDIT_FIELDS = [
-  "routing", "affinity", "context", "unlists", "hidden", "match", "levels",
+  "name", "members", "placed", "routing", "affinity", "context", "unlists", "hidden", "match", "levels",
   "note", "family", "effort", "classifier", "classifierMore", "classifyPrompt",
   "pick", "review", "sink", "noSink", "firstToken", "patience", "classifyImage", "compact",
   "off", "fast", "ultra", "disabled", "redact", "template",
   "rules", "weights", "effortMaps",
 ];
-const GROUP_LIST_FIELDS = new Set(["match", "levels", "off", "fast", "ultra", "classifierMore"]);
+const GROUP_LIST_FIELDS = new Set(["members", "placed", "match", "levels", "off", "fast", "ultra", "classifierMore"]);
 const GROUP_INT_FIELDS = new Set(["context", "firstToken", "patience", "compact"]);
 const GROUP_BOOL_FIELDS = new Set(["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]);
-const GROUP_STRING_FIELDS = new Set(["routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
+const GROUP_STRING_FIELDS = new Set(["name", "routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
 const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
 const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
 let groupModelsBusy=false;
@@ -1405,7 +1408,7 @@ async function manageGroupEdit(options, run) {
         if (GROUP_LIST_FIELDS.has(field)) {
           const list = Array.isArray(value) ? value : (typeof value === "string" ? value.split(/[,\n]/) : []);
           const clean = list.map((x) => String(x).trim()).filter(Boolean);
-          if (!clean.length) continue;
+          // Explicit empty lists clear previous settings.
           if (field === "match") {
             const bad = clean.find((p) => !p.includes("*") && !/^(re|free):/.test(p));
             if (bad) throw new Error("匹配规则必须含 *，或以 re: / free: 开头：" + bad);
@@ -1423,7 +1426,7 @@ async function manageGroupEdit(options, run) {
           if (field === "sink" && on) g.noSink = false;
           if (field === "noSink" && on) g.sink = false;
         } else if (GROUP_STRING_FIELDS.has(field)) {
-          if (typeof value !== "string" || !value.trim()) continue;
+          if (typeof value !== "string") continue;
           const text = value.trim();
           if (field === "affinity" && !GROUP_AFFINITIES.has(text)) throw new Error("未知的会话保持方式：" + text);
           g[field] = text;
@@ -1444,13 +1447,21 @@ async function manageGroupEdit(options, run) {
       changed++;
     }
     if (!changed) throw new Error("选中的路由组都已隐藏或删除");
+    let savedSelections;
+    if(req.selections && typeof req.selections==="object" && !Array.isArray(req.selections)){
+      const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
+      savedSelections={...(st.groupModelSelections||{})};
+      for(const id of ids)if(Array.isArray(req.selections[id]))savedSelections[id]=[...new Set(req.selections[id].map(String))].filter(id=>known.has(id));
+      const script=await readFile(DATA_JS,"utf8"), data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
+      before.groups=addSelectedModels(before,savedSelections,data.rows||[]).config.groups;
+    }
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
     await mkdir(join(DIR, "backups"), { recursive: true });
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
-    await mutateState((s) => { s.lastGroupEdit = token; });
+    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; });
     clearFileCache();
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
     await run("manual", { forceSave: true });
