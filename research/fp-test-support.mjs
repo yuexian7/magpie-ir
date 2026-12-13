@@ -42,7 +42,8 @@ export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id
     if(url.pathname==='/v1/chat/completions')seen.ordinary++;if(url.pathname==='/v1/messages')seen.explicit++;
     let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);seen.chats++;seen.pins.push(req.headers['x-magpie-account']);seen.auth.push(req.headers.authorization);seen.models.push(body.model);seen.questions.push(body.messages.at(-1)?.content);seen.cookies.push(req.headers.cookie);seen.origins.push(req.headers.origin);
     const send=()=>{pending.delete(send);if(res.destroyed)return;const values=Array.from({length:310},(_,i)=>String(1+(i*7+12)%355)).join(', ');
-      if(chatStatus!==200){res.writeHead(chatStatus,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'fixture failure'}}));return;}
+      const status=Array.isArray(chatStatus)?(chatStatus[seen.chats-1]??200):chatStatus;
+      if(status!==200){res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'fixture failure'}}));return;}
       res.writeHead(200,{'content-type':'text/event-stream'});
       if(url.pathname==='/v1/chat/completions'){res.end('data: '+JSON.stringify({model:body.model,choices:[{delta:{content:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');return;}
       const events=[{type:'message_start',message:{model:servedModel??(unlisted&&dedicated?"default/wrong":body.model),usage:{input_tokens:10}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'}},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:310}},...(!omitStop?[{type:'message_stop'}]:[])];

@@ -79,7 +79,7 @@ html[data-theme="dark"] {
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { margin: 0; height: 100%; overflow: hidden; font-size: 12px; }
+html, body { width: 100%; height: 100%; min-height: 0; margin: 0; overflow: hidden; font-size: 12px; }
 body { background: var(--bg); color: var(--fg); font: 12px/1.6 var(--magpie-font, "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif); }
 button, input, select { font: inherit; }
 /* 选择框按内容自适应；列表项永远是单行，放不下时由弹层按视口宽度收缩。 */
@@ -94,11 +94,11 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 ::-webkit-scrollbar-thumb:hover { background: var(--faint); }
 
 /* ── 外壳 ───────────────────────────────────────────── */
-.shell { height: 100vh; }
+.shell { width: 100%; height: 100vh; height: 100dvh; min-height: 0; }
 .logo { width: 32px; height: 32px; flex: none; border-radius: 8px; display: grid; place-items: center; color: var(--accent-fg); background: var(--accent); user-select: none; box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent), #000 12%); }
 .logo svg { display: block; }
-.main { height: 100%; min-width: 0; display: flex; flex-direction: column; }
-.topbar { flex: none; display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.main { width: 100%; height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.topbar { flex: none; display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
 .tabs { position: relative; display: flex; align-items: center; gap: 2px; }
 .tab { position: relative; padding: 8px 12px; font-size: 12px; color: var(--muted); border-radius: 8px; transition: color .15s; white-space: nowrap; }
 .tab:hover { color: var(--fg-2); }
@@ -113,8 +113,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 @keyframes spin { to { transform: rotate(360deg); } }
 .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.content { flex: 1; min-height: 0; position: relative; }
-.page { position: absolute; inset: 0; overflow: auto; padding: 16px 16px 24px; display: none; }
+.content { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.page { position: absolute; inset: 0; min-height: 0; overflow: auto; padding: 12px 12px 20px; display: none; }
 .page.on { display: block; animation: fade .16s ease-out; }
 @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
@@ -384,7 +384,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 /* 设置页固定两栏：常规设置在左，上游异常处理单独占右栏。
    之前用多列自动分栏，哪一块落在哪一列由高度决定，没法让「图片预处理在左下」
    「上游异常在右下」成立；左右两栏用 DOM 顺序直接决定位置，也不再受块高影响。 */
-.settings { max-width: 1080px; display: flex; align-items: flex-start; gap: 16px; }
+.settings { width: 100%; max-width: none; display: flex; align-items: flex-start; gap: 16px; }
 .settings-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
 .settings .set-group { margin: 0; }
 .settings .settings-col-left { order: 1; }
@@ -764,9 +764,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .endurance-grid .row .num, .endurance-grid .row .mono, .endurance-grid .row .scope, .endurance-grid .thead .h-rate { text-align:left; justify-content:flex-start; align-items:flex-start; }
 .real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--line-2); justify-content:space-between; }
 .real-model-chip .txt { min-width:0; display:flex; flex-direction:column; gap:3px; }
-.real-model-chip .nm,.real-model-chip .id { overflow-wrap:anywhere; white-space:normal; }
+.real-model-chip .txt { flex: 1 1 auto; line-height: 1.4; }
+.real-model-chip .nm,.real-model-chip .id { display:block; width:100%; max-width:100%; height:1.4em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
 .model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
-#menu { max-height: min(70vh,540px); overflow:auto; }
+#menu { max-height: min(70vh,540px); overflow:auto; overscroll-behavior:contain; }
+#menu.real-model-picker .tick { color:var(--good); font-weight:700; }
+#menu.group-model-picker { overscroll-behavior:contain; }
 .group-settings { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px; }.group-settings dt {color:var(--muted);font-size:12px;}.group-settings dd {margin:4px 0;overflow-wrap:anywhere;font-size:12px;}
 
 .endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"] { border-inline-start:1px solid var(--line-2); box-shadow:none; }

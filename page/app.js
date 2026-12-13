@@ -342,6 +342,7 @@
   function closeMenu() {
     if (!menu.el) return;
     menu.el.hidden = true;
+    menu.el.classList.remove("group-model-picker", "real-model-picker");
     if (menu.owner) menu.owner.classList.remove("on");
     menu.el = null;
     menu.owner = null;
@@ -388,6 +389,12 @@
       el.appendChild(b);
     }
     el.hidden = false;
+    positionMenu(anchor,el);
+    menu.el = el;
+    menu.owner = anchor;
+    anchor.classList.add("on");
+  }
+  function positionMenu(anchor,el) {
     const r = anchor.getBoundingClientRect();
     el.style.left = "0px"; el.style.top = "0px";
     const w = el.offsetWidth, h = el.offsetHeight;
@@ -397,14 +404,16 @@
     if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 4);
     el.style.left = left + "px";
     el.style.top = top + "px";
-    menu.el = el;
-    menu.owner = anchor;
-    anchor.classList.add("on");
   }
   addEventListener("click", (e) => { if (menu.el && !menu.el.contains(e.target)) closeMenu(); }, true);
   addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
   addEventListener("resize", closeMenu);
-  addEventListener("scroll", closeMenu, true);
+  addEventListener("scroll", (event) => {
+    // Capture sees scrolls inside a menu too. Keep searchable/group pickers open
+    // while their own list is being scrolled; only page/anchor scrolling dismisses.
+    if (menu.el && menu.el.contains(event.target)) return;
+    closeMenu();
+  }, true);
 
   // ── 配置持久化 ──────────────────────────────────────
   // magpie.options.set 会整份替换 options 并重启宿主。写入必须串行，
@@ -1252,8 +1261,13 @@
   function realModelKey(r,m) { return r.providerId + "||" + (m.apiId || m.id); }
   function realModelChip(r,m) {
     const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.key+"|"+m.id];
-    const real = (state.data?.modelLibraryEntries || []).find(x=>x.id===manual?.id) || m.realModel;
-    return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc("比较用真实模型："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证")+'"><span class="txt"><span class="nm">'+esc(manual?(real?.name||manual.name):m.name)+'</span><span class="id">'+esc(manual?(real?.id||manual.id):(m.apiId||m.id))+'</span></span><span aria-hidden="true">⌄</span></button>';
+    const entries=state.data?.modelLibraryEntries || [];
+    const real = entries.find(x=>x.id===manual?.id) || m.realModel;
+    const automatic = entries.find(x=>x.id===m.realModelCandidates?.[0]);
+    const shownName = manual ? (real?.name || manual.name) : (m.name || m.apiId || m.id);
+    const shownId = manual ? (real?.id || manual.id) : (m.apiId || m.id);
+    const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
+    return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function chooseRealModel(r,m,entry) {
     const key=realModelKey(r,m);
@@ -1266,28 +1280,31 @@
     const at=m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0;
     return at(b)-at(a)||String(a.id).localeCompare(String(b.id));
   }
-  function searchableModelMenu(anchor, candidates, select, reset) {
-    const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,pick:()=>select(m)}));
+  function searchableModelMenu(anchor, candidates, select, reset, autoId) {
+    const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,on:m.id===autoId,pick:()=>select(m)}));
     if(reset)items.push({sep:true},{label:"恢复默认（自动匹配）",pick:reset});
     openMenu(anchor,items);
     const menu=$("#menu"), input=document.createElement("input"), results=document.createElement("div");
+    menu.classList.add("real-model-picker");
     input.type="search"; input.placeholder="输入供应商、模型名"; input.setAttribute("aria-label",input.placeholder); input.className="model-search";
     menu.prepend(input);menu.append(results);
     input.addEventListener("input",()=>{
       for(const node of Array.from(menu.children)) if(node!==input && node!==results)node.hidden=!!input.value.trim();
       results.replaceChildren(); const q=input.value.trim().toLowerCase();if(!q)return;
       for(const m of (state.data?.modelLibraryEntries||[]).slice().sort(newestModelFirst).filter(m=>[m.id,m.canonicalModelId,m.name,m.providerId,m.providerName].join(" ").toLowerCase().includes(q))){
-        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
+        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;if(m.id===autoId){b.classList.add("on");b.title="模型库自动匹配";const tick=document.createElement("span");tick.className="tick";tick.textContent="✓";b.append(tick);}b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
       }
       if(!results.children.length)results.textContent="没有匹配的模型";
-    });input.focus();
+      positionMenu(anchor,menu);
+    });positionMenu(anchor,menu);input.focus();
   }
   $("#tbody").addEventListener("click",e=>{
     const anchor=e.target.closest("[data-real-model]");if(!anchor)return;e.stopPropagation();
     const [key]=parseModelDomKey(anchor.dataset.realModel);const r=(state.data?.rows||[]).find(r=>rowKeyOf(r,null)===key);if(!r)return;
     const m=findModelDom(r,anchor.dataset.realModel);if(!m)return;
     const entries=state.data?.modelLibraryEntries||[];
-    searchableModelMenu(anchor,(m.realModelCandidates||[]).slice(0,5).map(id=>entries.find(x=>x.id===id)).filter(Boolean),entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null));
+    const candidates=(m.realModelCandidates||[]).slice(0,5).map(id=>entries.find(x=>x.id===id)).filter(Boolean);
+    searchableModelMenu(anchor,candidates,entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null),m.realModelCandidates?.[0]);
   });
   function modelRow(r, m) {
     const cn = cnUnits();
@@ -2544,8 +2561,8 @@
     };
     const abilityTierOf = (info) => {
       if (!info || !finite(info.intelligence)) return null;
-      if (info.intelligence >= 75) return "strong";
-      if (info.intelligence < 60) return "weak";
+      if (info.intelligence >= 80) return "strong";
+      if (info.intelligence < 70) return "weak";
       return "mid";
     };
     const MODEL_FILTER_TIER = {
@@ -2993,13 +3010,31 @@
       const selected=groupModelDrafts.get(String(g.id)) || state.data?.groupModelSelections?.[g.id] || [];
       const settings=["name",...Object.keys(BATCH_FIELD_NAMES).filter(k=>k!=="disabled"),"members","placed"].map(k=>groupSettingField(g,k)).join("");
       const selectedChips=selected.map(id=>{const entry=(state.data?.modelLibraryEntries||[]).find(m=>m.id===id);return '<button class="group-chip" type="button" data-group-remove-model="'+esc(g.id)+'" data-model-id="'+esc(id)+'">'+esc(entry?.name||id)+' ×</button>';}).join("");
-      const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),name:m.name})));
+      const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId)})));
       const refs=[...new Set([...(g.members||[]),...(g.placed||[])])], disabled=groupSettingDrafts.get(String(g.id))?.disabled??g.disabled;
-      return '<section class="card existing-group"><div class="card-head"><h3>'+esc(g.name||g.id)+'</h3><span class="dim">'+esc(g.modelCount)+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(g.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(g.id)+'">保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" role="switch" aria-checked="'+(!disabled)+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" data-group-enable="'+esc(g.id)+'"></button></div><div class="plan-body"><p class="setting-note">已选择 '+selected.length+' 个真实模型；保存后加入原始供应商模型，刷新数据时自动补充新增模型。</p><div class="group-preview">'+selectedChips+'</div><div class="group-preview">'+refs.map(ref=>'<span class="group-chip" title="'+esc(ref)+'">'+esc(models.find(m=>m.ref===ref)?.name||ref)+' · '+esc(ref)+'</span>').join("")+'</div><details><summary>全部设置（可修改）</summary><div class="group-settings">'+settings+'</div></details></div></section>';
+      return '<section class="card existing-group"><div class="card-head"><h3>'+esc(g.name||g.id)+'</h3><span class="dim">'+esc(g.modelCount)+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(g.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(g.id)+'">保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" role="switch" aria-checked="'+(!disabled)+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" data-group-enable="'+esc(g.id)+'"></button></div><div class="plan-body"><p class="setting-note">已选择 '+selected.length+' 个真实模型；保存后加入原始供应商模型，刷新数据时自动补充新增模型。</p><div class="group-preview">'+selectedChips+'</div><div class="group-preview">'+refs.map(ref=>'<span class="group-chip" title="'+esc(ref)+'">'+esc(models.find(m=>m.ref===ref)?.display||ref)+'</span>').join("")+'</div><details><summary>全部设置（可修改）</summary><div class="group-settings">'+settings+'</div></details></div></section>';
     }).join("") || '<div class="empty-card">magpie 中还没有可见路由组</div>';
   }
-  function groupProviderBuckets(entries) {
-    const buckets=new Map();
+  function groupModelReleasedAt(model) {
+    const raw=Number(model?.releasedAt);
+    if(Number.isFinite(raw)&&raw>0)return raw<1e12?raw*1000:raw;
+    const date=Date.parse(String(model?.releaseDate||model?.publishedAt||""));
+    return Number.isFinite(date)?date:null;
+  }
+  function groupPickerModels(entries,query="",now=Date.now()) {
+    const q=String(query||"").trim().toLowerCase();
+    const cutoff=new Date(now),day=cutoff.getDate();
+    cutoff.setDate(1);cutoff.setMonth(cutoff.getMonth()-4);
+    const lastDay=new Date(cutoff.getFullYear(),cutoff.getMonth()+1,0).getDate();
+    cutoff.setDate(Math.min(day,lastDay));
+    return entries.filter(m=>{
+      const searchable=[m.id,m.canonicalModelId,m.name,m.providerId,m.providerName].join(" ").toLowerCase();
+      if(q)return searchable.includes(q);
+      const released=groupModelReleasedAt(m);
+      return released!=null&&released>=cutoff.getTime()&&released<=now;
+    });
+  }
+  function groupProviderBuckets(entries) {    const buckets=new Map();
     for(const m of entries){const key=m.providerId||m.providerName||"unknown";if(!buckets.has(key))buckets.set(key,{id:key,name:m.providerName||key,models:[]});buckets.get(key).models.push(m);}
     const best=g=>Math.max(-1,...g.models.map(m=>m.abilityIndex??-1));
     const latest=g=>Math.max(0,...g.models.map(m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0));
@@ -3010,10 +3045,11 @@
     const input=document.createElement("input"), list=document.createElement("div");input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
     const picked=new Set(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]);
     const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();
-      for(const g of groupProviderBuckets(state.data?.modelLibraryEntries||[])){const matches=g.models.filter(m=>[m.name,m.id,g.name,g.id].join(" ").toLowerCase().includes(q));if(!matches.length)continue;
+      for(const g of groupProviderBuckets(groupPickerModels(state.data?.modelLibraryEntries||[],q))){const matches=g.models.filter(m=>[m.name,m.id,m.canonicalModelId,g.name,g.id].join(" ").toLowerCase().includes(q));if(!matches.length)continue;
         const heading=document.createElement("div");heading.className="model-provider-heading";heading.textContent=g.name.toUpperCase();list.append(heading);
         for(const m of matches){const row=document.createElement("label"),check=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";check.type="checkbox";check.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;check.addEventListener("change",()=>{if(check.checked)picked.add(m.id);else picked.delete(m.id);groupModelDrafts.set(id,[...picked]);});row.append(check,label);list.append(row);}
-      } if(!list.children.length)list.textContent="没有匹配的模型";
+      } if(!list.children.length)list.textContent=q?"没有匹配的模型":"没有近 4 个月发布的模型；输入关键词可搜索全部模型";
+      positionMenu(anchor,menu);
     };const done=document.createElement("button");done.className="it";done.type="button";done.textContent="完成选择";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);menu.append(input,done,list);draw();input.focus();
   }
   async function saveGroupPatch(id,patch,selections) {

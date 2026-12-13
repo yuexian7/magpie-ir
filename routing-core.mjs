@@ -164,7 +164,7 @@ export function make(DATA) {
   }
   // 规则 2「模型筛选」：按价格档 / 能力档剔除或只留。
   // 价格取缓存读取价（美元）：≥0.2 贵，≤0.03 便宜，其余中等。
-  // 能力取模型库能力指数：≥75 强，<60 弱，其余中等。两条方向都必须
+  // 能力取模型库能力指数：≥80 强，<70 弱，其余中等。两条方向都必须
   // 过滤缺数据的模型；未知价格/能力不能被当成“反正不属于这一档”。
   function priceTier(x) {
     if (!x) return null;
@@ -179,8 +179,8 @@ export function make(DATA) {
     if (!x) return null;
     var a = x.intelligence;
     if (!finite(a)) return null;
-    if (a >= 75) return "strong";
-    if (a < 60) return "weak";
+    if (a >= 80) return "strong";
+    if (a < 70) return "weak";
     return "mid";
   }
   var MODEL_FILTER_TIER = {
