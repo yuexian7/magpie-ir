@@ -927,7 +927,7 @@
     const inner = '<span class="expiry-amount">' + esc(text) + "</span>" +
       '<span class="expiry-time ' + (fe ? fe.tone : "") + '">' + esc(fe ? fe.text : "") + "</span>";
     if (cands.length < 2) return '<span class="expiry-chip static">' + inner + "</span>";
-    return '<button class="expiry-chip' + (picked ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="选择最快过期使用哪一份额度" title="点击选择用哪一份额度的最快过期">' +
+    return '<button class="expiry-chip' + (picked && picked !== cands[0]?.id ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="选择最快过期使用哪一份额度" title="点击选择用哪一份额度的最快过期">' +
       inner + '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
   }
 
@@ -1248,6 +1248,42 @@
     return '<span class="mono dim" title="' + esc(title) + '">' + esc(text) + "</span>";
   }
 
+  function realModelKey(r,m) { return r.providerId + "||" + (m.apiId || m.id); }
+  function realModelChip(r,m) {
+    const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.key+"|"+m.id];
+    const real = (state.data?.modelLibraryEntries || []).find(x=>x.id===manual?.id) || m.realModel;
+    return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc("比较用真实模型："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证")+'"><span class="txt"><span class="nm">'+esc(manual?(real?.name||manual.name):m.name)+'</span><span class="id">'+esc(manual?(real?.id||manual.id):(m.apiId||m.id))+'</span></span><span aria-hidden="true">⌄</span></button>';
+  }
+  function chooseRealModel(r,m,entry) {
+    const key=realModelKey(r,m);
+    state.actualModels=asMap(state.actualModels);
+    delete state.actualModels[r.key+"|"+m.id]; state.dirtyKeys.actualModels.add(r.key+"|"+m.id);
+    if(entry) state.actualModels[key]={id:entry.id,name:entry.name,at:Date.now()}; else delete state.actualModels[key];
+    state.dirtyKeys.actualModels.add(key); touchConfig(); renderEndurance(); void refresh(true);
+  }
+  function searchableModelMenu(anchor, candidates, select, reset) {
+    const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,pick:()=>select(m)}));
+    if(reset)items.push({sep:true},{label:"恢复默认（自动匹配）",pick:reset});
+    openMenu(anchor,items);
+    const menu=$("#menu"), input=document.createElement("input"), results=document.createElement("div");
+    input.type="search"; input.placeholder="输入供应商、模型名"; input.setAttribute("aria-label",input.placeholder); input.className="model-search";
+    menu.prepend(input);menu.append(results);
+    input.addEventListener("input",()=>{
+      for(const node of Array.from(menu.children)) if(node!==input && node!==results)node.hidden=!!input.value.trim();
+      results.replaceChildren(); const q=input.value.trim().toLowerCase();if(!q)return;
+      for(const m of (state.data?.modelLibraryEntries||[]).filter(m=>[m.id,m.canonicalModelId,m.name,m.providerId,m.providerName].join(" ").toLowerCase().includes(q))){
+        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
+      }
+      if(!results.children.length)results.textContent="没有匹配的模型";
+    });input.focus();
+  }
+  $("#tbody").addEventListener("click",e=>{
+    const anchor=e.target.closest("[data-real-model]");if(!anchor)return;e.stopPropagation();
+    const [key]=parseModelDomKey(anchor.dataset.realModel);const r=(state.data?.rows||[]).find(r=>rowKeyOf(r,null)===key);if(!r)return;
+    const m=findModelDom(r,anchor.dataset.realModel);if(!m)return;
+    const entries=state.data?.modelLibraryEntries||[];
+    searchableModelMenu(anchor,(m.realModelCandidates||[]).slice(0,5).map(id=>entries.find(x=>x.id===id)).filter(Boolean),entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null));
+  });
   function modelRow(r, m) {
     const cn = cnUnits();
     const per = shownPerUnit(r, m);
@@ -1268,8 +1304,8 @@
     return (
       '<div class="row mrow" data-mrow="' + esc(modelDomValue(r, m)) + '" role="row">' +
         '<div class="mname" role="rowheader"><div class="txt"><div class="nmrow">' +
-          '<span class="nm" title="' + esc(m.name) + '">' + esc(m.name) + "</span>" + freeTag + poorFlag + actualTag +
-        '</div><div class="id">' + esc(m.apiId || m.id) + "</div></div></div>" +
+          realModelChip(r, m) + freeTag + poorFlag +
+        "</div></div></div>" +
         total + cellNum(modelExpiryCell(r, m), null, null, "l", " group-start", "expiry") +
         perColumn(r, m) + cellNum(abilityCell(r, m), null, null, "r", " group-start", "ability") +
         // 计费与额度这组从左到右：模型倍率、计费方式、调用限制、适用额度。
@@ -1426,7 +1462,7 @@
   // 行点击：展开 / 收起。R7：展开一个就收起其他所有
   document.addEventListener("click", (e) => {
     const t = e.target;
-    if (t.closest("[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
+    if (t.closest("[data-real-model],[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
     const pr = t.closest(".prow");
     if (!pr) return;
     const key = pr.dataset.row;
@@ -2927,15 +2963,44 @@
     return v;
   }
 
+  const groupModelDrafts = new Map();
+  function renderExistingGroups(box) {
+    const groups=state.data?.currentGroups || [];
+    box.innerHTML=groups.map(g=>{
+      const selected=groupModelDrafts.get(String(g.id)) || state.data?.groupModelSelections?.[g.id] || [];
+      const settings=Object.entries(g).filter(([k])=>!["id","name","modelCount","placed","members"].includes(k)).map(([k,v])=>'<div><dt>'+esc(BATCH_FIELD_NAMES[k]||k)+'</dt><dd>'+esc(typeof v==="object"?JSON.stringify(v):String(v))+'</dd></div>').join("");
+      const selectedChips=selected.map(id=>{const entry=(state.data?.modelLibraryEntries||[]).find(m=>m.id===id);return '<button class="group-chip" type="button" data-group-remove-model="'+esc(g.id)+'" data-model-id="'+esc(id)+'">'+esc(entry?.name||id)+' ×</button>';}).join("");
+      const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),name:m.name})));
+      const refs=[...new Set([...(g.members||[]),...(g.placed||[])])];
+      return '<section class="card existing-group"><div class="card-head"><h3>'+esc(g.name||g.id)+'</h3><span class="dim">'+(g.disabled?"已停用":"已启用")+(g.hidden?" · 隐藏":"")+' · '+esc(g.modelCount)+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(g.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(g.id)+'">保存</button></div><div class="plan-body"><p class="setting-note">已选择 '+selected.length+' 个真实模型；保存后加入原始供应商模型，刷新数据时自动补充新增模型。</p><div class="group-preview">'+selectedChips+'</div><div class="group-preview">'+refs.map(ref=>'<span class="group-chip" title="'+esc(ref)+'">'+esc(models.find(m=>m.ref===ref)?.name||ref)+' · '+esc(ref)+'</span>').join("")+'</div><details><summary>全部设置</summary><dl class="group-settings">'+settings+'</dl></details></div></section>';
+    }).join("") || '<div class="empty-card">magpie 中还没有路由组</div>';
+  }
+  $("#groupPlans").addEventListener("click",async e=>{
+    const remove=e.target.closest("[data-group-remove-model]");
+    if(remove){const id=remove.dataset.groupRemoveModel;groupModelDrafts.set(id,(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]).filter(x=>x!==remove.dataset.modelId));renderGroups();return;}
+    const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");
+    if(add){
+      const id=add.dataset.groupAdd,entries=(state.data?.modelLibraryEntries||[]).slice().sort((a,b)=>(b.abilityIndex??-1)-(a.abilityIndex??-1));
+      searchableModelMenu(add,entries,entry=>{const list=groupModelDrafts.get(id)||[...(state.data?.groupModelSelections?.[id]||[])];if(!list.includes(entry.id))list.push(entry.id);groupModelDrafts.set(id,list);renderGroups();});
+    }
+    if(save){
+      const id=save.dataset.groupModelSave, selections={...(state.data?.groupModelSelections||{})};
+      selections[id]=groupModelDrafts.get(id)||selections[id]||[];
+      const token=Date.now(); state.options={...state.options,irGroupModels:{token,selections}};
+      markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+      await flushSave(false);pollJobs();
+    }
+  });
   function renderGroups() {
     const box=$("#groupPlans"), current=state.groupView==="current";
-    $("#groupTitle").textContent=current?"当前 magpie 路由组":"路由组批量创建方案";
-    $("#toggleGroups").textContent=current?"返回批量方案":"当前 magpie 路由组";
-    $("#addGroupPlan").hidden=current;
+    $("#groupTitle").textContent=current?"批量编辑路由组":"magpie 路由组";
+    $("#toggleGroups").textContent=current?"返回路由组":"批量编辑";
+    $("#addGroupPlan").hidden=true;
     if(current){
       renderCurrentGroups(box);
       return;
     }
+    renderExistingGroups(box); return;
     box.innerHTML=state.groupPlans.map((p)=>{
       const open=state.openPlans.has(p.id), config=p.config||{};
       const routingOptions=[["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
@@ -2981,7 +3046,7 @@
     return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : v === "off" ? "关闭" : v === "strict" ? "严格绑定" : "自动";
   }
   function renderCurrentGroups(box) {
-    const groups = (state.data?.currentGroups || []).filter((g) => g.hidden !== true);
+    const groups = state.data?.currentGroups || [];
     // 已经不在 magpie 里的选中项直接丢掉，避免批量编辑打到不存在的组。
     const alive = new Set(groups.map((g) => String(g.id)));
     for (const id of Array.from(state.groupSelected)) if (!alive.has(id)) state.groupSelected.delete(id);
@@ -3216,9 +3281,12 @@
     } catch { state.fingerprints = state.fingerprints || []; }
     return state.fingerprints;
   }
-  function fpActualKey(providerId, account, modelId) { return providerId + "|" + account + "|" + modelId; }
+  function fpActualKey(providerId, account, modelId) {
+    const model=(state.data?.rows||[]).filter(r=>r.providerId===providerId).flatMap(r=>r.models||[]).find(m=>m.id===modelId || m.apiId===modelId);
+    return providerId + "||" + (model?.apiId || modelId);
+  }
   function fpActualOf(providerId, account, modelId) {
-    const host = asMap(state.options?.actualModels);
+    const host = asMap(state.actualModels);
     return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || null;
   }
   async function fpSetActual(providerId, account, modelId, name, candidate) {
@@ -3231,7 +3299,11 @@
     });
     if (!ok) return;
     state.actualModels = asMap(state.actualModels);
-    state.actualModels[fpActualKey(providerId, account, modelId)] = { id: String(candidate.model), name: String(candidate.display_name || candidate.model), at: Date.now() };
+    const entry=(state.data?.modelLibraryEntries||[]).find(m=>m.id===candidate.model || m.canonicalModelId===candidate.model || m.name===candidate.display_name);
+    if(!entry){toast("模型库暂未收录这个测试结果，请在续航估算中搜索并选择相近模型");return;}
+    const key=fpActualKey(providerId, account, modelId);
+    state.actualModels[key] = { id: entry.id, name: entry.name, at: Date.now() };
+    state.dirtyKeys.actualModels.add(key);
     touchConfig();
     renderFingerprint();
     // 立刻按新的实际模型重读一次：能力、价格和样本都会跟着换。
@@ -3245,6 +3317,7 @@
     if (!host[key]) { toast("这个模型还没有指定实际模型"); return; }
     state.actualModels = { ...host };
     delete state.actualModels[key];
+    state.dirtyKeys.actualModels.add(key);
     touchConfig();
     renderFingerprint();
     void refresh(true);
@@ -3392,7 +3465,7 @@
     if (!box) return;
     const rows = state.data?.rows || [];
     if (!rows.length) {
-      box.innerHTML = '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">等可用量估算读出账号后，这里会列出已启用的模型。</span></div>';
+      box.innerHTML = '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">等续航估算读出账号后，这里会列出已启用的模型。</span></div>';
       return;
     }
     if (!fpProviders().some((p) => p.id === fpState.providerId)) {
@@ -3457,7 +3530,7 @@
     const openRecord = fpState.open == null ? latest : records.find((r) => r.at === fpState.open) || null;
     box.innerHTML =
       '<section class="fp-card">' +
-        '<div class="fp-head"><h2>模型识别</h2>' +
+        '<div class="fp-head"><h2>模型指纹</h2>' +
           '<div class="fp-head-side"><span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
           '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button></div>' +
         '</div>' +
@@ -3782,7 +3855,7 @@
       ]},
       {t:"数据",rows:[
         {k:"balanceProbe",b:"余额补查",s:"手动刷新时请求一次 magpie 的全量额度刷新",toggle:true,v:st.balanceProbe===true},
-        {k:"archive",b:"请求存档",s:"可用量估算依赖 magpie 的请求记录",v:d?(d.archiveOn?"已开启":"未开启"):"尚未获取"},
+        {k:"archive",b:"请求存档",s:"续航估算依赖 magpie 的请求记录",v:d?(d.archiveOn?"已开启":"未开启"):"尚未获取"},
         {k:"ver",b:"插件版本",s:"检查时间 "+(fmtTime(state.checked)||"尚未获取"),v:d?d.v:"尚未获取"},
         {k:"log",b:"日志文件",s:"记录用户操作与时间；最多 1 MB，超出自动删除最早记录",v:state.logFile||"尚未获取",title:state.logFile||""}
       ]},
@@ -3971,7 +4044,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     state.settings={...state.settings,routeScopes:scopes};
     touchConfig();
     const item=ROUTE_SCOPE_ITEMS.find((x)=>x.id===id);
-    toast((item?item.name:"范围配置")+"的范围配置已改为"+(value==="ir"?"仅 IR 路由方式":"全部路由方式")+(id==="chatLimit"?"；置后需配套实验网关":""));
+    toast((item?item.name:"范围配置")+"的范围配置已改为"+(value==="ir"?"仅 IR 路由方式":"全部路由方式")+(id==="chatLimit"?"；工具请求使用专用路由组":""));
   });
 
   // ── 刷新 ────────────────────────────────────────────

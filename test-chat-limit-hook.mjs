@@ -51,7 +51,7 @@ function unmodified(result, expected = []) {
   assert.ok(result.calls.every((args) => args.length === 3 && args.every((value) => typeof value === "string")));
   checks += 4;
 }
-const pair = [["g", "p", "api/a"], ["g", "q", "plain"]];
+const pair = [];
 // Interleaved requests, a reused ctx and separate module instances cannot share marks.
 for (const request of [
   { model: "group/g", tools: [{}] },
@@ -92,7 +92,7 @@ for (const chatOnly of [undefined, {}, { g: [] }]) {
   unmodified(invoke(empty.module, { model: "group/g", tools: [{}] }));
 }
 const partial = (await load({ chatOnly: { g: [null, 1, {}, "bad", "|bad", "p|", "p|api/a"] } })).module;
-unmodified(invoke(partial, { model: "group/g", tools: [{}] }), [["g", "p", "api/a"]]);
+unmodified(invoke(partial, { model: "group/g", tools: [{}] }), []);
 const throwsBody = { model: "group/g", tools: [{}] }, throwsBefore = JSON.stringify(throwsBody);
 assert.equal(hooks.onRequest(throwsBody, { deferModel() { throw new Error("fake failure"); } }), undefined);
 assert.equal(JSON.stringify(throwsBody), throwsBefore); checks += 2;
@@ -103,7 +103,7 @@ const compact = invoke(compressed, { model: "Alpha", tools: [{}], system: "You a
 assert.equal(compact.returned, compact.body);
 assert.equal(compact.body.model, "group/compact");
 assert.equal(compact.ctx.state.irCompactAsked, "Alpha");
-assert.deepEqual(compact.calls, [["compact", "c", "compact/model"]]);
+assert.deepEqual(compact.calls, []);
 assert.deepEqual(Object.keys(compact.body).sort(), ["model", "system", "tools"]);
 assert.equal(compressed.onEvent({ model: "group/compact" }, compact.ctx).model, "Alpha"); checks += 6;
 const plainCompact = invoke(compressed, { model: "Alpha", system: "You are a context summarization agent." });
@@ -113,13 +113,13 @@ assert.deepEqual(plainCompact.calls, []); checks += 3;
 const oldCompact = invoke(compressed, { model: "Alpha", tools: [{}], system: "You are a context summarization agent." }, { deferModel: undefined });
 assert.equal(oldCompact.body.model, "group/compact");
 assert.equal(oldCompact.returned, oldCompact.body); checks += 2;
-unmodified(invoke(compressed, { model: "group/ruled", tools: [{}], system: "You are a context summarization agent." }), [["ruled", "r", "rule/model"]]);
-unmodified(invoke(compressed, { model: "group/compact", tools: [{}], system: "You are a context summarization agent." }), [["compact", "c", "compact/model"]]);
+unmodified(invoke(compressed, { model: "group/ruled", tools: [{}], system: "You are a context summarization agent." }), []);
+unmodified(invoke(compressed, { model: "group/compact", tools: [{}], system: "You are a context summarization agent." }), []);
 const absentCompact = (await load({ compact: { ...data.compact, enabled: true }, chatOnly: { g: data.chatOnly.g } })).module;
 assert.deepEqual(invoke(absentCompact, { model: "group/g", tools: [{}], system: "You are a context summarization agent." }).calls, []); checks++;
 
 // Earlier middleware rewrite is observed; later rewrite leaves a group-bound hint.
-unmodified(invoke(hooks, { model: "Later", tools: [{}] }), [["later", "l", "later/model"]]);
+unmodified(invoke(hooks, { model: "Later", tools: [{}] }), []);
 const later = invoke(hooks, { model: "group/g", tools: [{}] });
 later.body.model = "group/later";
 assert.ok(later.calls.every(([group]) => group === "g"));
@@ -152,3 +152,12 @@ assert.deepEqual(hooks.strategies.s("group/g", seats), first);
 clearChatOnly();
 assert.deepEqual(hooks.strategies.s("group/g", seats), first); checks += 4;
 console.log("chat-limit generated onRequest prototype checks passed", checks);
+
+// New production boundary: original gateway consumes a real group rewrite, no experimental defer API.
+const grouped=(await load({chatToolTargets:{g:"ir-tools-g"}})).module;
+for(const request of [{model:"Alpha",tools:[{}]},{model:"group/g",functions:[{}]},{model:"magpie/group/g:high[1m]",tool_choice:"auto"}]){
+ const result=invoke(grouped,request,{deferModel:undefined}); assert.equal(result.body.model,"group/ir-tools-g");assert.equal(result.returned,result.body);assert.deepEqual(result.calls,[]);
+}
+const ordinary=invoke(grouped,{model:"group/g"});unmodified(ordinary);
+unmodified(invoke(grouped,{model:"p/api/a",tools:[{}]}));
+console.log("tool-group rewrite and ordinary request isolation passed");

@@ -757,3 +757,20 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-history-main .out { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 指纹页指定过实际模型：能力/价格按它比对，模型行上标一格。 */
 .actual-tag { flex: none; margin-left: 4px; padding: 1px 4px; border-radius: 4px; font-size: 12px; line-height: 1.4; color: var(--accent); border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent); background: color-mix(in oklab, var(--accent) 10%, transparent); }
+
+/* Every endurance column shares the same left baseline and separator. */
+.endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"], .endurance-grid .thead > [role="columnheader"] { box-shadow: inset 1px 0 0 var(--line-2); text-align:left; justify-content:flex-start; align-items:flex-start; padding-inline:12px; }
+.endurance-grid .row > :first-child { box-shadow:none; }
+.endurance-grid .row .num, .endurance-grid .row .mono, .endurance-grid .row .scope, .endurance-grid .thead .h-rate { text-align:left; justify-content:flex-start; align-items:flex-start; }
+.real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--line-2); justify-content:space-between; }
+.real-model-chip .txt { min-width:0; display:flex; flex-direction:column; gap:3px; }
+.real-model-chip .nm,.real-model-chip .id { overflow-wrap:anywhere; white-space:normal; }
+.model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
+#menu { max-height: min(70vh,540px); overflow:auto; }
+.group-settings { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px; }.group-settings dt {color:var(--muted);font-size:12px;}.group-settings dd {margin:4px 0;overflow-wrap:anywhere;font-size:12px;}
+
+.endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"] { border-inline-start:1px solid var(--line-2); box-shadow:none; }
+.endurance-grid .row > :first-child { border-inline-start:0; }
+.endurance-grid .mname .txt, .endurance-grid .mname .nmrow { width:100%; }
+.endurance-grid .real-model-chip { display:flex; flex-wrap:nowrap; width:100%; }
+.real-model-chip > span:last-child { flex:none; margin-left:6px; }

@@ -32,7 +32,8 @@ import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/sch
 import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger, readOps } from "./lib/log.mjs";
 import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURES } from "./lib/activity-scan.mjs";
-import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates } from "./lib/model-library.mjs";
+import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
+import { addSelectedModels, chatToolGroups } from "./lib/group-models.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -62,7 +63,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.6-preview.1";
+const VERSION = "0.9.7";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -279,17 +280,10 @@ function carriesTools(body) {
     Array.isArray(body.functions) && body.functions.length > 0);
 }
 function deferChatModels(body, ctx) {
-  if (typeof ctx.deferModel !== "function" || !carriesTools(body)) return;
-  var gid = hintGroupId(body.model), groups = DATA.chatOnly;
-  if (!gid || !groups || !Object.prototype.hasOwnProperty.call(groups, gid)) return;
-  var refs = groups[gid];
-  if (!Array.isArray(refs)) return;
-  for (var i = 0; i < refs.length; i++) {
-    var ref = refs[i];
-    if (typeof ref !== "string") continue;
-    var cut = ref.indexOf("|");
-    if (cut > 0 && cut < ref.length - 1) ctx.deferModel(gid, ref.slice(0, cut), ref.slice(cut + 1));
-  }
+  if (!carriesTools(body)) return;
+  var target=DATA.chatToolTargets && DATA.chatToolTargets[hintGroupId(body.model)];
+  if(target) {body.model="group/"+target;return body;}
+  return;
 }
 // Existing bridge/compaction/retry behavior is independent of optional native hints.
 export function onRequest(body, ctx) {
@@ -309,7 +303,7 @@ export function onRequest(body, ctx) {
     }
     if (requestModelHints) {
       // The hint alone never marks a field on body or changes the hook's return.
-      try { deferChatModels(changed || body, ctx); } catch (e) {}
+      try { changed = deferChatModels(changed || body, ctx) || changed; } catch (e) {}
     }
     return changed;
   } catch (e) {}
@@ -630,7 +624,7 @@ function routingKey(o) {
     .update(JSON.stringify([
       o?.schemes ?? null, o?.typeOverrides ?? null, o?.scopes ?? null,
       o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.quotaFlips ?? null, o?.abilityScores ?? null, o?.callLimits ?? null,
-      o?.settings ?? null, o?.groupPlans ?? null,
+      o?.settings ?? null, o?.groupPlans ?? null, o?.groupModelSelections ?? null, o?.actualModels ?? null,
       o?.irRefreshAt ?? null,
     ]))
     .digest("hex").slice(0, 16);
@@ -890,7 +884,7 @@ async function refresh(options, reason, readOpts = {}) {
     m.tps = tpsOf(r.providerId, m.id) ?? tpsOf(r.providerId, m.apiId);
     m.account = r.account;
     // 指纹按供应商测试，结论写的是 provider||model：所有账号共用这一条。
-    const rep = actualModels[r.key + "|" + m.id] || actualModels[r.providerId + "||" + m.id] || null;
+    const rep = actualModels[r.providerId + "||" + (m.apiId || m.id)] || actualModels[r.providerId + "||" + m.id] || actualModels[r.key + "|" + m.id] || null;
     m.actual = rep && rep.id ? { id: String(rep.id), name: String(rep.name || rep.id), at: num(rep.at) || 0 } : null;
     const probe = m.actual ? { ...m, id: m.actual.id, apiId: m.actual.id, name: m.actual.name } : m;
     const lib = libraryIndex.lookup(probe);
@@ -908,7 +902,7 @@ async function refresh(options, reason, readOpts = {}) {
     m.releaseDate = metrics.releaseDate;
     m.releasedAt = metrics.releasedAt;
   }
-  const visibleGroups = (providersJson.groups || []).filter((g) => g.hidden !== true);
+  const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // 当前配置匹配到的仅聊天成员；不是请求级置后的执行证据。
   // 策略与请求钩子不共享实例；配套网关消费请求钩子提示，原版网关不消费。
   const chatOnly = buildChatOnlyByGroup(visibleGroups, data.rows, callLimits,
@@ -919,7 +913,7 @@ async function refresh(options, reason, readOpts = {}) {
     .map((g) => ({ ...g, modelCount: (g.models || []).length }));
   const countByGroup = new Map(resolvedPreview.map((g) => [String(g.id), g.modelCount]));
   const publicGroups = visibleGroups.map((g) => ({
-    id: g.id, name: g.name, hidden: false, match: g.match || [], placed: g.placed || [],
+    id: g.id, name: g.name, hidden: g.hidden === true, match: g.match || [], placed: g.placed || [],
     members: g.members || [],
     routing: g.routing || "order", affinity: g.affinity || "", context: g.context || 0,
     levels: g.levels || [], unlists: g.unlists !== false,
@@ -934,6 +928,15 @@ async function refresh(options, reason, readOpts = {}) {
     weights: g.weights || {}, effortMaps: g.effortMaps || {}, family: g.family || "",
     redact: g.redact || "", template: g.template || "", disabled: g.disabled === true,
   }));
+  const toolView=chatToolGroups(providersJson,chatOnly,Object.fromEntries(resolvedPreview.map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
+  const toolText=JSON.stringify(toolView.config,null,2)+"\n";
+  if(JSON.stringify(toolView.config)!==JSON.stringify(providersJson)) {
+    const file=join(cfg,"providers.json"), latest=await readFile(file,"utf8");
+    if(JSON.stringify(JSON.parse(latest))===JSON.stringify(providersJson)){
+      await mkdir(join(DIR,"backups"),{recursive:true});await writeFile(join(DIR,"backups","chat-tools-"+Date.now()+".json"),latest);
+      await writeAtomic(file,toolText);clearFileCache();
+    }
+  }
   const groupPlans = normalizeGroupPlans(stored.groupPlans).map((p) => ({
     ...p,
     modified: externallyModified(p, visibleGroups, st.groupSnapshots?.[p.id] || []),
@@ -996,6 +999,7 @@ async function refresh(options, reason, readOpts = {}) {
       enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
     }, chatOnly);
+    routingData.chatToolTargets=toolView.targets;
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
   }
@@ -1055,6 +1059,8 @@ async function refresh(options, reason, readOpts = {}) {
     routingData,
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
     previewGroups: resolvedPreview,
+    groupModelSelections: st.groupModelSelections || {},
+    modelLibraryEntries: modelLibrary?.models || [],
     modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
     // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
     // 都从上面的 routingData.modelInfo 读取 magpie 已计算的平均首字延迟。
@@ -1137,6 +1143,7 @@ async function refresh(options, reason, readOpts = {}) {
     models: data.rows.reduce((s, r) => s + r.models.length, 0),
     changed: wroteData, hash, ms: Date.now() - t0,
   });
+  await syncGroupModels(options, null, false);
   return payload;
 }
 
@@ -1344,6 +1351,35 @@ const GROUP_BOOL_FIELDS = new Set(["unlists", "hidden", "sink", "noSink", "class
 const GROUP_STRING_FIELDS = new Set(["routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
 const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
 const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
+let groupModelsBusy=false;
+async function syncGroupModels(options, run, explicit=false) {
+  if(groupModelsBusy)return;
+  const req=options?.irGroupModels, token=num(req?.token)||0, st=await loadState();
+  if(explicit && (!token || token<= (st.lastGroupModels||0)))return;
+  const selections=explicit ? req.selections : st.groupModelSelections;
+  if(!selections || typeof selections!=="object" || Array.isArray(selections))return;
+  groupModelsBusy=true;
+  try {
+    const file=join(options.configDir,"providers.json"), text=await readFile(file,"utf8"), before=JSON.parse(text);
+    const script=await readFile(DATA_JS,"utf8");
+    const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
+    const clean={}; const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
+    for(const [id,list] of Object.entries(selections)){
+      if(!Array.isArray(list) || !before.groups?.some(g=>String(g.id)===id))continue;
+      clean[id]=[...new Set(list.map(String))].filter(id=>known.has(id));
+    }
+    const result=addSelectedModels(before,clean,data?.rows||[]);
+    if(result.added) {
+      if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
+      await mkdir(join(DIR,"backups"),{recursive:true});
+      await writeFile(join(DIR,"backups","group-models-"+Date.now()+".json"),text);
+      await writeAtomic(file,JSON.stringify(result.config,null,2)+"\n");clearFileCache();
+    }
+    if(explicit || JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean))await mutateState(s=>{s.groupModelSelections=clean;if(explicit)s.lastGroupModels=token;});
+    if(explicit){await updateJob("groupsEdit",{phase:"done",token,count:result.added,error:""});await run("manual",{forceSave:true});}
+  } catch(err) {if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:err.message});else log.warn("group model sync failed",{msg:err.message});}
+  finally {groupModelsBusy=false;}
+}
 async function manageGroupEdit(options, run) {
   const req = options?.irGroupEdit;
   const token = num(req?.token) || 0;
@@ -1969,6 +2005,7 @@ export default function IntelligentRoutingPlugin(input, options) {
     await auditOptions(opts);
     await manageGroupCommit(opts, run);
     await manageGroupEdit(opts, run);
+    await syncGroupModels(opts, run, true);
     // 指纹与参考库是分钟级的：manageFingerprint / manageFpBank 只做判断，
     // 真正的请求在后台跑，绝不 await 进 boot（否则版本文件不更新，页面一直转）。
     await manageFingerprint(opts, run, hostEpoch, hostAbort.signal);

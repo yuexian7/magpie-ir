@@ -14,10 +14,10 @@
       <header class="topbar" id="topbar">
         <div class="logo" title="IR" aria-label="IR"><svg viewBox="0 0 64 64" width="17" height="17" aria-hidden="true" fill="none"><g stroke="currentColor" stroke-width="5" stroke-linecap="round"><path d="M20 32h12"/><path d="M32 32c6 0 6-14 12-14"/><path d="M32 32h12"/><path d="M32 32c6 0 6 14 12 14"/></g><circle cx="20" cy="32" r="6" fill="currentColor"/><circle cx="44" cy="18" r="4.5" fill="currentColor" opacity=".5"/><circle cx="44" cy="46" r="4.5" fill="currentColor" opacity=".5"/><circle cx="46" cy="32" r="5.5" fill="currentColor"/></svg></div>
         <div class="tabs" id="tabs" role="tablist" aria-label="页面">
-          <button class="tab on" data-go="endurance" role="tab" type="button">可用量估算</button>
+          <button class="tab on" data-go="endurance" role="tab" type="button">续航估算</button>
           <button class="tab" data-go="rules" role="tab" type="button">路由规则</button>
           <button class="tab" data-go="groups" role="tab" type="button">路由组</button>
-          <button class="tab" data-go="fingerprint" role="tab" type="button">模型识别</button>
+          <button class="tab" data-go="fingerprint" role="tab" type="button">模型指纹</button>
           <button class="tab" data-go="settings" role="tab" type="button">设置</button>
           <span class="tab-ink" id="ink"></span>
         </div>
@@ -31,7 +31,7 @@
 
       <div class="content">
         <section class="page on" id="page-endurance" role="tabpanel">
-          <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="可用量估算，可横向滚动查看全部列">
+          <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="续航估算，可横向滚动查看全部列">
             <div class="endurance-grid" role="table" aria-label="账号额度与模型可用量">
               <div class="row thead" role="row">
                 <span class="h h-name" role="columnheader" aria-label="供应商(账号/模型)">供应商<span class="h-sub">(账号/模型)</span></span>
@@ -43,7 +43,7 @@
                 <span class="h h-num h-ability group-start" role="columnheader" title="模型库能力评分；点按可填写 0–100 的人工值，模型库更新时按参照比例同步">能力评分</span>
                 <span class="h h-num h-rate group-start" role="columnheader" title="供应商提供的模型倍率；供应商没给时按模型库缓存读取价推算">模型倍率</span>
                 <span class="h" role="columnheader">计费方式</span>
-                <span class="h h-calllimit" role="columnheader" title="仅聊天：配套实验网关在带工具请求中优先尝试同级的其他模型；纯聊天不变，失败时仍可尝试本模型。原版网关不执行置后">调用限制</span>
+                <span class="h h-calllimit" role="columnheader" title="仅聊天：工具请求转到不含仅聊天模型的专用路由组；纯聊天仍使用原组">调用限制</span>
                 <span class="h" role="columnheader" title="模型按通用、限时或专属额度估算可用量">适用额度</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的 token；下方是缓存命中率">消耗 token</span>
                 <span class="h h-num" role="columnheader" title="取样窗口内消耗的额度">消耗额度</span>
@@ -66,10 +66,10 @@
 
         <section class="page" id="page-groups" role="tabpanel">
           <div class="bar">
-            <h2 id="groupTitle">路由组批量创建方案</h2>
+            <h2 id="groupTitle">magpie 路由组</h2>
             <span class="spacer"></span>
-            <button class="btn" id="toggleGroups" type="button">当前 magpie 路由组</button>
-            <button class="btn primary" id="addGroupPlan" type="button">新建路由组方案</button>
+            <button class="btn" id="toggleGroups" type="button">批量编辑</button>
+            <button class="btn primary" id="addGroupPlan" type="button" hidden>保存</button>
           </div>
           <div id="groupPlans" class="cards"></div>
         </section>
