@@ -15,10 +15,8 @@ assert.equal(result.added,1);assert.deepEqual(result.config.groups[0].members,["
 assert.equal(addSelectedModels(result.config,{g:["deepseek-v4"]},rows).added,0);
 assert.deepEqual(config.groups[0].members,["p/old"]);
 const tools=chatToolGroups(config,{g:["p|chat"]},{g:["p/chat","p/other"]});
-assert.deepEqual(tools.targets,{g:"ir-tools-g"});assert.deepEqual(tools.config.groups[1].members,["p/other"]);
-assert.deepEqual(tools.config.groups[1].match,[]);assert.equal(tools.config.groups[1].rules[0].use,"p/other");
-assert.equal(chatToolGroups(tools.config,{g:["p|chat"]},{g:["p/chat","p/other"]}).config.groups.length,2);
-assert.equal(chatToolGroups(config,{g:["p|chat"]},{g:["p/chat"]}).config.groups.length,1);
+assert.deepEqual(tools.targets,{});assert.deepEqual(tools.config,config);
+assert.equal(chatToolGroups(tools.config).config.groups.length,1);
 const app=readFileSync("page/app.js","utf8"),html=readFileSync("page/index.html","utf8"),host=readFileSync("host.js","utf8");
 assert.ok(html.includes("续航估算")&&html.includes("模型指纹"));assert.ok(app.includes("picked && picked !== cands[0]?.id"));
 assert.ok(app.includes("输入供应商、模型名"));assert.ok(app.includes("renderExistingGroups(box); return;"));

@@ -33,15 +33,11 @@ assert.ok(css.includes(".compress-ident") && css.includes(".compress-figures"));
 assert.ok(app.includes("previewState.loading") && app.includes("正在按当前额度"));
 assert.ok(css.includes(".rp-spin") && css.includes(".rp-progress"));
 assert.ok(app.includes("Number.isFinite(g.modelCount) ? g.modelCount : (g.models || []).length"));
-// 批量编辑补齐 magpie 组设置。
-for (const key of ["note", "family", "effort", "classifier", "classifierMore", "classifyPrompt", "pick", "review", "firstToken", "patience", "compact", "off", "fast", "ultra", "levels", "match", "redact", "template", "rules", "weights", "effortMaps"]) {
-  assert.ok(app.includes('data-batch="' + key + '"'), "批量编辑缺少 " + key);
-}
-for (const key of ["routing", "affinity", "unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]) {
-  assert.ok(app.includes('select("' + key + '"'), "批量编辑缺少 " + key);
-}
+// Batch settings reuse the same native schema and segmented level controls.
+assert.ok(app.includes('groupSchema().filter(s=>!["name","id","members"].includes(s.key))'));
+assert.ok(app.includes("data-batch-level"));
 assert.ok(host.includes('"rules", "weights", "effortMaps"') && host.includes("GROUP_JSON_FIELDS"));
-assert.ok(app.includes("更多设置（推理档位、匹配规则"));
+assert.ok(app.includes("native-segments"));
 assert.ok(host.includes('"sink", "noSink", "firstToken", "patience", "classifyImage", "compact"'));
 assert.ok(host.includes('"redact", "template"') && host.includes('"classifierMore", "classifyPrompt"'));
 assert.equal(css.includes("minmax(90px, 1.2fr)"), false);

@@ -71,20 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? [
-      '移除无意义的 IR 工作区字段和开发者项目目录硬编码。默认从 Magpie 标准安装发现文件获取 IR 桥接，不要求其他用户具有同一个项目目录。',
-      '忽略历史 irWorkspace 配置，保留可选的手动桥接信息文件；保存设置会只写当前有效字段。',
-      '保留双向 challenge 确认、共享最近测试记录、原生设置入口和严格来源身份校验；连通灯仅证明桥接可达，不代表真实付费模型恢复已经成功。',
-      '支持范围不变：仅在精确终端回执、原会话和单次置后 ACK 一致时发送一次「继续」；默认关闭，不修改原组或停用账户。',
-      '发布包通过构建、80 项回归、独立离线安装、payload 校验、真实 Cordis/DSH SDK 及 Desktop 等价载体门禁。真实付费模型恢复未测。'
-    ] : [
-      '页面使用完整可用宽高，设置页取消限宽；模型名称与ID各占一行，超长省略并可悬停查看全称。',
-      '真实模型候选和搜索结果用绿色勾标记自动匹配结果；菜单内部滚动不关闭，动态内容重新校准位置。',
-      '模型能力分档同步调整为强≥80、中70–<80、弱<70，实际路由与页面预览一致。',
-      '添加模型默认仅列最近四个日历月已发布模型，搜索仍检索全部；已有组成员显示为模型ID·供应商名称。',
-      '修复HTTP/SSE 499被当作不可恢复失败：原账号、原模型、原题退避重试一次，不换模型或补题；用户取消仍立即中断，其他拒绝、超时与协议错误不重试。',
-      '验证：60个测试文件全部通过，含隔离Chromium的499恢复、次数上限、账号pin和原题一致性、用户取消回归，以及8项页面DOM布局验收。完整真实收费指纹轮次未实测。'
-    ];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 真实模型手动选择立即更新勾选、能力、价格与上下文；人工能力覆盖保留。","- 指纹只走独立内置聊天网页，每 2 秒读取进度；任何失败不自动重试，保留原始 HTTP/SSE 错误。","- 不再自动创建工具路由组；路由组模型和设置采用显式保存草稿，筛选可在保存前撤销，匹配成员通过选择器取消。","- 添加模型搜索与“完成”固定在顶部；原生设置按两列排列，推理档位使用多选胶囊。","- 模型库刷新立即显示状态，独立 Node 下载任务不因宿主重启中断。","- 验证：IR 61 个测试文件通过；真实安装刷新下载 547 条，providers.json 不变；DSH 0.3.1 真实设置页双向测试通过。完整真实收费指纹和模型恢复未测。",""];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}

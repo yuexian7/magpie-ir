@@ -33,7 +33,8 @@ import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger, readOps } from "./lib/log.mjs";
 import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURES } from "./lib/activity-scan.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
-import { addSelectedModels, chatToolGroups } from "./lib/group-models.mjs";
+import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
+import { addSelectedModels, chatToolGroups, reconcileSelectedModels } from "./lib/group-models.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -63,7 +64,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.9.9";
+const VERSION = "0.10.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -891,7 +892,7 @@ async function refresh(options, reason, readOpts = {}) {
     m.realModel = matched.model;
     m.realModelCandidates = matched.candidates;
     const lib = matched.model;
-    const metrics = modelMetrics(probe, lib);
+    const metrics = modelMetrics(m.actual ? {free:m.free,context:lib?.context} : probe, lib);
     // 页面按 m.id 保存人工值；宿主查找时先按 apiId 再按 id，两者都命中即一致。
     const manualAbility = scoreOf(r.providerId, m.apiId, abilityScores) != null
       ? scoreOf(r.providerId, m.apiId, abilityScores)
@@ -922,6 +923,7 @@ async function refresh(options, reason, readOpts = {}) {
     levels: g.levels || [], unlists: g.unlists !== false,
     modelCount: countByGroup.get(String(g.id)) || 0,
     // 批量编辑要能看到并改回 magpie 路由组的其它设置；keys/accounts 是凭据，不公开。
+    listedAs:g.listedAs||"", output:g.output||0, noReroute:g.noReroute===true, speed:g.speed||"",
     note: g.note || "", sink: g.sink === true, noSink: g.noSink === true,
     firstToken: g.firstToken || 0, patience: g.patience || 0, off: g.off || [],
     pick: g.pick || "", review: g.review || "", rules: g.rules || [],
@@ -932,14 +934,6 @@ async function refresh(options, reason, readOpts = {}) {
     redact: g.redact || "", template: g.template || "", disabled: g.disabled === true,
   }));
   const toolView=chatToolGroups(providersJson,chatOnly,Object.fromEntries(resolvedPreview.map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
-  const toolText=JSON.stringify(toolView.config,null,2)+"\n";
-  if(JSON.stringify(toolView.config)!==JSON.stringify(providersJson)) {
-    const file=join(cfg,"providers.json"), latest=await readFile(file,"utf8");
-    if(JSON.stringify(JSON.parse(latest))===JSON.stringify(providersJson)){
-      await mkdir(join(DIR,"backups"),{recursive:true});await writeFile(join(DIR,"backups","chat-tools-"+Date.now()+".json"),latest);
-      await writeAtomic(file,toolText);clearFileCache();
-    }
-  }
   const groupPlans = normalizeGroupPlans(stored.groupPlans).map((p) => ({
     ...p,
     modified: externallyModified(p, visibleGroups, st.groupSnapshots?.[p.id] || []),
@@ -1049,6 +1043,7 @@ async function refresh(options, reason, readOpts = {}) {
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
     currentGroups: publicGroups,
+    groupSettingsSchema: GROUP_SETTINGS,
     // 压缩模型是本机保存的选择，不从 magpie 路由组规则反推。group 为 false 时
     // 页面会显示「保存」（旧版写过的规则还没迁移成插件组）。
     compressSaved: {
@@ -1063,6 +1058,8 @@ async function refresh(options, reason, readOpts = {}) {
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
     previewGroups: resolvedPreview,
     groupModelSelections: st.groupModelSelections || {},
+    groupModelOwnership: st.groupModelOwnership || {},
+    groupModelFilters: st.groupModelFilters || {},
     modelLibraryEntries: modelLibrary?.models || [],
     modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
     // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
@@ -1146,7 +1143,7 @@ async function refresh(options, reason, readOpts = {}) {
     models: data.rows.reduce((s, r) => s + r.models.length, 0),
     changed: wroteData, hash, ms: Date.now() - t0,
   });
-  await syncGroupModels(options, null, false);
+  // Group model edits are drafts until an explicit save; refresh never writes providers.json.
   return payload;
 }
 
@@ -1269,31 +1266,21 @@ function updateJob(kind, patch, epoch = null) {
 
 let libraryBusy = false;
 async function manageModelLibrary(options, force, run) {
-  if (options.disableModelLibrary || libraryBusy) return;
-  libraryBusy = true;
-  let lastWrite = 0;
+  if(options.disableModelLibrary)return;
+  const token=num(options.irLibraryRefreshAt)||0,st=await loadState();
+  const job=await readJSONFile(join(DIR,".ir-library-job.json"));
+  if(job&&job.token===token){await updateJob("library",job);if(["ready","error"].includes(job.phase)){await mutateState(s=>{s.lastLibraryToken=token;});if(job.phase==="ready"&&st.lastLibraryApplied!==token){await mutateState(s=>{s.lastLibraryApplied=token;});await run("manual",{forceSave:true});}return;}}
+  if(job&&job.token===token&&["downloading","parsing"].includes(job.phase)){if(Date.now()-(job.updatedAt||0)<90000)return;await updateJob("library",{...job,phase:"error",error:"下载进程中断或超时；旧缓存保留，请手动重试"});return;}
+  if(!force||!token||token<=(st.lastLibraryToken||0)||libraryBusy)return;
+  libraryBusy=true;
   try {
-    const st = await loadState();
-    const progress = (p) => {
-      const now = Date.now();
-      if (p.phase === "downloading" && now - lastWrite < 180) return;
-      lastWrite = now;
-      void updateJob("library", p);
-    };
-    // known 是上次记录的模型库指纹：一致时只读文件头部就不再解析 400KB 正文。
-    const result = await ensureModelLibrary({ file: MODEL_LIBRARY, force, onProgress: progress, known: st.libraryMeta || null });
-    const meta = result.meta || (result.data ? { fetchedAt: result.data.fetchedAt, count: result.data.count } : null);
-    // 只有拿到完整指纹才记，避免写入 null 后快速路径永远不匹配、反复全量解析。
-    if (meta && meta.mtimeMs != null && meta.size != null) {
-      st.libraryMeta = { fetchedAt: meta.fetchedAt, count: meta.count, mtimeMs: meta.mtimeMs, size: meta.size };
-      await mutateState((s) => { s.libraryMeta = { ...st.libraryMeta }; });
-    }
-    await updateJob("library", result.error ? { phase: "error", error: result.error, hasCache: !!result.data }
-      : { phase: "ready", error: "", fetchedAt: meta?.fetchedAt || null, count: meta?.count || 0, downloaded: result.downloaded });
-    if (result.downloaded) await run("manual", { forceSave: true });
-  } finally { libraryBusy = false; }
+    await updateJob("library",{phase:"downloading",token,receivedBytes:0,totalBytes:null,error:""});
+    const {spawn}=await import("node:child_process");
+    const child=spawn(process.versions.bun?"node":process.execPath,[join(DIR,"lib","library-worker.mjs"),String(token)],{cwd:DIR,detached:true,windowsHide:true,stdio:"ignore"});
+    child.once("error",err=>{void updateJob("library",{phase:"error",token,error:"无法启动模型库下载："+err.message});});child.unref();
+    await mutateState(s=>{s.lastLibraryToken=token;});
+  } finally {libraryBusy=false;}
 }
-
 let groupBusy = false;
 async function manageGroupCommit(options, run) {
   const req = options?.irGroupCommit;
@@ -1342,16 +1329,16 @@ let groupEditBusy = false;
 // 设置项覆盖公开路由组字段及 placed / members 成员内容；
 // keys / accounts 是凭据，不在这里批量改。
 const GROUP_EDIT_FIELDS = [
-  "name", "members", "placed", "routing", "affinity", "context", "unlists", "hidden", "match", "levels",
+  "listedAs", "output", "noReroute", "speed", "name", "members", "placed", "routing", "affinity", "context", "unlists", "hidden", "match", "levels",
   "note", "family", "effort", "classifier", "classifierMore", "classifyPrompt",
   "pick", "review", "sink", "noSink", "firstToken", "patience", "classifyImage", "compact",
   "off", "fast", "ultra", "disabled", "redact", "template",
   "rules", "weights", "effortMaps",
 ];
 const GROUP_LIST_FIELDS = new Set(["members", "placed", "match", "levels", "off", "fast", "ultra", "classifierMore"]);
-const GROUP_INT_FIELDS = new Set(["context", "firstToken", "patience", "compact"]);
-const GROUP_BOOL_FIELDS = new Set(["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]);
-const GROUP_STRING_FIELDS = new Set(["name", "routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
+const GROUP_INT_FIELDS = new Set(["context", "firstToken", "patience", "compact", "output"]);
+const GROUP_BOOL_FIELDS = new Set(["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled", "noReroute"]);
+const GROUP_STRING_FIELDS = new Set(["listedAs", "speed", "name", "routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]);
 const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
 const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
 let groupModelsBusy=false;
@@ -1416,7 +1403,7 @@ async function manageGroupEdit(options, run) {
           g[field] = clean;
         } else if (GROUP_INT_FIELDS.has(field)) {
           const n = num(value);
-          if (n == null || n < 0) continue;
+          if (n == null || n < (["firstToken","patience"].includes(field)?-1:0)) continue;
           g[field] = Math.round(n);
         } else if (GROUP_BOOL_FIELDS.has(field)) {
           const on = value === true || value === "true";
@@ -1447,13 +1434,17 @@ async function manageGroupEdit(options, run) {
       changed++;
     }
     if (!changed) throw new Error("选中的路由组都已隐藏或删除");
-    let savedSelections;
+    let savedSelections, savedOwnership, savedFilters;
     if(req.selections && typeof req.selections==="object" && !Array.isArray(req.selections)){
       const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
       savedSelections={...(st.groupModelSelections||{})};
       for(const id of ids)if(Array.isArray(req.selections[id]))savedSelections[id]=[...new Set(req.selections[id].map(String))].filter(id=>known.has(id));
       const script=await readFile(DATA_JS,"utf8"), data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
-      before.groups=addSelectedModels(before,savedSelections,data.rows||[]).config.groups;
+      // Only reconcile selected groups; preserve ownership of native members.
+      savedFilters={...(st.groupModelFilters||{}),...(req.filters||{})};
+      for(const id of ids){const f=savedFilters[id]||{},old=st.groupModelFilters?.[id]||{},refs=new Set((data.rows||[]).flatMap(r=>(r.models||[]).filter(m=>(f.noChat&&m.callLimit==="chat")||(f.imageOnly&&!(m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x))))).map(m=>r.providerId+"/"+(m.apiId||m.id))));savedFilters[id]={...f,excluded:[...new Set([...(old.excluded||[]),...refs])]};}
+      const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids]);
+      before.groups=result.config.groups;savedOwnership=result.ownership;
     }
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
@@ -1461,7 +1452,7 @@ async function manageGroupEdit(options, run) {
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
-    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; });
+    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; });
     clearFileCache();
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
     await run("manual", { forceSave: true });
@@ -2014,6 +2005,7 @@ export default function IntelligentRoutingPlugin(input, options) {
   // 这些函数都先比对 token，没有新动作时只多读一个小文件。
   const runPendingTasks = async () => {
     await auditOptions(opts);
+    await manageModelLibrary(opts, (num(opts.irLibraryRefreshAt)||0)>0, run);
     await manageGroupCommit(opts, run);
     await manageGroupEdit(opts, run);
     await syncGroupModels(opts, run, true);

@@ -21,6 +21,6 @@ assert.equal(picker.slice(picker.indexOf('check.addEventListener'),picker.indexO
 assert.ok(app.includes('balanceSettingsColumns();'));
 for(const servedModel of [undefined,'other/m']){
  const gw=await fakeGateway({unlisted:true,servedModel});let transport;
- try{transport=await createChatTransport({url:gw.url,model:'p/m',accountPin:'fixture-pin-0'});const answer=await transport.ask({challenge:{prompt:'synthetic number selection',expected_count:310}});assert.equal(answer.ok,!servedModel);assert.equal(gw.seen.chats,1);assert.equal(gw.seen.explicit,1);assert.equal(gw.seen.ordinary,0);assert.equal(gw.seen.models[0],'p/m');assert.equal(gw.seen.pins[0],'fixture-pin-0');}finally{await transport?.close();await gw.close();}
+ try{transport=await createChatTransport({url:gw.url,model:'p/m',accountPin:'fixture-pin-0'});const answer=await transport.ask({challenge:{prompt:'synthetic number selection',expected_count:310}});assert.equal(answer.ok,false);assert.match(answer.error,/selected model/);assert.equal(gw.seen.chats,1);assert.equal(gw.seen.explicit,0);assert.equal(gw.seen.ordinary,0);assert.equal(gw.seen.models[0],'p/m');assert.equal(gw.seen.pins[0],'fixture-pin-0');}finally{await transport?.close();await gw.close();}
 }
 console.log('v0.9.8: newest search, provider ranking, candidate wiring, editable groups, persistent multi-select, balanced settings, unlisted explicit Anthropic transport PASS');

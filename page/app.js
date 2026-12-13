@@ -1153,7 +1153,7 @@
     const key = modelKeyOf(r, m);
     const cfg = state.abilityScores[key];
     const manual = !!(cfg && finite(Number(cfg.value)));
-    const value = manual ? Number(cfg.value) : Number(m.intelligence);
+    const value = manual ? Number(cfg.value) : m.intelligence;
     if (!finite(value)) return '<span class="dim">无</span>';
     const title = manual
       ? "人工能力评分 " + fmtAbility(value) + "；参照模型库 " + esc(cfg.depKey || "无") + "（" + fmtAbility(cfg.depScore) + "）。模型库更新时按参照比例同步，点按修改"
@@ -1269,18 +1269,35 @@
     const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
     return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
+  function applyRealModelFeedback() {
+    const entries=state.data?.modelLibraryEntries||[];
+    for(const r of state.data?.rows||[])for(const m of r.models||[]) {
+      const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.key+"|"+m.id];
+      const entry=entries.find(x=>x.id===(manual?.id||m.realModelCandidates?.[0]));
+      if(!entry)continue;
+      m.actual=manual||null;m.realModel=entry;m.libraryId=entry.id;
+      m.libraryAbility=finite(entry.abilityIndex)?entry.abilityIndex:null;
+      const ability=state.abilityScores[modelKeyOf(r,m)]||state.abilityScores[callLimitKeyOf(r,m)];
+      m.intelligence=ability&&finite(Number(ability.value))?Number(ability.value):m.libraryAbility;
+      m.abilitySource=ability?"manual":"library";
+      m.price=m.type==="free"?0:(finite(entry.prices?.usd?.cacheRead)&&entry.prices.usd.cacheRead>0?entry.prices.usd.cacheRead:null);
+      m.context=entry.context??m.context;m.releaseDate=entry.releaseDate||"";m.releasedAt=Date.parse(entry.releaseDate||"")||null;
+    }
+  }
   function chooseRealModel(r,m,entry) {
     const key=realModelKey(r,m);
     state.actualModels=asMap(state.actualModels);
     delete state.actualModels[r.key+"|"+m.id]; state.dirtyKeys.actualModels.add(r.key+"|"+m.id);
     if(entry) state.actualModels[key]={id:entry.id,name:entry.name,at:Date.now()}; else delete state.actualModels[key];
-    state.dirtyKeys.actualModels.add(key); touchConfig(); renderEndurance(); void refresh(true);
+    state.dirtyKeys.actualModels.add(key); applyRealModelFeedback(); renderEndurance(); renderGroups(); if(previewState.scheme)renderRoutePreviewBody(); touchConfig();
   }
   function newestModelFirst(a,b) {
     const at=m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0;
     return at(b)-at(a)||String(a.id).localeCompare(String(b.id));
   }
   function searchableModelMenu(anchor, candidates, select, reset, autoId) {
+    const current=(state.data?.modelLibraryEntries||[]).find(m=>m.id===autoId);
+    if(current&&!candidates.some(m=>m.id===autoId))candidates=candidates.concat(current);
     const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,on:m.id===autoId,pick:()=>select(m)}));
     if(reset)items.push({sep:true},{label:"恢复默认（自动匹配）",pick:reset});
     openMenu(anchor,items);
@@ -1304,7 +1321,7 @@
     const m=findModelDom(r,anchor.dataset.realModel);if(!m)return;
     const entries=state.data?.modelLibraryEntries||[];
     const candidates=(m.realModelCandidates||[]).slice(0,5).map(id=>entries.find(x=>x.id===id)).filter(Boolean);
-    searchableModelMenu(anchor,candidates,entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null),m.realModelCandidates?.[0]);
+    searchableModelMenu(anchor,candidates,entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null),state.actualModels[realModelKey(r,m)]?.id||state.actualModels[r.key+"|"+m.id]?.id||m.realModelCandidates?.[0]);
   });
   function modelRow(r, m) {
     const cn = cnUnits();
@@ -1361,6 +1378,7 @@
 
   // 把本地覆盖映射回行数据，供表格与预览共用。
   function applyOverridesToRows() {
+    applyRealModelFeedback();
     for (const r of (state.data?.rows || [])) {
       // 限时/专属额度暂时不在列表里时，配置只显示“已失效”，绝不删除：
       // 供应商或账户恢复后，完全相同的窗口 ID 要能直接重新生效。
@@ -1900,6 +1918,7 @@
     try {
       const host = await readJobsSnapshot();
       delete host.probe;
+      try{await inject("library-progress.js?_="+Date.now(),"ir-library-progress");const job=window.__IR_LIBRARY_PROGRESS__;if(job?.token===state.options.irLibraryRefreshAt)host.library=job;}catch{}
       const merged = { ...host };
       // 常驻 Node 的静态进度脚本只读取当前 token；缺文件不抹掉已显示的进度。
       const fpToken = Number(state.options.irFingerprint?.token || state.jobs?.fingerprint?.token || 0);
@@ -1927,7 +1946,7 @@
       for (const [kind, p] of pendingJobs) {
         const h = merged[kind];
         const sameToken = h && Number(h.token) === Number(p.token);
-        const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled" || kind === "bridge" && ["connected", "disconnected"].includes(h.phase));
+        const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled" || kind === "library" && h.phase === "ready" || kind === "bridge" && ["connected", "disconnected"].includes(h.phase));
         const expired = Date.now() - p.at > PENDING_MS;
         if (terminal) { pendingJobs.delete(kind); continue; }
         // 只有 jobs.js 对本 token 的新鲜后台心跳才算已接单；本地 running
@@ -2059,7 +2078,7 @@
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
       const l = state.jobs?.library, lt = "l" + (l?.fetchedAt || l?.count || l?.phase);
-      if (l && l.phase === "done" && !seenNotice(lt)) {
+      if (l && ["done","ready"].includes(l.phase) && !seenNotice(lt)) {
         toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型）" : ""));
       }
       if (l && l.phase === "error" && !seenNotice(lt)) {
@@ -2068,7 +2087,8 @@
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
-        groupSettingDrafts.clear();
+        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupFilterDrafts.delete(id);groupNativeRemoved.delete(id);}
+        await pullData();
         state.batchEdit = {};
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
@@ -2142,9 +2162,9 @@
       }
     }
     const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
-    const active = ["downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
+    const active = ["running", "downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
-    if (active) jobPollTimer = setTimeout(pollJobs, 700);
+    if (active) jobPollTimer = setTimeout(pollJobs, 2000);
   }
 
   // ── 路由规则 ────────────────────────────────────────
@@ -2514,8 +2534,8 @@
           quotaLeft,
           left: totalTokens,
           context: model.context ?? info.context,
-          price: model.price ?? info.price,
-          intelligence: model.intelligence ?? info.intelligence,
+          price: model.price,
+          intelligence: model.intelligence,
           ttft: model.ttft ?? info.ttft,
           tps: model.tps ?? info.tps,
           releasedAt: model.releasedAt ?? info.releasedAt,
@@ -2991,29 +3011,36 @@
   const GROUP_JSON_KEYS = new Set(["rules","weights","effortMaps"]);
   const GROUP_NUMBER_KEYS = new Set(["context","firstToken","patience","compact"]);
   const GROUP_BOOL_KEYS = new Set(["unlists","hidden","sink","noSink","classifyImage","disabled"]);
+  const groupFilterDrafts=new Map(),groupNativeRemoved=new Map();
+  const groupSchema=()=>state.data?.groupSettingsSchema||[];
+  function groupSettingValue(g,k) {return groupSettingDrafts.get(String(g.id))?.[k]??(k==="sinkMode"?(g.sink?"sink":g.noSink?"":"def"):g[k]);}
   function groupSettingField(g,k) {
-    const value = groupSettingDrafts.get(String(g.id))?.[k] ?? g[k];
-    const attr = ' data-group-field="'+esc(k)+'" data-group-id="'+esc(g.id)+'"';
-    let ctl;
-    if(GROUP_BOOL_KEYS.has(k)) ctl='<select'+attr+'><option value="false"'+(!value?" selected":"")+'>否</option><option value="true"'+(value?" selected":"")+'>是</option></select>';
-    else if(k==="routing"||k==="affinity") {
-      const options=k==="routing"?GROUP_ROUTING_CHOICES():[["","自动"],["session","整个会话"],["turn","单轮内"],["off","关闭"],["strict","严格绑定"]];
-      if(!options.some(x=>x[0]===value))options.push([value,value]);
-      ctl='<select'+attr+'>'+options.map(([v,n])=>'<option value="'+esc(v)+'"'+(v===value?" selected":"")+'>'+esc(n)+'</option>').join("")+'</select>';
-    } else if(GROUP_LIST_KEYS.has(k)||GROUP_JSON_KEYS.has(k)) ctl='<textarea'+attr+'>'+esc(GROUP_LIST_KEYS.has(k)?(Array.isArray(value)?value.join("\n"):value||""):JSON.stringify(value??(k==="rules"?[]:{}),null,2))+'</textarea>';
-    else ctl='<input'+attr+' type="'+(GROUP_NUMBER_KEYS.has(k)?"number":"text")+'"'+(GROUP_NUMBER_KEYS.has(k)?' min="0" step="1"':"")+' value="'+esc(value??"")+'">';
-    return '<label>'+esc(BATCH_FIELD_NAMES[k]||({name:"名称",members:"点名成员",placed:"成员顺序"})[k]||k)+ctl+'</label>';
+    const spec=groupSchema().find(x=>x.key===k);if(!spec)return "";
+    const value=groupSettingValue(g,k),attr=' data-group-field="'+esc(k)+'" data-group-id="'+esc(g.id)+'"';let ctl;
+    let choices=spec.choices||[];if(k==="routing")choices=choices.concat(state.schemes.filter(s=>s.enabled!==false).map(s=>({value:"magpie-intelligent-routing/"+s.slug,label:s.name})));
+    if(spec.type==="segments"||spec.type==="multi")ctl='<div class="native-segments">'+choices.map(c=>{const on=spec.type==="multi"?(value||[]).includes(c.value):String(value??"")===String(c.value);return '<button type="button" class="btn native-pill'+(on?" on":"")+'" data-group-choice="'+esc(k)+'" data-group-id="'+esc(g.id)+'" data-value="'+esc(JSON.stringify(c.value))+'" aria-pressed="'+on+'">'+esc(c.label)+'</button>';}).join("")+'</div>';
+    else ctl='<input'+attr+' type="'+(spec.type==="number"?"number":"text")+'" value="'+esc(value??"")+'"'+(spec.type==="readonly"?" readonly":"")+'>';
+    return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+'</div></div>';
+  }
+  function groupDraftView(g) {
+    const id=String(g.id),selected=groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[],filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{},owned=new Set(state.data?.groupModelOwnership?.[id]||[]),removed=new Set(groupNativeRemoved.get(id)||[]);
+    const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId),m})));
+    const matches=models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId));
+    const native=[...new Set([...(g.members||[]),...(g.placed||[])])].filter(ref=>!owned.has(ref)&&!removed.has(ref));
+    const all=[...new Set([...native,...matches.map(x=>x.ref)])];
+    const refs=all.filter(ref=>{if((filters.excluded||[]).includes(ref))return false;const m=models.find(x=>x.ref===ref)?.m;return (!filters.noChat||m?.callLimit!=="chat")&&(!filters.imageOnly||!!m&&(m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x))));});
+    return {id,selected,filters,models,refs,native};
+  }
+  function groupChanged(g) {
+    const id=String(g.id),v=groupDraftView(g),base=state.data?.groupModelSelections?.[id]||[];
+    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)))||(groupNativeRemoved.get(id)||[]).length>0;
   }
   function renderExistingGroups(box) {
-    const groups=(state.data?.currentGroups || []).filter(g=>!g.hidden);
-    box.innerHTML=groups.map(g=>{
-      const selected=groupModelDrafts.get(String(g.id)) || state.data?.groupModelSelections?.[g.id] || [];
-      const settings=["name",...Object.keys(BATCH_FIELD_NAMES).filter(k=>k!=="disabled"),"members","placed"].map(k=>groupSettingField(g,k)).join("");
-      const selectedChips=selected.map(id=>{const entry=(state.data?.modelLibraryEntries||[]).find(m=>m.id===id);return '<button class="group-chip" type="button" data-group-remove-model="'+esc(g.id)+'" data-model-id="'+esc(id)+'">'+esc(entry?.name||id)+' ×</button>';}).join("");
-      const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId)})));
-      const refs=[...new Set([...(g.members||[]),...(g.placed||[])])], disabled=groupSettingDrafts.get(String(g.id))?.disabled??g.disabled;
-      return '<section class="card existing-group"><div class="card-head"><h3>'+esc(g.name||g.id)+'</h3><span class="dim">'+esc(g.modelCount)+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(g.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(g.id)+'">保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" role="switch" aria-checked="'+(!disabled)+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" data-group-enable="'+esc(g.id)+'"></button></div><div class="plan-body"><p class="setting-note">已选择 '+selected.length+' 个真实模型；保存后加入原始供应商模型，刷新数据时自动补充新增模型。</p><div class="group-preview">'+selectedChips+'</div><div class="group-preview">'+refs.map(ref=>'<span class="group-chip" title="'+esc(ref)+'">'+esc(models.find(m=>m.ref===ref)?.display||ref)+'</span>').join("")+'</div><details><summary>全部设置（可修改）</summary><div class="group-settings">'+settings+'</div></details></div></section>';
-    }).join("") || '<div class="empty-card">magpie 中还没有可见路由组</div>';
+    const groups=(state.data?.currentGroups||[]).filter(g=>!g.hidden);
+    box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
+      const chips=v.refs.map(ref=>{const native=v.native.includes(ref);return '<span class="group-chip" title="'+esc(native?ref:"真实模型匹配加入；只能在添加模型选择框取消勾选")+'">'+esc(v.models.find(x=>x.ref===ref)?.display||ref)+(native?'<button type="button" data-group-remove-ref="'+esc(v.id)+'" data-ref="'+esc(ref)+'" aria-label="删除模型">✕</button>':"")+'</span>';}).join("");
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim">'+v.refs.length+' 个模型</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+    }).join("")||'<div class="empty-card">magpie 中还没有可见路由组</div>';
   }
   function groupModelReleasedAt(model) {
     const raw=Number(model?.releasedAt);
@@ -3040,39 +3067,38 @@
     const latest=g=>Math.max(0,...g.models.map(m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0));
     return [...buckets.values()].sort((a,b)=>best(b)-best(a)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>({...g,models:g.models.sort(newestModelFirst)}));
   }
+  function updateGroupSave(id) {const g=state.data?.currentGroups?.find(g=>String(g.id)===id);const button=document.querySelector('[data-group-model-save="'+CSS.escape(id)+'"]');if(button&&g)button.hidden=!groupChanged(g);}
   function openGroupModelPicker(anchor,id) {
     openMenu(anchor,[]);const menu=$("#menu");menu.classList.add("group-model-picker");
-    const input=document.createElement("input"), list=document.createElement("div");input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
+    const input=document.createElement("input"),list=document.createElement("div"),head=document.createElement("div"),done=document.createElement("button");
+    head.className="group-picker-head";list.className="group-picker-list";input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
     const picked=new Set(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]);
-    const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();
-      for(const g of groupProviderBuckets(groupPickerModels(state.data?.modelLibraryEntries||[],q))){const matches=g.models.filter(m=>[m.name,m.id,m.canonicalModelId,g.name,g.id].join(" ").toLowerCase().includes(q));if(!matches.length)continue;
-        const heading=document.createElement("div");heading.className="model-provider-heading";heading.textContent=g.name.toUpperCase();list.append(heading);
-        for(const m of matches){const row=document.createElement("label"),check=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";check.type="checkbox";check.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;check.addEventListener("change",()=>{if(check.checked)picked.add(m.id);else picked.delete(m.id);groupModelDrafts.set(id,[...picked]);});row.append(check,label);list.append(row);}
-      } if(!list.children.length)list.textContent=q?"没有匹配的模型":"没有近 4 个月发布的模型；输入关键词可搜索全部模型";
-      positionMenu(anchor,menu);
-    };const done=document.createElement("button");done.className="it";done.type="button";done.textContent="完成选择";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);menu.append(input,done,list);draw();input.focus();
+    const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=groupPickerModels(state.data?.modelLibraryEntries||[],q);
+      for(const m of state.data?.modelLibraryEntries||[])if(picked.has(m.id)&&!entries.some(x=>x.id===m.id))entries.push(m);
+      for(const g of groupProviderBuckets(entries)){const heading=document.createElement("div");heading.className="model-provider-heading";heading.textContent=g.name.toUpperCase();list.append(heading);
+        for(const m of g.models){const row=document.createElement("label"),check=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";check.type="checkbox";check.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;check.addEventListener("change",()=>{if(check.checked)picked.add(m.id);else picked.delete(m.id);groupModelDrafts.set(id,[...picked]);updateGroupSave(id);});row.append(check,label);list.append(row);}
+      }if(!list.children.length)list.textContent=q?"没有匹配的模型":"没有近 4 个月发布的模型；输入关键词可搜索全部模型";positionMenu(anchor,menu);
+    };done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,done);menu.append(head,list);draw();input.focus();
   }
-  async function saveGroupPatch(id,patch,selections) {
-    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(selections?{selections}: {})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
-    if(!await flushSave(false)){toast("保存失败，请重试","bad");return false;}pollJobs();return true;
+  async function saveGroupPatch(id,patch,selections,filters) {
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(selections?{selections}:{}),...(filters?{filters}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("保存失败，请重试","bad");return false;}pollJobs();return true;
   }
+  $("#groupPlans").addEventListener("input",e=>{
+    const ctl=e.target.closest("[data-group-field]");if(!ctl||ctl.readOnly)return;const id=ctl.dataset.groupId,k=ctl.dataset.groupField,spec=groupSchema().find(x=>x.key===k);
+    const value=spec?.type==="number"?(ctl.value===""?0:Number(ctl.value)):ctl.value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:value});updateGroupSave(id);
+  });
   $("#groupPlans").addEventListener("change",e=>{
-    const ctl=e.target.closest("[data-group-field]");if(!ctl)return;const id=ctl.dataset.groupId,k=ctl.dataset.groupField;let v=ctl.value;
-    if(GROUP_BOOL_KEYS.has(k))v=v==="true";else if(GROUP_NUMBER_KEYS.has(k))v=v===""?0:Number(v);
-    groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:v});
+    const ctl=e.target.closest("[data-group-filter]");if(!ctl)return;const id=ctl.dataset.groupId;groupFilterDrafts.set(id,{...(groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{}),[ctl.dataset.groupFilter]:ctl.checked});renderGroups();
   });
   $("#groupPlans").addEventListener("click",async e=>{
-    const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;enable.disabled=true;const disabled=!g.disabled;if(await saveGroupPatch(id,{disabled})){g.disabled=disabled;enable.classList.toggle("on",!disabled);enable.setAttribute("aria-checked",String(!disabled));}enable.disabled=false;return;}
-    const remove=e.target.closest("[data-group-remove-model]");
-    if(remove){const id=remove.dataset.groupRemoveModel;groupModelDrafts.set(id,(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]).filter(x=>x!==remove.dataset.modelId));renderGroups();return;}
-    const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");
-    if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
-    if(save){
-      const id=save.dataset.groupModelSave, patch={...groupSettingDrafts.get(id)};
-      try{for(const k of Object.keys(patch)){if(GROUP_JSON_KEYS.has(k))patch[k]=JSON.parse(patch[k]);else if(GROUP_LIST_KEYS.has(k))patch[k]=String(patch[k]).split(/[,\n]/).map(x=>x.trim()).filter(Boolean);else if(GROUP_NUMBER_KEYS.has(k)&&(!Number.isInteger(patch[k])||patch[k]<0))throw Error(k+" 必须为非负整数");}}catch(err){toast(err.message,"bad");return;}
-
-      const selections={...(state.data?.groupModelSelections||{})};selections[id]=groupModelDrafts.get(id)||selections[id]||[];
-      await saveGroupPatch(id,patch,selections);
+    const choice=e.target.closest("[data-group-choice]");if(choice){const id=choice.dataset.groupId,k=choice.dataset.groupChoice,spec=groupSchema().find(x=>x.key===k),g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=JSON.parse(choice.dataset.value),old=groupSettingValue(g,k)||[];const next=spec.type==="multi"?(old.includes(value)?old.filter(x=>x!==value):old.concat(value)):value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:next});if(k==="sinkMode")groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),sink:value==="sink",noSink:value===""});renderGroups();return;}
+    const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const old=groupSettingDrafts.get(id)?.disabled??g.disabled;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),disabled:!old});renderGroups();return;}
+    const remove=e.target.closest("[data-group-remove-ref]");if(remove){const id=remove.dataset.groupRemoveRef;groupNativeRemoved.set(id,[...(groupNativeRemoved.get(id)||[]),remove.dataset.ref]);renderGroups();return;}
+    const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
+    if(save){const id=save.dataset.groupModelSave,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const v=groupDraftView(g),patch={...groupSettingDrafts.get(id)};delete patch.sinkMode;
+      const owned=new Set(state.data?.groupModelOwnership?.[id]||[]);patch.members=(g.members||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));patch.placed=(g.placed||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));
+      const selections={...(state.data?.groupModelSelections||{}),[id]:v.selected};const filters={...(state.data?.groupModelFilters||{}),[id]:v.filters};await saveGroupPatch(id,patch,selections,filters);
     }
   });
   function renderGroups() {
@@ -3158,40 +3184,11 @@
         '<div class="batch-head"><span class="count">已选 ' + state.groupSelected.size + ' 个</span><span class="spacer"></span>' +
           '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
           '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button></div>' +
-        '<div class="batch-grid">' +
-          '<label class="batch-field">路由方式' + select("routing", b.routing, routingOptions, "不修改") + '</label>' +
-          '<label class="batch-field">会话保持' + select("affinity", b.affinity, [["session","整个会话"],["turn","单轮内"],["off","关闭"],["strict","严格绑定"]], "不修改") + '</label>' +
-          '<label class="batch-field">上下文窗口<input type="number" min="0" max="10000000" step="1000" data-batch="context" value="'+esc(b.context==null?"":b.context)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">模型列表显示' + select("unlists", b.unlists, [["true","以路由组显示"],["false","展开为模型"]], "不修改") + '</label>' +
-          '<label class="batch-field">隐藏' + select("hidden", b.hidden, [["true","隐藏"],["false","显示"]], "不修改") + '</label>' +
-        '</div>' +
-        '<details class="batch-more"><summary>更多设置（推理档位、匹配规则、说明、压缩…）</summary><div class="batch-more-grid">' +
-          '<label class="batch-field">推理档位<input type="text" data-batch="levels" value="'+esc(b.levels==null?"":b.levels)+'" placeholder="不修改，如 none,low,high" spellcheck="false"></label>' +
-          '<label class="batch-field">匹配规则<input type="text" data-batch="match" value="'+esc(b.match==null?"":b.match)+'" placeholder="不修改，如 *deepseek* 或 re:.*flash" spellcheck="false"></label>' +
-          '<label class="batch-field">说明<input type="text" maxlength="200" data-batch="note" value="'+esc(b.note==null?"":b.note)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">家族<input type="text" data-batch="family" value="'+esc(b.family==null?"":b.family)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">推理强度<input type="text" data-batch="effort" value="'+esc(b.effort==null?"":b.effort)+'" placeholder="不修改，如 low / high"></label>' +
-          '<label class="batch-field">分类器<input type="text" data-batch="classifier" value="'+esc(b.classifier==null?"":b.classifier)+'" placeholder="不修改，如 group/code"></label>' +
-          '<label class="batch-field">分类器追加<input type="text" data-batch="classifierMore" value="'+esc(b.classifierMore==null?"":b.classifierMore)+'" placeholder="不修改，逗号分隔"></label>' +
-          '<label class="batch-field">分类提示<input type="text" data-batch="classifyPrompt" value="'+esc(b.classifyPrompt==null?"":b.classifyPrompt)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">首选模型<input type="text" data-batch="pick" value="'+esc(b.pick==null?"":b.pick)+'" placeholder="不修改，如 provider/model"></label>' +
-          '<label class="batch-field">复核模型<input type="text" data-batch="review" value="'+esc(b.review==null?"":b.review)+'" placeholder="不修改，如 provider/model"></label>' +
-          '<label class="batch-field">负责压缩' + select("sink", b.sink, [["true","是"],["false","否"]], "不修改") + '</label>' +
-          '<label class="batch-field">不接压缩' + select("noSink", b.noSink, [["true","是"],["false","否"]], "不修改") + '</label>' +
-          '<label class="batch-field">图片分类' + select("classifyImage", b.classifyImage, [["true","开启"],["false","关闭"]], "不修改") + '</label>' +
-          '<label class="batch-field">停用路由组' + select("disabled", b.disabled, [["true","停用"],["false","启用"]], "不修改") + '</label>' +
-          '<label class="batch-field">首字等待<input type="number" min="0" step="100" data-batch="firstToken" value="'+esc(b.firstToken==null?"":b.firstToken)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">耐心<input type="number" min="0" step="1" data-batch="patience" value="'+esc(b.patience==null?"":b.patience)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">压缩阈值<input type="number" min="0" step="1000" data-batch="compact" value="'+esc(b.compact==null?"":b.compact)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">停用成员<input type="text" data-batch="off" value="'+esc(b.off==null?"":b.off)+'" placeholder="不修改，逗号分隔"></label>' +
-          '<label class="batch-field">快速成员<input type="text" data-batch="fast" value="'+esc(b.fast==null?"":b.fast)+'" placeholder="不修改，逗号分隔"></label>' +
-          '<label class="batch-field">极速成员<input type="text" data-batch="ultra" value="'+esc(b.ultra==null?"":b.ultra)+'" placeholder="不修改，逗号分隔"></label>' +
-          '<label class="batch-field">脱敏<input type="text" data-batch="redact" value="'+esc(b.redact==null?"":b.redact)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field">模板<input type="text" data-batch="template" value="'+esc(b.template==null?"":b.template)+'" placeholder="不修改"></label>' +
-          '<label class="batch-field wide">规则 JSON<textarea rows="2" data-batch="rules" placeholder="不修改；必须是 JSON 数组">'+esc(b.rules==null?"":b.rules)+'</textarea></label>' +
-          '<label class="batch-field wide">权重 JSON<textarea rows="2" data-batch="weights" placeholder="不修改；必须是 JSON 对象">'+esc(b.weights==null?"":b.weights)+'</textarea></label>' +
-          '<label class="batch-field wide">档位映射 JSON<textarea rows="2" data-batch="effortMaps" placeholder="不修改；必须是 JSON 对象">'+esc(b.effortMaps==null?"":b.effortMaps)+'</textarea></label>' +
-        '</div></details>' +
+        '<div class="batch-grid">'+groupSchema().filter(s=>!["name","id","members"].includes(s.key)).map(s=>{
+          const key=s.key,choices=s.choices||[];
+          if(s.type==="multi")return '<label class="batch-field">'+esc(s.label)+'<div class="native-segments">'+choices.map(c=>'<button type="button" class="btn native-pill'+((b[key]||[]).includes(c.value)?" on":"")+'" data-batch-level="'+esc(c.value)+'">'+esc(c.label)+'</button>').join("")+'</div></label>';
+          return '<label class="batch-field">'+esc(s.label)+(choices.length?select(key,b[key],choices.map(c=>[String(c.value),c.label]),"不修改"):'<input data-batch="'+esc(key)+'" type="'+(s.type==="number"?"number":"text")+'" value="'+esc(b[key]??"")+'" placeholder="不修改">')+'</label>';
+        }).join("")+'</div>' +
       '</div>' +
       '<div class="group-table">' +
         '<div class="group-tr group-th group-pick"><span class="pick"><input type="checkbox" data-group-pick-all'+(allOn?" checked":"")+(groups.length?"":" disabled")+' aria-label="全选路由组"></span><span>路由组</span><span>模型数</span><span>路由方式</span><span>会话保持</span><span>上下文窗口</span></div>' +
@@ -3278,6 +3275,7 @@
     }
   });
   $("#groupPlans").addEventListener("click",(e)=>{
+    const level=e.target.closest("[data-batch-level]");if(level){const values=new Set(state.batchEdit.levels||[]);values.has(level.dataset.batchLevel)?values.delete(level.dataset.batchLevel):values.add(level.dataset.batchLevel);state.batchEdit.levels=[...values];renderGroups();return;}
     if(e.target.closest("[data-batch-apply]")){applyBatchEdit();return;}
     if(e.target.closest("[data-batch-clear]")){state.groupSelected=new Set();renderGroups();}
   });
@@ -4028,8 +4026,10 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     }
     if(e.target.closest("[data-library-refresh]")){
       const token=Date.now();state.options={...state.options,irLibraryRefreshAt:token};
-      state.jobs={...state.jobs,library:{phase:"downloading",receivedBytes:0,totalBytes:null}};
-      await flushSave(false);renderSettings();toast("正在更新模型库…");clearTimeout(jobPollTimer);pollJobs();return;
+      state.jobs={...state.jobs,library:{phase:"downloading",token,receivedBytes:0,totalBytes:null}};
+      markPending("library",token);renderSettings();toast("正在获取模型库…");
+      if(!await flushSave(false)){pendingJobs.delete("library");state.jobs.library={phase:"error",token,error:"刷新请求未保存，请重试"};renderSettings();return;}
+      clearTimeout(jobPollTimer);pollJobs();return;
     }
     if(e.target.closest("[data-keyword-add]")){
       const input=$("#newKeyword"),value=String(input.value||"").trim();if(!value)return;

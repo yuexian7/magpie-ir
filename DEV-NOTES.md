@@ -530,3 +530,13 @@
 - 内置聊天 transport 识别 HTTP/SSE 499 或明确后台中断，保留同一账号 pin、模型和题目，退避重试一次；任意 retryable 标志、超时、网络错误、拒绝、模型不符不会重放。用户取消仍立即中断，晚到结果丢弃。
 - 验证：60 个测试文件全部通过；新增隔离 Chromium 测试覆盖 499→成功、499→499、401不重试，验证请求数量和原题/pin/model 不变。1600×1000 的真实页面 DOM 验证通过 8 项布局/省略/菜单滚动断言。
 - 未运行真实收费模型完整指纹轮次，不把离线回归等同于真实上游可用性。
+
+## 0.10.0：即时模型反馈、路由草稿、可靠下载与 Desktop 认证
+
+真实安装Host刷新：49行、7组、17原生设置项，547条模型库ready且token匹配；刷新未改providers.json。清理ir-tools-select/design/vision前已保存完整配置备份。
+
+DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer不同于browserPeer。保留loopback、authority、origin、owner认证及写操作头。真实按钮生成DSH发起01:29:42共享通过记录；81项测试与release离线包验证通过。
+
+请求归档中group/vision图片提示为供应商自动登录emoji验证码，并非指纹数字题。指纹不再重试或直接兜底/v1/messages；真实完整付费轮次仍未测。
+
+实测短请求：ddesign/gpt-6.1-sol、bailucode/bailu-2.9-preview均HTTP404，未重试。原错误说明X-Magpie-Account对应账号不服务聊天页实际所选模型。原生chatModel仅接受catalogFor可见模型，隐藏成员会退回默认；不得通过直接API兜底伪装成功。

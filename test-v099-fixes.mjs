@@ -30,7 +30,7 @@ listeners.scroll({target:'inside'});assert.equal(closed,0);listeners.scroll({tar
 for(const sse of [false,true]){
  const page={location:{pathname:'/deepseek-chat/'},document:{cookie:''},localStorage:{getItem:()=> 'fixture'},AbortController,setTimeout,clearTimeout,TextDecoder,fetch:async()=>sse?new Response('event: error\ndata: '+JSON.stringify({type:'error',error:{status:499,message:'the agent canceled the request'}})+'\n\n',{headers:{'content-type':'text/event-stream'}}):new Response('fixture',{status:499})};
  const out=await vm.runInNewContext('('+pageChatRequest.toString()+')({model:"p/m",pin:"fixture",prompt:"test",timeoutMs:1000})',page);
- assert.equal(out.retryable,true);assert.equal(out.code,'hostrestart');assert.equal(out.httpStatus,499);
+ assert.equal(out.retryable,false);assert.equal(out.code,'hostrestart');assert.equal(out.httpStatus,499);
 }
 // Real isolated Chromium, real worker, fake loopback gateway only; no billable accounts.
 for(const statuses of [[499,200],[499,499],[401]]){
@@ -39,10 +39,10 @@ for(const statuses of [[499,200],[499,499],[401]]){
  try{
   await runPageWorker({root,token,detectorLoader:async()=>({builtAt:'fixture',detector:{analyze:outputs=>({decision:'scored',used_outputs:outputs.length,results:[{model:'fixture',score:0.9}]})}})});
   const job=json(join(dir(root,token),'terminal.json')).job;
-  assert.equal(job.phase,statuses[1]===200?'done':'error',JSON.stringify({job,seen:gw.seen}));
-  assert.equal(gw.seen.chats,statuses[1]===200?4:statuses[0]===401?1:2);
+  assert.equal(job.phase,'error',JSON.stringify({job,seen:gw.seen}));
+  assert.equal(gw.seen.chats,1);
   assert.equal(new Set(gw.seen.models).size,1);assert.equal(new Set(gw.seen.pins).size,1);
-  if(statuses[0]===499)assert.deepEqual(gw.seen.questions[0],gw.seen.questions[1]);
+  if(statuses[0]===499)assert.equal(job.httpStatus,499);
   if(job.phase==='done'){assert.equal(job.requestsDone,3);assert.equal(job.failed,0);assert.equal(job.httpStatus,null);}
  }finally{await gw.close();}
 }

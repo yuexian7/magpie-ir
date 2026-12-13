@@ -40,3 +40,6 @@ _magpie-plugins-doc.html
 %SystemDrive%/
 # 本地可恢复回收站：被替换的旧实现移到这里，不进版本库
 .trash/
+
+.ir-library-job.json
+page/library-progress.js
