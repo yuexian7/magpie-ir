@@ -64,7 +64,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.10.2";
+const VERSION = "0.10.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1630,7 +1630,7 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = 
           if (!mine || Number(mine.irFingerprint?.token) !== token) return;
           await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
         } catch (err) { log.warn("fingerprint startup failed", { msg: err?.message }); }
-      }, 6000);
+      }, process.versions.bun ? 35_000 : 6000);
       fpStartupTimers.set(key, timer);
       hostSignal.addEventListener("abort", clear, { once: true });
       if (timer.unref) timer.unref();

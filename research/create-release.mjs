@@ -71,7 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复指纹测试在保存选项后过早启动采样进程、随旧插件宿主退出而中断的问题。","- 新任务先等待宿主稳定六秒，退出撤销定时器；发题前重新核对当前 token 与取消状态。已发送任务不会重放，取消仍立即处理。","- 保留 0.10.1 的账号、模型限定及发题前明确选模接口。新增旧宿主退出与等待期间取消的零发题回归。"];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 将真实 Magpie 的新测试启动缓冲扩大为 35 秒，避免二十多秒后才发生的选项宿主替换中断第一题。","- 等待期间零发题且可取消；已有请求不重发，账号和模型固定。保留 0.10.1 的显式选模修复。"];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}
