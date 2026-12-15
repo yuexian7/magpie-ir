@@ -71,7 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 真实模型手动选择立即更新勾选、能力、价格与上下文；人工能力覆盖保留。","- 指纹只走独立内置聊天网页，每 2 秒读取进度；任何失败不自动重试，保留原始 HTTP/SSE 错误。","- 不再自动创建工具路由组；路由组模型和设置采用显式保存草稿，筛选可在保存前撤销，匹配成员通过选择器取消。","- 添加模型搜索与“完成”固定在顶部；原生设置按两列排列，推理档位使用多选胶囊。","- 模型库刷新立即显示状态，独立 Node 下载任务不因宿主重启中断。","- 验证：IR 61 个测试文件通过；真实安装刷新下载 547 条，providers.json 不变；DSH 0.3.1 真实设置页双向测试通过。完整真实收费指纹和模型恢复未测。",""];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复模型指纹在聊天列表未列出所选模型时误选默认供应商、导致 X-Magpie-Account 404 的问题。","- 发题前先核对账号和完整模型 ID。聊天列表内的模型使用原聊天入口；其余可用模型由同一后台页面向本机 Magpie 的 `/v1/messages` 显式指定。","- 不移除账号限定、不改路由组、不在失败后换接口或重试。确认框说明调用路径，默认轮数说明与实际的 1 轮 3 题一致。"];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}

@@ -3314,7 +3314,7 @@
   $("#groupPlans").addEventListener("drop",async(e)=>{const c=e.target.closest("[data-plan]");if(!c||!dragPlan||c.dataset.plan===dragPlan)return;e.preventDefault();const from=state.groupPlans.findIndex((p)=>p.id===dragPlan),to=state.groupPlans.findIndex((p)=>p.id===c.dataset.plan);const moved=state.groupPlans.splice(from,1)[0];state.groupPlans.splice(to,0,moved);dragPlan="";await commitPlans();renderGroups();});
 
   // ── 模型指纹 ────────────────────────────────────────
-  // 选一个已启用账号里的已启用模型，默认在后台内置聊天网页发 3 轮、每轮 3 个请求，
+  // 选一个已启用账号里的已启用模型，默认在后台内置聊天网页发 1 轮、每轮 3 个请求，
   // 与参考库比对得出最相似的前 10 个模型；可以指定其中一个作为「实际模型」，
   // 之后插件读能力与价格时按它去比对。历史记录最多保留 100 条。
   const fpState = {
@@ -3430,7 +3430,7 @@
     try {
       ok = await confirmAction({
         title: "开始测试",
-        body: "将在后台内置聊天网页对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + rounds + " 轮、每轮 3 个请求。测试会真的经过 magpie 并消耗额度；请求会固定在这个账号上。前端不会打开聊天页面；失败后不会自动重试。",
+        body: "将在后台内置聊天网页对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + rounds + " 轮、每轮 3 个请求。测试会消耗额度，请求固定在这个账号上，不更换模型。聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。失败后不会自动重试。",
         confirmLabel: "开始测试",
         focus: "cancel",
       });
@@ -3616,7 +3616,7 @@
           '<div class="fp-head-side"><span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
           '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button></div>' +
         '</div>' +
-        '<p class="setting-note">选一个已启用供应商里的模型，在后台内置聊天网页给它发几道选择题，再和参考数据比对。默认 3 轮，每轮 3 个请求；前端不会打开聊天页面。测试会真的经过 magpie 并消耗额度；不测试不会有任何影响。失败后可手动重试，每次都要再次确认额度，不会自动重试。测试前会先向 magpie 核对账号和模型，把请求固定在这个账号上：不换模型、不改路由。如果回来的模型和请求的对不上，测试会立刻停下，不会把别的模型的结果算成你的。</p>' +
+        '<p class="setting-note">在后台内置聊天网页发送数字题，与参考数据比对。默认 1 轮，每轮 3 个请求，会消耗额度。测试前先核对账号和模型；聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。不会切换账号或模型，响应不符立即停止。失败后可手动重试并再次确认额度，不会自动重试。</p>' +
         '<div class="fp-controls">' +
           '<label class="fp-field">供应商<select id="fpProvider">' + providerOptions + '</select></label>' +
           '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +

@@ -19,8 +19,23 @@ const picker=app.slice(app.indexOf('  function openGroupModelPicker('),app.index
 assert.ok(picker.includes('check.addEventListener("change"'));
 assert.equal(picker.slice(picker.indexOf('check.addEventListener'),picker.indexOf('row.append')).includes('closeMenu'),false);
 assert.ok(app.includes('balanceSettingsColumns();'));
-for(const servedModel of [undefined,'other/m']){
- const gw=await fakeGateway({unlisted:true,servedModel});let transport;
- try{transport=await createChatTransport({url:gw.url,model:'p/m',accountPin:'fixture-pin-0'});const answer=await transport.ask({challenge:{prompt:'synthetic number selection',expected_count:310}});assert.equal(answer.ok,false);assert.match(answer.error,/selected model/);assert.equal(gw.seen.chats,1);assert.equal(gw.seen.explicit,0);assert.equal(gw.seen.ordinary,0);assert.equal(gw.seen.models[0],'p/m');assert.equal(gw.seen.pins[0],'fixture-pin-0');}finally{await transport?.close();await gw.close();}
+// p/m is supported by its account but only other/m is offered by the chat picker.
+for(const [options,expected] of [[{},true],[{servedModel:'m'},true],[{servedModel:'other/m'},false],[{chatStatus:404},false]]) {
+  const gw=await fakeGateway({unlisted:true,...options});
+  let transport;
+  try {
+    transport=await createChatTransport({url:gw.url,model:'p/m',accountPin:'p/selected'});
+    const answer=await transport.ask({challenge:{prompt:'synthetic number selection',expected_count:310}});
+    assert.equal(answer.ok,expected,answer.error);
+    if(expected) assert.equal(answer.numbers,310);
+    else if(options.chatStatus) assert.equal(answer.httpStatus,404);
+    else assert.match(answer.error,/selected model/);
+    assert.equal(gw.seen.chats,1);
+    assert.equal(gw.seen.explicit,1);
+    assert.equal(gw.seen.ordinary,0);
+    assert.deepEqual(gw.seen.origins,[gw.url]);
+    assert.deepEqual(gw.seen.models,['p/m']);
+    assert.deepEqual(gw.seen.pins,['p%2Fselected']);
+  } finally { await transport?.close(); await gw.close(); }
 }
-console.log('v0.9.8: newest search, provider ranking, candidate wiring, editable groups, persistent multi-select, balanced settings, unlisted explicit Anthropic transport PASS');
+console.log('v0.9.8: UI fixes, unlisted same-name model uses pinned Messages once, wrong provider and 404 fail closed PASS');

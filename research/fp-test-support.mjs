@@ -28,25 +28,34 @@ export const readAsset=(root,file,fallback='')=>existsSync(join(root,'page',file
 export async function fakeGateway({rows=[{providerId:'p',account:'a',models:[{id:'m'}]}],hold=false,chatStatus=200,servedModel,omitStop=false,chunked=false,unlisted=false}={}){
   const seen={accounts:0,chats:0,ordinary:0,explicit:0,pages:0,aborted:0,pins:[],auth:[],models:[],questions:[],cookies:[],origins:[]};
   const pending=new Set();let held=hold;
+  // chatModel only honours a listed cookie. A different provider can offer
+  // the same short model name; it must not receive the original account pin.
+  const listed=unlisted ? [{id:'other/m'}] : rows.flatMap(r=>r.models.map(m=>({id:r.providerId+'/'+(m.apiId||m.id)})));
   const srv=createServer(async(req,res)=>{
     const url=new URL(req.url,'http://127.0.0.1');
     if(req.method==='GET'&&url.pathname==='/v1/magpie/accounts'){
       seen.accounts++;const data=rows.map((r,i)=>({provider:r.providerId,label:r.account||r.providerId,pin:'fixture-pin-'+i,id:'account-'+i,on:true,models:r.models.map(m=>({id:r.providerId+'/'+(m.apiId||m.id)}))}));
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data}));return;
     }
-    if(req.method==='GET'&&url.pathname==='/deepseek-chat/models'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data:unlisted?[]:rows.flatMap(r=>r.models.map(m=>({id:r.providerId+'/'+(m.apiId||m.id)})))}));return;}
+    if(req.method==='GET'&&url.pathname==='/deepseek-chat/models'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data:listed,default:listed[0]?.id}));return;}
     if(req.method==='GET'&&url.pathname==='/deepseek-chat/'){seen.pages++;res.writeHead(200,{'content-type':'text/html'});res.end('<!doctype html><title>magpie chat</title><script src="page.js"></script><main>offline built-in chat fixture</main>');return;}
     if(req.method==='GET'&&url.pathname==='/deepseek-chat/page.js'){res.writeHead(200,{'content-type':'text/javascript'}).end('/* fixture page script: never automatically sends a message */');return;}
     const dedicated=url.pathname==='/deepseek-chat/anthropic/v1/messages';
     if(req.method!=='POST'||(!dedicated&&url.pathname!=='/v1/chat/completions'&&url.pathname!=='/v1/messages')){res.writeHead(404).end();return;}
     if(url.pathname==='/v1/chat/completions')seen.ordinary++;if(url.pathname==='/v1/messages')seen.explicit++;
     let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);seen.chats++;seen.pins.push(req.headers['x-magpie-account']);seen.auth.push(req.headers.authorization);seen.models.push(body.model);seen.questions.push(body.messages.at(-1)?.content);seen.cookies.push(req.headers.cookie);seen.origins.push(req.headers.origin);
+    const cookie=decodeURIComponent(req.headers.cookie?.match(/(?:^|; *)magpie_chat_model=([^;]+)/)?.[1]||'');
+    const selected=dedicated ? (listed.find(m=>m.id===cookie) || listed[0])?.id : body.model;
+    if(dedicated && selected!==body.model){
+      res.writeHead(404,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'X-Magpie-Account: no account serves this model; its accounts are other'}}));
+      return;
+    }
     const send=()=>{pending.delete(send);if(res.destroyed)return;const values=Array.from({length:310},(_,i)=>String(1+(i*7+12)%355)).join(', ');
       const status=Array.isArray(chatStatus)?(chatStatus[seen.chats-1]??200):chatStatus;
       if(status!==200){res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'fixture failure'}}));return;}
       res.writeHead(200,{'content-type':'text/event-stream'});
       if(url.pathname==='/v1/chat/completions'){res.end('data: '+JSON.stringify({model:body.model,choices:[{delta:{content:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');return;}
-      const events=[{type:'message_start',message:{model:servedModel??(unlisted&&dedicated?"default/wrong":body.model),usage:{input_tokens:10}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'}},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:310}},...(!omitStop?[{type:'message_stop'}]:[])];
+      const events=[{type:'message_start',message:{model:servedModel??selected,usage:{input_tokens:10}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:values+' <script>NO_RAW_UPSTREAM_TEXT</script> sk-offlineSentinel'}},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:310}},...(!omitStop?[{type:'message_stop'}]:[])];
       const stream=events.map(e=>'event: '+e.type+'\r\ndata: '+JSON.stringify(e)+'\r\n\r\n').join('');
       if(chunked){for(let i=0;i<stream.length;i+=17)res.write(stream.slice(i,i+17));res.end();}else res.end(stream);};
     res.on('close',()=>{pending.delete(send);if(!res.writableEnded)seen.aborted++;});

@@ -26,6 +26,7 @@ async function workerCase(options={},extra={}) {
 }
 const success=await workerCase({chunked:true});
 assert.equal(success.job.phase,'done');assert.equal(success.seen.chats,9);assert.equal(success.seen.ordinary,0);assert.equal(success.seen.pages,1);
+assert.equal(success.seen.explicit,0,'listed model must stay on the dedicated chat endpoint');
 assert.equal(success.analyses.length,3);assert.equal(success.analyses.every(a=>a.length===3),true);
 assert.equal(success.record.prediction,'bank-reference');assert.equal(success.record.bankAt,'fixture-v094');assert.equal(success.record.samples.length,9);
 assert.equal(success.seen.pins.every(p=>p==='fixture-pin-0'),true);assert.equal(success.seen.auth.every(a=>a==='Bearer magpie-deepseek-chat'),true);
