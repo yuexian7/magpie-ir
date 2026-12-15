@@ -791,6 +791,11 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-model-option { display:flex; align-items:center; gap:8px; padding:7px 12px; cursor:pointer; }
 .group-model-option:hover { background:var(--hover); }
 .group-model-option span { min-width:0; overflow-wrap:anywhere; }
+.group-provider-section { border-bottom:1px solid var(--line); padding:4px 0; }
+.group-provider-row { display:flex; align-items:center; gap:8px; min-height:38px; padding:4px; flex-wrap:wrap; }
+.group-provider-toggle { flex:1; min-width:100px; text-align:left; color:var(--fg); background:transparent; border:0; font:inherit; font-weight:600; cursor:pointer; padding:6px 0; }
+.group-provider-auto { display:flex; align-items:center; gap:5px; font-size:11px; color:var(--muted); cursor:pointer; }
+.group-provider-section .group-model-option { padding-left:28px; font-size:12px; }
 .group-settings label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
 .group-settings input, .group-settings select, .group-settings textarea { width:100%; min-width:0; box-sizing:border-box; color:var(--fg); background:var(--card); border:1px solid var(--line-2); border-radius:5px; padding:7px; }
 .group-settings textarea { min-height:64px; resize:vertical; }
@@ -814,3 +819,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-picker-head .model-search {flex:1;min-width:0;margin:0;}
 .group-picker-list {overflow:auto;min-height:0;padding:0 8px 8px;}.picker-done {font-size:12px;padding:6px 10px;flex:none;}
 @media(max-width:700px){.native-setting{grid-template-columns:1fr;gap:6px;}.native-settings-panel > summary .dim{display:none;}}
+.classification-row { flex-wrap:wrap; gap:8px; }
+.classification-row .lbl { flex:1 1 130px; }
+.classification-row select { max-width:130px; min-width:56px; }
+.classification-row input[type=number] { width:80px; min-width:64px; }

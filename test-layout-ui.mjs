@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { make } from "./routing-core.mjs";
+import * as IRClassification from "./lib/classification.mjs";
 
 const html = readFileSync("page/index.html", "utf8");
 const app = readFileSync("page/app.js", "utf8");
@@ -138,7 +139,7 @@ const start = app.indexOf("  function computeGroupPreview(");
 const end = app.indexOf("\n  function previewGroupContext(", start);
 assert.ok(start > 0 && end > start);
 const src = app.slice(start, end);
-const factory = new Function("previewModelInfo", "previewRowFor", "previewModelFor", "modelKeyOf", "usablePerUnit", "tokenUnit", "SAMPLE_SOURCES", "DEFAULT_PER_UNIT", "finite", "hasOwn",
+const factory = new Function("previewModelInfo", "previewRowFor", "previewModelFor", "modelKeyOf", "usablePerUnit", "tokenUnit", "SAMPLE_SOURCES", "DEFAULT_PER_UNIT", "finite", "hasOwn", "window",
   src + "\nreturn computeGroupPreview;");
 const computeGroupPreview = factory(
   (entry, group, routingData) => (routingData.modelInfo || {})[entry.placed] || null,
@@ -151,6 +152,7 @@ const computeGroupPreview = factory(
   30000,
   (v) => typeof v === "number" && Number.isFinite(v),
   (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k),
+  { IRClassification },
 );
 
 const now = Date.now();

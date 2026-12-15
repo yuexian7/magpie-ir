@@ -419,6 +419,9 @@
   // magpie.options.set 会整份替换 options 并重启宿主。写入必须串行，
   // 每次真正调用 set 前都重新克隆一份快照，确保排队的保存也写最新草稿。
   const clone = (v) => JSON.parse(JSON.stringify(v));
+  let classificationDraft = null;
+  let classificationSaving = null;
+  const classificationConfig = () => window.IRClassification.normalizeClassification(state.settings?.classification);
   const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores", "callLimits"];
   let saveTimer = 0;
   let saveChain = Promise.resolve();
@@ -477,7 +480,7 @@
       abilityScores: state.abilityScores || {},
       callLimits: state.callLimits || {},
       quotaFlips: state.quotaFlips || {},
-      settings: state.settings || {},
+      settings: classificationSaving ? { ...state.settings, classification: classificationSaving } : state.settings || {},
     });
   }
 
@@ -792,8 +795,8 @@
     // 余额真的是 0 时续航就是 0；模型自己的专属额度不为 0 时按专属额度算，
     // 这条已经在 m.quotaLeft 里（recomputeScope 按适用额度重算过）。
     const per = shownPerUnit(r, m);
-    // 宿主的 totalTokens 按它自己的口径算（固定口径 / 样本 / 后台默认档）；
-    // 页面手选近似值时口径不同，必须用 quota × 页面折算值重算，不能沿用宿主值。
+    // 宿主的 totalTokens 按它自己的算法算（固定算法 / 样本 / 后台默认档）；
+    // 页面手选近似值时算法不同，必须用 quota × 页面折算值重算，不能沿用宿主值。
     const hostBasis = fixedPerUnit(r, m) != null || samplePerUnit(m);
     let tokens = hostBasis && finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
     if (tokens == null && quota != null && quota > 0 && per > 0) tokens = quota * per;
@@ -987,7 +990,7 @@
 
   // 供应商行的「1 额度约耗 Tokens」：
   //   有样本估算数据        → 整格留空（模型行直接报估算值，不需要再选）；
-  //   计费方式/额度单位固定 → 整格留空（口径已定，没有可选的）；
+  //   计费方式/额度单位固定 → 整格留空（算法已定，没有可选的）；
   //   用户选过近似值        → 选择框显示所选数值；
   //   其余                  → 选择框显示「请选择近似值」。
   // 选择框只放在供应商行：模型行按「近似值 × 倍率」折算，不各自再选一次。
@@ -1071,7 +1074,7 @@
   }
 
   // 供应商这排填的是「倍率 1 的每单位 token」。它一填，整排都按 基线 / 倍率
-  // 折算，和宿主 lib/endurance.mjs 的口径一致；宿主算完之前页面也能立刻显示。
+  // 折算，和宿主 lib/endurance.mjs 的算法一致；宿主算完之前页面也能立刻显示。
   function basePerUnit(r) {
     if (!r || rowHasSample(r)) return null;
     const chosen = Number(state.perUnitDefaults[r.key]);
@@ -1120,7 +1123,7 @@
     if (source === "inferred") return "按同行模型的倍率换算，不是实测值，带 * 标识";
     return "根据请求与额度样本实测";
   }
-  // 模型这一格：固定口径 → 样本（含沿用的估算）→ 手选近似值 × 倍率 → 未知。
+  // 模型这一格：固定算法 → 样本（含沿用的估算）→ 手选近似值 × 倍率 → 未知。
   // 选择框不在模型行：供应商行选一次，整排按倍率折算，避免每行各选各的。
   function perCell(r, m) {
     if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
@@ -1260,34 +1263,42 @@
 
   function realModelKey(r,m) { return r.providerId + "||" + (m.apiId || m.id); }
   function realModelChip(r,m) {
-    const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.key+"|"+m.id];
+    const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.providerId+"||"+m.id] || state.actualModels[r.key+"|"+m.id];
     const entries=state.data?.modelLibraryEntries || [];
     const real = entries.find(x=>x.id===manual?.id) || m.realModel;
-    const automatic = entries.find(x=>x.id===m.realModelCandidates?.[0]);
-    const shownName = manual ? (real?.name || manual.name) : (m.name || m.apiId || m.id);
-    const shownId = manual ? (real?.id || manual.id) : (m.apiId || m.id);
+    const automatic = entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]));
+    const shownName = real?.name || manual?.name || m.name || m.apiId || m.id;
+    const shownId = real?.id || manual?.id || m.apiId || m.id;
     const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
     return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
     const entries=state.data?.modelLibraryEntries||[];
     for(const r of state.data?.rows||[])for(const m of r.models||[]) {
-      const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.key+"|"+m.id];
-      const entry=entries.find(x=>x.id===(manual?.id||m.realModelCandidates?.[0]));
-      if(!entry)continue;
-      m.actual=manual||null;m.realModel=entry;m.libraryId=entry.id;
+      const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.providerId+"||"+m.id]||state.actualModels[r.key+"|"+m.id];
+      const automatic=entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]))||null;
+      const entry=(manual?.id?entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id):null)||automatic;
+      m.actual=manual||null;m.realModel=entry;m.libraryId=entry?.id||null;
+      // Mirror modelMetrics: automatic matching keeps provider cost priority; manual comparison uses library prices.
+      const providerCost=manual?.id?null:m.cost;
+      const providerRead=finite(providerCost?.cache?.read)&&providerCost.cache.read>0?providerCost.cache.read:null;
+      const libraryRead=finite(entry?.prices?.usd?.cacheRead)&&entry.prices.usd.cacheRead>0?entry.prices.usd.cacheRead:null;
+      const free=m.type==="free"||m.free===true;
+      m.price=free?0:providerRead??libraryRead;
+      m.inputPrice=free?0:(finite(providerCost?.input)?providerCost.input:finite(entry?.prices?.usd?.input)?entry.prices.usd.input:null);
+      m.outputPrice=free?0:(finite(providerCost?.output)?providerCost.output:finite(entry?.prices?.usd?.output)?entry.prices.usd.output:null);
+      if(!entry){const ability=state.abilityScores[modelKeyOf(r,m)]||state.abilityScores[callLimitKeyOf(r,m)];m.libraryAbility=null;m.intelligence=ability&&finite(Number(ability.value))?Number(ability.value):null;m.abilitySource=ability?"manual":"";m.context=m.providerContext??null;m.releaseDate="";m.releasedAt=null;continue;}
       m.libraryAbility=finite(entry.abilityIndex)?entry.abilityIndex:null;
       const ability=state.abilityScores[modelKeyOf(r,m)]||state.abilityScores[callLimitKeyOf(r,m)];
       m.intelligence=ability&&finite(Number(ability.value))?Number(ability.value):m.libraryAbility;
       m.abilitySource=ability?"manual":"library";
-      m.price=m.type==="free"?0:(finite(entry.prices?.usd?.cacheRead)&&entry.prices.usd.cacheRead>0?entry.prices.usd.cacheRead:null);
-      m.context=entry.context??m.context;m.releaseDate=entry.releaseDate||"";m.releasedAt=Date.parse(entry.releaseDate||"")||null;
+      m.context=manual?entry.context??m.providerContext:m.providerContext??entry.context;m.releaseDate=entry.releaseDate||"";m.releasedAt=Date.parse(entry.releaseDate||"")||null;
     }
   }
   function chooseRealModel(r,m,entry) {
     const key=realModelKey(r,m);
     state.actualModels=asMap(state.actualModels);
-    delete state.actualModels[r.key+"|"+m.id]; state.dirtyKeys.actualModels.add(r.key+"|"+m.id);
+    for(const legacy of [r.key+"|"+m.id,r.providerId+"||"+m.id]){delete state.actualModels[legacy];state.dirtyKeys.actualModels.add(legacy);}
     if(entry) state.actualModels[key]={id:entry.id,name:entry.name,at:Date.now()}; else delete state.actualModels[key];
     state.dirtyKeys.actualModels.add(key); applyRealModelFeedback(); renderEndurance(); renderGroups(); if(previewState.scheme)renderRoutePreviewBody(); touchConfig();
   }
@@ -1812,7 +1823,7 @@
   });
 
   // 账号级近似换算率：UI 立即派生 default/rate，不等宿主刷新。
-  // 优先级：固定口径（paid / token 单位）＞ 样本 ＞ 手选近似值。
+  // 优先级：固定算法（paid / token 单位）＞ 样本 ＞ 手选近似值。
   function applyManualPerUnit(r, baseline) {
     if (!finite(baseline) || baseline <= 0) return;
     for (const m of r.models || []) {
@@ -1918,7 +1929,7 @@
     try {
       const host = await readJobsSnapshot();
       delete host.probe;
-      try{await inject("library-progress.js?_="+Date.now(),"ir-library-progress");const job=window.__IR_LIBRARY_PROGRESS__;if(job?.token===state.options.irLibraryRefreshAt)host.library=job;}catch{}
+      try{await inject("library-progress.js?_="+Date.now(),"ir-library-progress");const job=window.__IR_LIBRARY_PROGRESS__;if(job?.token===state.options.irLibraryRefreshAt || job?.automatic&&!(pendingJobs.has("library")))host.library=job;}catch{}
       const merged = { ...host };
       // 常驻 Node 的静态进度脚本只读取当前 token；缺文件不抹掉已显示的进度。
       const fpToken = Number(state.options.irFingerprint?.token || state.jobs?.fingerprint?.token || 0);
@@ -2009,7 +2020,7 @@
     const g = j.groups;
     if (g && (g.phase === "done" || g.phase === "error")) add("g" + g.token);
     const l = j.library;
-    if (l && (l.phase === "done" || l.phase === "error")) add("l" + (l.fetchedAt || l.count || l.phase));
+    if (l && ["done","ready","error"].includes(l.phase)) add("l" + (l.fetchedAt || l.count || l.phase));
     const ge = j.groupsEdit;
     if (ge && (ge.phase === "done" || ge.phase === "error")) add("ge" + (ge.token || 0) + (ge.phase || ""));
     const f = j.fingerprint;
@@ -2079,7 +2090,9 @@
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
       const l = state.jobs?.library, lt = "l" + (l?.fetchedAt || l?.count || l?.phase);
       if (l && ["done","ready"].includes(l.phase) && !seenNotice(lt)) {
-        toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型）" : ""));
+        toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型，" + libraryCountChange(l) + "）" : ""));
+        await pullData();
+        if(state.tab==="settings")renderSettings();
       }
       if (l && l.phase === "error" && !seenNotice(lt)) {
         toast("模型库更新失败：" + (l.error || "未知错误"), "bad");
@@ -2087,7 +2100,7 @@
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
-        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupFilterDrafts.delete(id);groupNativeRemoved.delete(id);}
+        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupNativeRemoved.delete(id);}
         await pullData();
         state.batchEdit = {};
         state.groupSelected = new Set();
@@ -2457,6 +2470,7 @@
   // 不读写 DOM，不调用宿主，也不修改任何输入。
   function computeGroupPreview(group, scheme) {
     const routingData = group.routingData || {};
+    const classification = group.classification || routingData.classification;
     const rows = Array.isArray(group.rows) ? group.rows : [];
     const overrides = group.overrides || {};
     const nowMs = finite(group.nowMs) ? group.nowMs : Date.now();
@@ -2474,7 +2488,7 @@
         let perSource = model.perUnitSource || info.perUnitSource || "none";
         let perUnitMix = model.perUnitMix ?? perUnit;
         let perUnitFrom = info.perUnitFrom || model.perUnitFrom || null;
-        // 与额度页同一口径：这一行只要有任何样本估算数据，就不再采用手选
+        // 与额度页同一算法：这一行只要有任何样本估算数据，就不再采用手选
         // 近似值或默认近似值；样本这次没读到，才回到近似值。
         const rowSample = !!(row && Array.isArray(row.models) && row.models.some((x) => usablePerUnit(x) && SAMPLE_SOURCES.includes(x.perUnitSource)));
         const fixed = type === "paid" || tokenUnit(row) ? 1 : null;
@@ -2535,6 +2549,8 @@
           left: totalTokens,
           context: model.context ?? info.context,
           price: model.price,
+          inputPrice: model.inputPrice ?? info.inputPrice,
+          outputPrice: model.outputPrice ?? info.outputPrice,
           intelligence: model.intelligence,
           ttft: model.ttft ?? info.ttft,
           tps: model.tps ?? info.tps,
@@ -2572,18 +2588,10 @@
       return span > 0 && info.expireAt - nowMs <= span;
     };
     const priceTierOf = (info) => {
-      if (!info) return null;
-      if (info.type === "free") return "cheap";
-      if (!finite(info.price)) return null;
-      if (info.price >= 0.2) return "pricey";
-      if (info.price <= 0.03) return "cheap";
-      return "mid";
+      return window.IRClassification.priceTier(info, classification);
     };
     const abilityTierOf = (info) => {
-      if (!info || !finite(info.intelligence)) return null;
-      if (info.intelligence >= 80) return "strong";
-      if (info.intelligence < 70) return "weak";
-      return "mid";
+      return window.IRClassification.abilityTier(info, classification);
     };
     const MODEL_FILTER_TIER = {
       Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
@@ -2733,6 +2741,7 @@
     return {
       ...group,
       routingData: state.data?.routingData || {},
+      classification: classificationConfig(),
       rows: state.data?.rows || [],
       overrides: {
         typeOverrides: state.typeOverrides,
@@ -3006,7 +3015,7 @@
     return v;
   }
 
-  const groupModelDrafts = new Map(), groupSettingDrafts = new Map();
+  const groupModelDrafts = new Map(), groupSettingDrafts = new Map(), groupProviderDrafts = new Map();
   const GROUP_LIST_KEYS = new Set(["members","placed","match","levels","off","fast","ultra","classifierMore"]);
   const GROUP_JSON_KEYS = new Set(["rules","weights","effortMaps"]);
   const GROUP_NUMBER_KEYS = new Set(["context","firstToken","patience","compact"]);
@@ -3033,7 +3042,7 @@
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=state.data?.groupModelSelections?.[id]||[];
-    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)))||(groupNativeRemoved.get(id)||[]).length>0;
+    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)))||(groupNativeRemoved.get(id)||[]).length>0;
   }
   function renderExistingGroups(box) {
     const groups=(state.data?.currentGroups||[]).filter(g=>!g.hidden);
@@ -3068,20 +3077,34 @@
     return [...buckets.values()].sort((a,b)=>best(b)-best(a)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>({...g,models:g.models.sort(newestModelFirst)}));
   }
   function updateGroupSave(id) {const g=state.data?.currentGroups?.find(g=>String(g.id)===id);const button=document.querySelector('[data-group-model-save="'+CSS.escape(id)+'"]');if(button&&g)button.hidden=!groupChanged(g);}
+  function groupSelectProvider(picked,providerModels,on) {const next=new Set(picked);for(const m of providerModels){if(on)next.add(m.id);else next.delete(m.id);}return next;}
+  function groupProviderToggle(subscriptions,provider,enabled,providerModels) {return {...subscriptions,[provider]:{enabled,known:providerModels.map(m=>m.id)}};}
   function openGroupModelPicker(anchor,id) {
     openMenu(anchor,[]);const menu=$("#menu");menu.classList.add("group-model-picker");
     const input=document.createElement("input"),list=document.createElement("div"),head=document.createElement("div"),done=document.createElement("button");
     head.className="group-picker-head";list.className="group-picker-list";input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
-    const picked=new Set(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]);
+    const picked=new Set(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]),expanded=new Set();
+    let subscriptions=JSON.parse(JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}));
+    const allEntries=state.data?.modelLibraryEntries||[];
+    const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
     const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=groupPickerModels(state.data?.modelLibraryEntries||[],q);
-      for(const m of state.data?.modelLibraryEntries||[])if(picked.has(m.id)&&!entries.some(x=>x.id===m.id))entries.push(m);
-      for(const g of groupProviderBuckets(entries)){const heading=document.createElement("div");heading.className="model-provider-heading";heading.textContent=g.name.toUpperCase();list.append(heading);
-        for(const m of g.models){const row=document.createElement("label"),check=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";check.type="checkbox";check.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;check.addEventListener("change",()=>{if(check.checked)picked.add(m.id);else picked.delete(m.id);groupModelDrafts.set(id,[...picked]);updateGroupSave(id);});row.append(check,label);list.append(row);}
+      for(const m of state.data?.modelLibraryEntries||[])if((picked.has(m.id)||!q&&subscriptions[m.providerId||m.providerName||"unknown"]?.enabled)&&!entries.some(x=>x.id===m.id))entries.push(m);
+      for(const g of groupProviderBuckets(entries)){
+        const section=document.createElement("section"),heading=document.createElement("div"),check=document.createElement("input"),toggle=document.createElement("button"),autoLabel=document.createElement("label"),auto=document.createElement("input");
+        section.className="group-provider-section";heading.className="group-provider-row";
+        const providerModels=allEntries.filter(m=>(m.providerId||m.providerName||"unknown")===g.id),count=providerModels.filter(m=>picked.has(m.id)).length;
+        check.type="checkbox";check.checked=count===providerModels.length&&count>0;check.indeterminate=count>0&&count<providerModels.length;check.setAttribute("aria-label","全选或取消 "+g.name+" 的所有模型");
+        check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);remember();draw();});
+        toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw();});
+        auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModels);remember();draw();});
+        autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
+        if(expanded.has(g.id)||q)for(const m of g.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);section.append(row);}
+        list.append(section);
       }if(!list.children.length)list.textContent=q?"没有匹配的模型":"没有近 4 个月发布的模型；输入关键词可搜索全部模型";positionMenu(anchor,menu);
     };done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,done);menu.append(head,list);draw();input.focus();
   }
-  async function saveGroupPatch(id,patch,selections,filters) {
-    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(selections?{selections}:{}),...(filters?{filters}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+  async function saveGroupPatch(id,patch,selections,filters,providers) {
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
     if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("保存失败，请重试","bad");return false;}pollJobs();return true;
   }
   $("#groupPlans").addEventListener("input",e=>{
@@ -3098,7 +3121,7 @@
     const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
     if(save){const id=save.dataset.groupModelSave,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const v=groupDraftView(g),patch={...groupSettingDrafts.get(id)};delete patch.sinkMode;
       const owned=new Set(state.data?.groupModelOwnership?.[id]||[]);patch.members=(g.members||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));patch.placed=(g.placed||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));
-      const selections={...(state.data?.groupModelSelections||{}),[id]:v.selected};const filters={...(state.data?.groupModelFilters||{}),[id]:v.filters};await saveGroupPatch(id,patch,selections,filters);
+      const selections={...(state.data?.groupModelSelections||{}),[id]:v.selected};const filters={...(state.data?.groupModelFilters||{}),[id]:v.filters};const providers={[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}};await saveGroupPatch(id,patch,selections,filters,providers);
     }
   });
   function renderGroups() {
@@ -3585,7 +3608,8 @@
     const recovering = running && !fpState.cancelling && quietMs > 15000;
     const progressText = () => {
       if (fpState.cancelling) return "正在取消，已发出的请求会尽快中断…";
-      if (job.stage === "start") return "正在后台启动聊天测试…";
+      if (job.stage === "start") return "正在等待插件后台稳定后启动测试；尚未发题，可取消…";
+      if (job.stage === "chat") return job.detail || "正在创建隔离后台聊天；尚未发送题目…";
       if (job.stage === "preflight") return "正在向 magpie 核对账号和模型…";
       if (job.stage === "bank") return (job.bankCached || fpBankLabel())
         ? "正在读取本地参考数据；普通测试不会联网更新。"
@@ -3899,17 +3923,52 @@
       items + '<p class="setting-note">每项下面最多列出最近 10 条观察记录，由程序从归档等来源写入插件日志。调用限制按当前配置匹配历史请求，不代表当时配置、实际尝试顺序或已执行置后；旧版记录也不作为执行证据。</p></div></section>';
   }
 
+  function classificationSettingsHtml() {
+    const c = classificationDraft || classificationConfig();
+    const dirty = !sameValue(c, classificationConfig());
+    const row = (key, title, high, price) => {
+      const equal = c[key + "Equal"] === true;
+      const source = c[key + "Source"];
+      const select = price ? '<select data-classification="' + key + 'Source" aria-label="' + title + '价格来源">' + [["cacheRead", "缓存读取价"], ["input", "输入价"], ["output", "输出价"]].map(([v, t]) => '<option value="' + v + '"' + (source === v ? " selected" : "") + ">" + t + "</option>").join("") + "</select>" : "";
+      return '<div class="set-row classification-row"><div class="lbl"><b>' + title + "</b><span>" + (price ? "美元 / 百万 token" : "模型能力评分 · 0–100") + "</span></div>" + select +
+        '<select data-classification="' + key + 'Equal" aria-label="' + title + '边界是否含等号"><option value="false"' + (!equal ? " selected" : "") + ">" + (high ? "&gt;" : "&lt;") + '</option><option value="true"' + (equal ? " selected" : "") + ">" + (high ? "≥" : "≤") + "</option></select>" +
+        '<input type="number" data-classification="' + key + '" value="' + esc(c[key]) + '" min="0"' + (price ? ' step="any"' : ' max="100" step="any"') + ' aria-label="' + title + '分界值"></div>';
+    };
+    return '<section class="set-group classification-group"><div class="set-group-head"><h2>模型分类分界</h2><button class="btn primary" type="button" data-classification-save' + (dirty || classificationSaving ? "" : " hidden") + (classificationSaving ? " disabled" : "") + ">" + (classificationSaving ? "保存中…" : "保存") + "</button></div>" +
+      '<div class="set-group-body">' + row("strong", "强能力", true, false) + row("weak", "弱能力", false, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
+      '<p class="setting-note" id="classificationSummary">' + (dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。") + "</p>" +
+      '<p class="setting-note">强、弱之间为中能力；贵、便宜之外为中价格。贵与便宜可分别选价格来源；两边同时命中时归为贵。缺少所选价格或能力的模型归为未知，免费模型始终归为便宜。默认强 ≥80、弱 &lt;70；贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
+  }
+  function classificationInput(e) {
+    const el = e.target.closest("[data-classification]");
+    if (!el || classificationSaving) return;
+    const key = el.dataset.classification;
+    const value = key.endsWith("Equal") ? el.value === "true" : key.endsWith("Source") ? el.value : el.value === "" ? null : Number(el.value);
+    classificationDraft = { ...(classificationDraft || classificationConfig()), [key]: value };
+    const dirty = !sameValue(classificationDraft, classificationConfig());
+    const btn = $("[data-classification-save]"); if (btn) btn.hidden = !dirty;
+    const label = $("#classificationSummary"); if (label) label.textContent = dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。";
+  }
+
   function balanceSettingsColumns() {
     const root=$("#settings"),cols=Array.from(root.querySelectorAll(".settings-col"));if(cols.length!==2)return;
     const cards=cols.flatMap(col=>Array.from(col.children)),heights=cards.map(card=>card.getBoundingClientRect().height+16);
     let left=0,right=0;cards.forEach((card,i)=>{const side=left<=right?0:1;cols[side].append(card);if(side===0)left+=heights[i];else right+=heights[i];});
+  }
+  function libraryCountChange(meta) {
+    const delta=meta.countDelta;
+    return !finite(delta)?"首次获取":delta===0?"与上次一致":delta>0?"比上次增加 "+delta+" 个":"比上次减少 "+Math.abs(delta)+" 个";
+  }
+  function libraryDisplayMeta(data, job) {
+    const newer=["ready","done"].includes(job?.phase)&&(job.fetchedAt||0)>(data?.fetchedAt||0);
+    return newer?{...data,...job,dataDate:job.dataDate??data?.dataDate,updatedAt:job.updatedAtSource??data?.updatedAt}:data||{};
   }
   function renderSettings(focusKey) {
     // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
     // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
     const pageEl = $("#page-settings");
     const scrollTop = pageEl ? pageEl.scrollTop : 0;
-    const d=state.data,st=state.settings||{},cn=cnUnits(),lib=d?.modelLibrary||{},job=state.jobs?.library||{};
+    const d=state.data,st=state.settings||{},cn=cnUnits(),job=state.jobs?.library||{},lib=libraryDisplayMeta(d?.modelLibrary,job);
     // 上下文压缩模型：同一个模型多账号只列一次；按速度从快到慢排。
     const compressOn = state.settings.compressOn === true;
     const compressBusy = state.jobs?.compress?.phase === "running";
@@ -3955,7 +4014,7 @@
     if(job.phase==="downloading")progress="已接收 "+Math.round((job.receivedBytes||0)/1024)+" KB"+(job.totalBytes?" / "+Math.round(job.totalBytes/1024)+" KB":"");
     else if(job.phase==="parsing")progress="正在解析";
     else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");
-    else if(lib.count||job.count)progress=(lib.count||job.count)+" 个模型";
+    else if(lib.count!=null)progress=lib.count+" 个模型 · "+libraryCountChange(lib);
     const busy=job.phase==="downloading"||job.phase==="parsing";
     const pct=job.phase==="downloading"&&job.totalBytes>0?Math.min(100,Math.round((job.receivedBytes||0)/job.totalBytes*100)):(job.phase==="parsing"?100:null);
     const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";
@@ -3972,7 +4031,7 @@
       '<div class="settings-col settings-col-left">' +
 groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
       '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></div>"+
-      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
+      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>模型数量</span><b>'+esc(lib.count!=null?lib.count+' 个 · '+libraryCountChange(lib):'尚未获取')+'</b><span>数据截止</span><b>'+esc(lib.dataDate||lib.updatedAt||'暂无数据日期')+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
       '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
       '<p class="setting-note"><b>能力评分</b>：可用量页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当参照；之后每次刷新模型库，按 新参照分 ÷ 旧参照分 × 原值（四舍五入、夹在 0–100）同步，并重新挑参照。例：A=60，参照 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
 '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
@@ -3986,6 +4045,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       '<div class="set-group-body"><p class="setting-note">发送前把采样异常的 JPEG 重新编码为标准 4:2:0，兼容拒绝非标准采样的接口；其它图片格式不改。</p>'+
       '<p class="setting-note">两个开关各管各的：标准化只修 JPEG 编码，重复处理只删重复的图片。重复判定按标准化后的真实字节计算，所以同一张坏图修好后仍会被正确去重。识图模型与结果缓存由 magpie 负责，插件不更换识图模型。</p></div></div></section>' +
       routeScopeHtml() +
+      classificationSettingsHtml() +
       '</div><div class="settings-col settings-col-right">' +
       '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-group-body" id="bridgeInfo">'+bridgeStatusMarkup()+'</div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
       '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
@@ -4014,6 +4074,26 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     }
   }
   $("#settings").addEventListener("click",async(e)=>{
+    if(e.target.closest("[data-classification-save]")){
+      if (classificationSaving) return;
+      const next = { ...(classificationDraft || classificationConfig()) };
+      const error = window.IRClassification.validateClassification(next);
+      if (error) { toast(error, "bad"); return; }
+      classificationSaving = next;
+      state.irConfigChangedAt = Math.max(Date.now(), (Number(state.irConfigChangedAt) || 0) + 1);
+      markEdited();
+      renderSettings();
+      const saved = await flushSave(false);
+      if (saved) {
+        state.settings = { ...state.settings, classification: next };
+        if (sameValue(classificationDraft, next)) classificationDraft = null;
+        toast("分类分界已保存并生效", "good");
+        renderRules();
+      }
+      classificationSaving = null;
+      renderSettings();
+      return;
+    }
     if(e.target.closest("[data-bridge-test]")){
       const token=Date.now();
       state.options={...state.options,irBridgeTestAt:token};
@@ -4106,6 +4186,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
   });
   $("#settings").addEventListener("change",(e)=>{
+    if (e.target.closest("[data-classification]")) { classificationInput(e); return; }
     const pick=e.target.closest("[data-compress]");
     if(pick){
       // 只改本地草稿和计数：这里不重画设置页（否则长列表会被拉回顶部），
@@ -4123,6 +4204,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     state.settings={...state.settings,[k]:v};touchConfig();
   });
   // 生效范围是下拉框，用 change 而不是 click：键盘选择也要能保存。
+  $("#settings").addEventListener("input", classificationInput);
   $("#settings").addEventListener("change",(e)=>{
     const sel=e.target.closest("[data-routescope]");
     if(!sel)return;

@@ -34,7 +34,7 @@ writeFileSync(join(CFG, "usage.jsonl"), [
   JSON.stringify({ provider: "p1", providerAccount: "a1", served: "m1", t: nowIso(), status: 504, err: "timeout" }),
 ].join("\n") + "\n");
 const PLUGINS = join(CFG, "plugins.json");
-writeFileSync(PLUGINS, JSON.stringify({ plugins: [{ spec: WORK, options: { irRefreshAt: 1, schemes: [] } }] }));
+writeFileSync(PLUGINS, JSON.stringify({ plugins: [{ spec: WORK, options: { irRefreshAt: 1, schemes: [], disableModelLibrary: true } }] }));
 
 const DATA = join(WORK, "page", "data.js");
 const VERSION = join(WORK, "page", "data-version.js");

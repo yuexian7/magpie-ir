@@ -1,5 +1,6 @@
 // magpie 中间件策略核心。moejs 只支持保守 ES6：不使用展开、可选链、Map/Set。
 // DATA 由 host.js 生成；本文件不做 IO，单次决策只遍历当前候选模型。
+import { priceTier as classifyPrice, abilityTier as classifyAbility } from "./lib/classification.mjs";
 var HOUR = 3600000;
 var DAY = 86400000;
 
@@ -163,25 +164,14 @@ export function make(DATA) {
     return stripKey(seat && seat.key);
   }
   // 规则 2「模型筛选」：按价格档 / 能力档剔除或只留。
-  // 价格取缓存读取价（美元）：≥0.2 贵，≤0.03 便宜，其余中等。
-  // 能力取模型库能力指数：≥80 强，<70 弱，其余中等。两条方向都必须
+  // 采用设置中已保存的分类分界；默认缓存读取价 ≥0.2 贵、≤0.03 便宜，
+  // 能力 ≥80 强、<70 弱。两条方向都必须
   // 过滤缺数据的模型；未知价格/能力不能被当成“反正不属于这一档”。
   function priceTier(x) {
-    if (!x) return null;
-    if (x.type === "free") return "cheap";
-    var p = x.price;
-    if (!finite(p)) return null;
-    if (p >= 0.2) return "pricey";
-    if (p <= 0.03) return "cheap";
-    return "mid";
+    return classifyPrice(x, DATA && DATA.classification);
   }
   function abilityTier(x) {
-    if (!x) return null;
-    var a = x.intelligence;
-    if (!finite(a)) return null;
-    if (a >= 80) return "strong";
-    if (a < 70) return "weak";
-    return "mid";
+    return classifyAbility(x, DATA && DATA.classification);
   }
   var MODEL_FILTER_TIER = {
     Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],

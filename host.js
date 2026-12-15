@@ -29,12 +29,14 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
 import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/schemes.mjs";
+import { normalizeClassification } from "./lib/classification.mjs";
+import { enrichClassificationRows } from "./lib/classification-models.mjs";
 import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger, readOps } from "./lib/log.mjs";
 import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURES } from "./lib/activity-scan.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
-import { addSelectedModels, chatToolGroups, reconcileSelectedModels } from "./lib/group-models.mjs";
+import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections } from "./lib/group-models.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -64,7 +66,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.10.3";
+const VERSION = "0.11.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -467,6 +469,8 @@ function seatInfo(m) {
     perUnit: positive(m.perUnit),
     context: m.context,
     price: m.price,
+    inputPrice: m.inputPrice,
+    outputPrice: m.outputPrice,
     intelligence: m.intelligence,
     releasedAt: m.releasedAt ?? null,
     account: m.account,
@@ -695,6 +699,10 @@ async function bootFresh(options, knownState) {
   if (st.pluginVersion !== VERSION) return false;               // 升级后强制重建旧产物
   if (st.lastKey !== routingKey(options)) return false;          // 路由配置变了
   if (st.lastConfigKey !== routingKey(options)) return false;    // 配置尚未完整刷新过
+  if (!options?.disableModelLibrary) {
+    const meta = await readModelLibraryMeta(MODEL_LIBRARY);
+    if (!meta || !st.libraryMeta || meta.size !== st.libraryMeta.size || meta.mtimeMs !== st.libraryMeta.mtimeMs) return false;
+  }
   // 额度是路由判断的输入：quota 文件更新过就必须重算，不能等 15 分钟。
   const sig = await quotaSigOf(options?.configDir || "");
   if (!sig || sig !== st.quotaSig) return false;
@@ -790,6 +798,7 @@ async function refresh(options, reason, readOpts = {}) {
   const quota = (await readJSONFile(join(cfg, "quotas.json"))) || {};
   const quotaHistory = (await readJSONFile(join(cfg, "quota-history.json"))) || {};
   const creditsDaily = (await readJSONFile(join(cfg, "credits-daily.json"))) || {};
+  const modelLibraryMeta = await readModelLibraryMeta(MODEL_LIBRARY);
   const modelLibrary = await readModelLibrary(MODEL_LIBRARY);
   // 供应商没给模型倍率时，先按模型库缓存读取价格补一个可比倍率，
   // 让「模型倍率」列始终有数据；这必须在 collect 之前完成。
@@ -884,28 +893,8 @@ async function refresh(options, reason, readOpts = {}) {
     m.ttft = ttftOf(r.providerId, m.id) ?? ttftOf(r.providerId, m.apiId);
     m.tps = tpsOf(r.providerId, m.id) ?? tpsOf(r.providerId, m.apiId);
     m.account = r.account;
-    // 指纹按供应商测试，结论写的是 provider||model：所有账号共用这一条。
-    const rep = actualModels[r.providerId + "||" + (m.apiId || m.id)] || actualModels[r.providerId + "||" + m.id] || actualModels[r.key + "|" + m.id] || null;
-    m.actual = rep && rep.id ? { id: String(rep.id), name: String(rep.name || rep.id), at: num(rep.at) || 0 } : null;
-    const probe = m.actual ? { ...m, id: m.actual.id, apiId: m.actual.id, name: m.actual.name } : m;
-    const matched = resolveRealModel(m, modelLibrary, m.actual);
-    m.realModel = matched.model;
-    m.realModelCandidates = matched.candidates;
-    const lib = matched.model;
-    const metrics = modelMetrics(m.actual ? {free:m.free,context:lib?.context} : probe, lib);
-    // 页面按 m.id 保存人工值；宿主查找时先按 apiId 再按 id，两者都命中即一致。
-    const manualAbility = scoreOf(r.providerId, m.apiId, abilityScores) != null
-      ? scoreOf(r.providerId, m.apiId, abilityScores)
-      : scoreOf(r.providerId, m.id, abilityScores);
-    m.price = m.type === "free" ? 0 : metrics.price;
-    m.libraryAbility = metrics.intelligence;
-    m.intelligence = manualAbility != null ? manualAbility : metrics.intelligence;
-    m.abilitySource = manualAbility != null ? "manual" : metrics.intelligence != null ? "library" : "";
-    m.context = metrics.context;
-    m.libraryId = metrics.libraryId;
-    m.releaseDate = metrics.releaseDate;
-    m.releasedAt = metrics.releasedAt;
   }
+  enrichClassificationRows(data.rows, stored, modelLibrary, abilityScores);
   const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // 当前配置匹配到的仅聊天成员；不是请求级置后的执行证据。
   // 策略与请求钩子不共享实例；配套网关消费请求钩子提示，原版网关不消费。
@@ -937,7 +926,7 @@ async function refresh(options, reason, readOpts = {}) {
   const groupPlans = normalizeGroupPlans(stored.groupPlans).map((p) => ({
     ...p,
     modified: externallyModified(p, visibleGroups, st.groupSnapshots?.[p.id] || []),
-    groups: previewGroupPlan(p, { rows: data.rows, currentGroups: visibleGroups, library: modelLibrary }).map((g) => ({ id: g.id, name: g.name, count: (g.placed || []).length, existing: g.existing === true })),
+    groups: previewGroupPlan(p, { rows: data.rows, currentGroups: visibleGroups, library: modelLibrary, classification: stored.settings?.classification }).map((g) => ({ id: g.id, name: g.name, count: (g.placed || []).length, existing: g.existing === true })),
   }));
 
   // 路由组的池子与「预览路由顺序」都要用，先算好，payload 和 routing.mjs 共用同一份。
@@ -997,6 +986,7 @@ async function refresh(options, reason, readOpts = {}) {
       windowMs: 300000,
     }, chatOnly);
     routingData.chatToolTargets=toolView.targets;
+    routingData.classification = normalizeClassification(stored.settings?.classification);
   } catch (err) {
     log.error("routing data failed", { msg: err?.message });
   }
@@ -1060,8 +1050,9 @@ async function refresh(options, reason, readOpts = {}) {
     groupModelSelections: st.groupModelSelections || {},
     groupModelOwnership: st.groupModelOwnership || {},
     groupModelFilters: st.groupModelFilters || {},
+    groupModelProviders: st.groupModelProviders || {},
     modelLibraryEntries: modelLibrary?.models || [],
-    modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
+    modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, previousCount: modelLibrary.previousCount ?? null, countDelta: modelLibrary.countDelta ?? null, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
     // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
     // 都从上面的 routingData.modelInfo 读取 magpie 已计算的平均首字延迟。
     rows: data.rows.map((r) => ({
@@ -1112,7 +1103,7 @@ async function refresh(options, reason, readOpts = {}) {
       st.lastKey = key;
       st.lastConfigKey = key;
       st.pluginVersion = VERSION;
-      await mutateState((s) => { s.lastKey = key; s.lastConfigKey = key; s.pluginVersion = VERSION; });
+      await mutateState((s) => { s.lastKey = key; s.lastConfigKey = key; s.pluginVersion = VERSION; s.libraryMeta = modelLibraryMeta; });
     }
   } catch (err) { log.warn("state write failed", { msg: err?.message }); }
 
@@ -1268,18 +1259,40 @@ function updateJob(kind, patch, epoch = null) {
 let libraryBusy = false;
 async function manageModelLibrary(options, force, run) {
   if(options.disableModelLibrary)return;
-  const token=num(options.irLibraryRefreshAt)||0,st=await loadState();
+  const requested=num(options.irLibraryRefreshAt)||0,st=await loadState(),now=Date.now();
   const job=await readJSONFile(join(DIR,".ir-library-job.json"));
-  if(job&&job.token===token){await updateJob("library",job);if(["ready","error"].includes(job.phase)){await mutateState(s=>{s.lastLibraryToken=token;});if(job.phase==="ready"&&st.lastLibraryApplied!==token){await mutateState(s=>{s.lastLibraryApplied=token;});await run("manual",{forceSave:true});}return;}}
-  if(job&&job.token===token&&["downloading","parsing"].includes(job.phase)){if(Date.now()-(job.updatedAt||0)<90000)return;await updateJob("library",{...job,phase:"error",error:"下载进程中断或超时；旧缓存保留，请手动重试"});return;}
-  if(!force||!token||token<=(st.lastLibraryToken||0)||libraryBusy)return;
+  let newManual=force&&requested>(st.lastLibraryToken||0);
+  const current=job&&(job.token===requested || job.automatic&&!newManual);
+  if(job&&["downloading","parsing"].includes(job.phase)){
+    if(now-(job.updatedAt||0)<90000){await updateJob("library",job);return;}
+    const terminal={...job,phase:"error",updatedAt:now,error:"下载进程中断或超时；旧缓存保留，请手动重试"};
+    // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
+    await writeAtomic(join(DIR,".ir-library-job.json"),JSON.stringify(terminal));
+    await updateJob("library",terminal);
+    await mutateState(s=>{s.lastLibraryAttemptAt=now;});return;
+  }
+  if(current&&["ready","error"].includes(job.phase)){
+    if(job.phase==="ready"&&st.lastLibraryApplied!==job.token){
+      const result=await run("manual",{forceSave:true});
+      const applied=await loadState(),meta=await readModelLibraryMeta(MODEL_LIBRARY);
+      if(!result||!meta||applied.libraryMeta?.mtimeMs!==meta.mtimeMs||applied.libraryMeta?.size!==meta.size)return;
+      await mutateState(s=>{s.lastLibraryApplied=job.token;});
+    }
+    await updateJob("library",job);
+    if(!job.automatic){await mutateState(s=>{s.lastLibraryToken=job.token;});newManual=false;}
+    if(job.phase==="error"&&now-(job.updatedAt||0)<60000)return;
+  }
+  const meta=await readModelLibraryMeta(MODEL_LIBRARY);
+  const due=!meta||now-meta.fetchedAt>=MODEL_LIBRARY_TTL;
+  if(libraryBusy||!newManual&&(!due||now-(st.lastLibraryAttemptAt||0)<60000))return;
+  const automatic=!newManual,token=automatic?now:requested;
   libraryBusy=true;
   try {
-    await updateJob("library",{phase:"downloading",token,receivedBytes:0,totalBytes:null,error:""});
+    await updateJob("library",{phase:"downloading",token,automatic,receivedBytes:0,totalBytes:null,error:""});
     const {spawn}=await import("node:child_process");
-    const child=spawn(process.versions.bun?"node":process.execPath,[join(DIR,"lib","library-worker.mjs"),String(token)],{cwd:DIR,detached:true,windowsHide:true,stdio:"ignore"});
+    const child=spawn(process.versions.bun?"node":process.execPath,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:"ignore"});
     child.once("error",err=>{void updateJob("library",{phase:"error",token,error:"无法启动模型库下载："+err.message});});child.unref();
-    await mutateState(s=>{s.lastLibraryToken=token;});
+    await mutateState(s=>{s.lastLibraryAttemptAt=now;if(!automatic)s.lastLibraryToken=token;});
   } finally {libraryBusy=false;}
 }
 let groupBusy = false;
@@ -1305,7 +1318,8 @@ async function manageGroupCommit(options, run) {
       typeOverrides: options.typeOverrides || {}, scopes: options.scopes || {}, quotaPicks: options.quotaPicks || {},
       perUnitDefaults: perUnitDefaultsOf(options) });
     enrichProviderMetadata(data.rows, pluginProviders);
-    const committed = commitGroupPlans(before, plans, st.groupSnapshots || {}, { rows: data.rows, currentGroups: before.groups || [], library });
+    enrichClassificationRows(data.rows, options, library);
+    const committed = commitGroupPlans(before, plans, st.groupSnapshots || {}, { rows: data.rows, currentGroups: before.groups || [], library, classification: options.settings?.classification });
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重新打开方案后再保存");
     await mkdir(join(DIR, "backups"), { recursive: true });
@@ -1354,20 +1368,27 @@ async function syncGroupModels(options, run, explicit=false) {
     const file=join(options.configDir,"providers.json"), text=await readFile(file,"utf8"), before=JSON.parse(text);
     const script=await readFile(DATA_JS,"utf8");
     const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
-    const clean={}; const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
-    for(const [id,list] of Object.entries(selections)){
+    const library=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
+    // Without a library every selection would be filtered away; wait for it.
+    if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
+    const advanced=advanceProviderSelections(selections,st.groupModelProviders||{},library);
+    const clean={}; const known=new Set(library.map(m=>m.id));
+    for(const [id,list] of Object.entries(advanced.selections)){
       if(!Array.isArray(list) || !before.groups?.some(g=>String(g.id)===id))continue;
       clean[id]=[...new Set(list.map(String))].filter(id=>known.has(id));
     }
-    const result=addSelectedModels(before,clean,data?.rows||[]);
-    if(result.added) {
+    const result=reconcileSelectedModels(before,clean,data?.rows||[],st.groupModelOwnership||{},st.groupModelFilters||{});
+    const changed=JSON.stringify(result.config)!==JSON.stringify(before);
+    if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
       await mkdir(join(DIR,"backups"),{recursive:true});
       await writeFile(join(DIR,"backups","group-models-"+Date.now()+".json"),text);
       await writeAtomic(file,JSON.stringify(result.config,null,2)+"\n");clearFileCache();
     }
-    if(explicit || JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean))await mutateState(s=>{s.groupModelSelections=clean;if(explicit)s.lastGroupModels=token;});
+    const stateChanged=JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean)||JSON.stringify(st.groupModelProviders||{})!==JSON.stringify(advanced.providers)||JSON.stringify(st.groupModelOwnership||{})!==JSON.stringify(result.ownership);
+    if(explicit || stateChanged)await mutateState(s=>{s.groupModelSelections=clean;s.groupModelProviders=advanced.providers;s.groupModelOwnership=result.ownership;if(explicit)s.lastGroupModels=token;});
     if(explicit){await updateJob("groupsEdit",{phase:"done",token,count:result.added,error:""});await run("manual",{forceSave:true});}
+    return changed||stateChanged;
   } catch(err) {if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:err.message});else log.warn("group model sync failed",{msg:err.message});}
   finally {groupModelsBusy=false;}
 }
@@ -1435,12 +1456,26 @@ async function manageGroupEdit(options, run) {
       changed++;
     }
     if (!changed) throw new Error("选中的路由组都已隐藏或删除");
-    let savedSelections, savedOwnership, savedFilters;
+    let savedSelections, savedOwnership, savedFilters, savedProviders;
     if(req.selections && typeof req.selections==="object" && !Array.isArray(req.selections)){
       const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
       savedSelections={...(st.groupModelSelections||{})};
       for(const id of ids)if(Array.isArray(req.selections[id]))savedSelections[id]=[...new Set(req.selections[id].map(String))].filter(id=>known.has(id));
       const script=await readFile(DATA_JS,"utf8"), data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
+      if(req.providers && typeof req.providers==="object" && !Array.isArray(req.providers)){
+        savedProviders={...(st.groupModelProviders||{})};
+        const entries=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
+        for(const id of ids){
+          if(!req.providers[id]||typeof req.providers[id]!=="object"||Array.isArray(req.providers[id]))continue;
+          savedProviders[id]={};
+          for(const [provider,sub] of Object.entries(req.providers[id])){
+            const current=entries.filter(m=>String(m.providerId||m.providerName||"unknown")===provider).map(m=>m.id);
+            if(!current.length)continue;
+            const old=st.groupModelProviders?.[id]?.[provider];
+            savedProviders[id][provider]={enabled:sub?.enabled===true,known:old?.enabled&&sub?.enabled===true?[...new Set([...(old.known||[]),...current])]:current};
+          }
+        }
+      }
       // Only reconcile selected groups; preserve ownership of native members.
       savedFilters={...(st.groupModelFilters||{}),...(req.filters||{})};
       for(const id of ids){const f=savedFilters[id]||{},old=st.groupModelFilters?.[id]||{},refs=new Set((data.rows||[]).flatMap(r=>(r.models||[]).filter(m=>(f.noChat&&m.callLimit==="chat")||(f.imageOnly&&!(m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x))))).map(m=>r.providerId+"/"+(m.apiId||m.id))));savedFilters[id]={...f,excluded:[...new Set([...(old.excluded||[]),...refs])]};}
@@ -1453,7 +1488,7 @@ async function manageGroupEdit(options, run) {
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
-    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; });
+    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders; });
     clearFileCache();
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
     await run("manual", { forceSave: true });
@@ -2002,7 +2037,9 @@ export default function IntelligentRoutingPlugin(input, options) {
     }
     busy = true;
     try {
-      const result = await refresh(requestOptions, reason, readOpts);
+      let result = await refresh(requestOptions, reason, readOpts);
+      // Use freshly resolved local models, then publish the persisted group changes.
+      if(result && await syncGroupModels(requestOptions, run))result=await refresh(requestOptions, reason, {...readOpts,forceSave:true});
       if (result && (await loadState()).lastConfigKey === requestKey) {
         initialRefreshDone = true;
         lastConfigKey = requestKey;
@@ -2010,6 +2047,7 @@ export default function IntelligentRoutingPlugin(input, options) {
         // 失败时不推进 lastConfigKey；config watcher 下一拍会重试。
         log.warn("refresh did not complete", { reason, key: requestKey });
       }
+      return result;
     }
     catch (err) { log.error("refresh error", { reason, msg: err?.message }); }
     finally {
