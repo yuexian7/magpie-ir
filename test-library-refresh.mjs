@@ -4,6 +4,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import vm from "node:vm";
 import {ensureModelLibrary, readModelLibraryMeta, resolveRealModel} from "./lib/model-library.mjs";
+import {isLibraryTerminal,newerLibraryJob,terminalLibraryJob} from "./lib/library-job.mjs";
 const dir=await mkdtemp(join(tmpdir(),"ir-library-refresh-")),file=join(dir,"library.json");
 const model=(id,score=70)=>({id,name:id,abilityIndex:score,context:100000,prices:{usd:{cacheRead:1}}});
 const response=models=>async()=>({ok:true,headers:{get:()=>null},text:async()=>JSON.stringify({models,dataDate:"2026-12-14",updatedAt:"2026-12-15"})});
@@ -35,6 +36,8 @@ assert.equal(ctx.libraryCountChange({countDelta:2}),"比上次增加 2 个");
 assert.equal(ctx.libraryCountChange({countDelta:-2}),"比上次减少 2 个");
 assert.equal(ctx.libraryDisplayMeta({fetchedAt:10,count:1},{phase:"ready",fetchedAt:20,count:2,countDelta:1,dataDate:"new"}).fetchedAt,20);
 assert.equal(ctx.libraryDisplayMeta({fetchedAt:10},{phase:"error",fetchedAt:20}).fetchedAt,10);
+assert.equal(ctx.newerLibraryDisplayJob({phase:"downloading",token:1,updatedAt:100},{phase:"error",token:1,updatedAt:200}).phase,"error");
+assert.equal(ctx.newerLibraryDisplayJob({phase:"cancelled",token:1,updatedAt:300},{phase:"downloading",token:1,updatedAt:200}).phase,"cancelled");
 const m={id:"alias",apiId:"original",type:"paid",providerContext:50000,realModelAutomatic:{id:"new"},realModelCandidates:["old"]};
 const r={providerId:"p",key:"p|account",models:[m]},state={actualModels:{"p||original":{id:"manual"},"p||alias":{id:"manual"},"p|account|alias":{id:"manual"}},dirtyKeys:{actualModels:new Set()},abilityScores:{},data:{rows:[r],modelLibraryEntries:[model("old",30),model("new",90),model("manual",50)]}};
 const feedback=block("  function applyRealModelFeedback()","  function newestModelFirst(");
@@ -45,7 +48,12 @@ assert.ok(app.includes("await pullData();"));assert.ok(app.includes('if(state.ta
 assert.ok(app.includes("数据截止"));assert.ok(host.includes("s.libraryMeta = modelLibraryMeta"));
 const manageSource=host.slice(host.indexOf("async function manageModelLibrary("),host.indexOf("let groupBusy",host.indexOf("async function manageModelLibrary(")));
 const managed={lastLibraryToken:5},meta={mtimeMs:7,size:20,fetchedAt:Date.now()},patches=[];
-const manageCtx={libraryBusy:false,num:Number,loadState:async()=>managed,readJSONFile:async()=>({token:5,phase:"ready",fetchedAt:meta.fetchedAt,count:2}),readModelLibraryMeta:async()=>meta,MODEL_LIBRARY:"cache",MODEL_LIBRARY_TTL:604800000,DIR:"root",join:(...a)=>a.join("/"),updateJob:async(kind,p)=>patches.push(p),mutateState:async fn=>fn(managed)};
+const manageCtx={libraryBusy:false,num:Number,loadState:async()=>managed,readJSONFile:async()=>({token:5,phase:"ready",fetchedAt:meta.fetchedAt,count:2}),readModelLibraryMeta:async()=>meta,
+  MODEL_LIBRARY:"cache",MODEL_LIBRARY_TTL:604800000,DIR:"root",join:(...a)=>a.join("/"),LIBRARY_JOB:"root/.ir-library-job.json",LIBRARY_LOCK:"root/.ir-library-job.lock",LIBRARY_CANCEL:"root/.ir-library-cancel.json",
+  updateJob:async(kind,p)=>patches.push(p),mutateState:async fn=>fn(managed),
+  readLibraryProgress:async()=>null,writeLibraryJob:async()=>{},writeLibraryJobIfAllowed:async job=>{await manageCtx.writeLibraryJob(job);return true;},syncLibraryProgress:async()=>{},writeLibraryCancelMarker:async()=>{},
+  readLibraryLock:async()=>null,libraryLockActive:()=>false,acquireLibraryLock:async()=>({token:5}),releaseLibraryLock:async()=>{},
+  newerLibraryJob,isLibraryTerminal,terminalLibraryJob};
 vm.runInNewContext(manageSource,manageCtx);
 await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>null);assert.equal(managed.lastLibraryApplied,undefined);
 await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>{managed.libraryMeta=meta;return {};});assert.equal(managed.lastLibraryApplied,5);
@@ -56,14 +64,30 @@ for(const phase of ["downloading","parsing"]){
   let authoritative={token:5,phase,updatedAt:Date.now()-100000},spawned=0;
   const retryState={lastLibraryToken:5},retryPatches=[],writes=[];
   const retryCtx={...manageCtx,loadState:async()=>retryState,readJSONFile:async()=>authoritative,
-    writeAtomic:async(path,text)=>{writes.push(path);authoritative=JSON.parse(text);},
+    writeLibraryJob:async(job)=>{writes.push(job);authoritative=job;},writeLibraryJobIfAllowed:async(job)=>{writes.push(job);authoritative=job;return true;},syncLibraryProgress:async()=>{},
     updateJob:async(kind,p)=>retryPatches.push(p),mutateState:async fn=>fn(retryState),
     workerSpawner:{spawn:(exe,args)=>{spawned++;assert.equal(args[1],"6");return {once(){},unref(){}};}},process:{versions:{},execPath:"node"}};
   const retrySource=manageSource.replace('const {spawn}=await import("node:child_process");',"const {spawn}=workerSpawner;");
   vm.runInNewContext(retrySource,retryCtx);
   await retryCtx.manageModelLibrary({irLibraryRefreshAt:6},true,async()=>null);
-  assert.equal(authoritative.phase,"error");assert.equal(writes[0],"root/.ir-library-job.json");assert.equal(spawned,0);
+  assert.equal(authoritative.phase,"error");assert.equal(writes[0].phase,"error");assert.equal(spawned,0);
   await retryCtx.manageModelLibrary({irLibraryRefreshAt:6},true,async()=>null);
   assert.equal(spawned,1);assert.equal(retryState.lastLibraryToken,6);assert.equal(retryPatches.at(-1).phase,"downloading");
+}
+// Cancel: authoritative files become cancelled, no run()/no group write, no spawn, old cache untouched.
+{
+  const cancelState={lastLibraryToken:5,lastLibraryCancel:0},cancelWrites=[],cancelPatches=[];let cancelRuns=0,cancelSpawned=0;
+  const cancelJob={token:5,phase:"downloading",receivedBytes:10,fetchedAt:1,count:2,updatedAt:Date.now()-1000};
+  const cancelCtx={...manageCtx,loadState:async()=>cancelState,readJSONFile:async()=>cancelJob,
+    readLibraryProgress:async()=>({...cancelJob,updatedAt:cancelJob.updatedAt-10}),
+    writeLibraryJob:async(job)=>cancelWrites.push(job),syncLibraryProgress:async()=>{},writeLibraryCancelMarker:async()=>{},
+    updateJob:async(k,p)=>cancelPatches.push(p),mutateState:async fn=>fn(cancelState),releaseLibraryLock:async()=>{},
+    acquireLibraryLock:async()=>({token:5}),
+    workerSpawner:{spawn:()=>{cancelSpawned++;return {once(){},unref(){}};}},process:{versions:{},execPath:"node"}};
+  vm.runInNewContext(manageSource.replace('const {spawn}=await import("node:child_process");',"const {spawn}=workerSpawner;"),cancelCtx);
+  await cancelCtx.manageModelLibrary({irLibraryRefreshAt:5,irLibraryCancelAt:99},true,async()=>{cancelRuns++;return {};});
+  assert.equal(cancelWrites[0].phase,"cancelled");assert.equal(cancelWrites[0].token,5);assert.match(cancelWrites[0].error,/已取消/);
+  assert.equal(cancelState.lastLibraryCancel,99);assert.equal(cancelState.lastLibraryToken,5);
+  assert.equal(cancelRuns,0);assert.equal(cancelSpawned,0);assert.equal(cancelPatches.at(-1).phase,"cancelled");
 }
 console.log("library refresh: metadata, automatic/manual/default, ready application and stale running new-token retry PASS");

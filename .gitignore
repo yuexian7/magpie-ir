@@ -42,4 +42,8 @@ _magpie-plugins-doc.html
 .trash/
 
 .ir-library-job.json
+.ir-library-cancel.json
+.ir-library-job.lock
+.ir-library-job.lock.*
+.ir-library-job.json.guard.*
 page/library-progress.js

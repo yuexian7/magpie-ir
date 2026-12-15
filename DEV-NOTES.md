@@ -570,3 +570,93 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 - 分类采用共享纯模块，浏览器镜像与中间件/方案预览共用。默认能力强≥80弱<70、价格贵≥0.2便宜≤0.03缓存读取美元/百万token，支持独立等号与输入/输出价；草稿修改出现保存，保存后统一生效。旧批量能力75/65与规则80/70不一致，本轮统一为规则现行80/70。
 - 指纹测试原stage长期停bank、错误被泛化，每题轮询固定2秒。现在分开账号预检、参考库、浏览器/CDP/页面/目录阶段，目录GET有界取消，结果轮询250毫秒，保留固定账号/模型、失败不重放、取消即时。生产35秒宿主保护不盲降，明确等待尚未发题。
 - 测试夹具 plugins.json 保留 disableModelLibrary，避免离线刷新测试意外启动自动下载并占用临时目录；生命周期取消/重测已通过。真实收费模型完整轮次未测；浏览器桥接扩展未连接，不能声称真实安装GUI验收。离线设置页截图确认四行分类控件、价格来源、无改动隐藏保存按钮的布局正常。最终独立审查修复了陈旧下载权威任务卡死与页面自动匹配覆写供应商价格两项阻断，并新增针对性回归。
+
+## 2026-12-16：路由组模型数又只有第一个组有（0.10 原生编辑面板）
+
+用户原话：
+
+> “又只有第一个路由组有模型数，后面全部 0。”
+
+### 根因（真实数据实证，不是硬编码显示）
+
+- 宿主侧一直是好的：0.7.4 起 `previewGroups` / `currentGroups.modelCount` 就用
+  `members ∪ placed（旧数据）∪ match` 解析真实成员。已安装的 0.11.0 实时 `page/data.js`：
+  `select 54 / easy 33 / design 15 / code 40 / write 17 / vision 54 / ir-compress 20`，
+  与 `previewGroups[].models.length` 逐个相等；`renderCurrentGroups` 引用的 `modelCount` 也没问题。
+- 坏在 0.10.0「原生组编辑」重写的 `page/app.js` 里的 `groupDraftView`：它把成员算成
+  `members ∪ placed`，只把「添加模型」勾选映射进来的模型并进去，**完全没读 `match`**。
+  真实 providers.json 里 `easy/design/code/write/vision` 都是 `members=[]、placed=[]、match` 非空，
+  于是除 `select`（placed 41）之外全显示 0；`ir-compress` 显示 23（把 3 个已失效成员也算上）。
+  这不是 magpie 丢模型，也不是数据没刷新，是页面自己不看 match。
+- 顺带查出三个同源问题：
+  1. 过滤开关（禁止添加仅聊天 / 仅添加图片）被当成「删除条件」：宿主 `reconcileSelectedModels`
+     和页面都会把 magpie 自己点名的仅聊天/纯文本成员藏掉或保存时删掉，与「禁止**添加**」的文案相反；
+     宿主还会把被过滤的模型写进持久 `excluded` 表，取消勾选后也回不来。
+  2. 保存用 `v.refs`（页面显示集合）过滤 `members/placed`：一旦把匹配成员并进显示，
+     保存就会把 match 匹配到的模型写成手写 members，并记进插件所有权，组从此不再跟规则变化；
+     嵌套组引用（`group/<id>`）也会因为不在显示集合里被误删。
+  3. `placed` 里的内部 id 没有按别名归一化，点名顺序会丢（真实 select 的 placed 用 apiId，暂无影响，
+     但嵌套/别名数据会排错）。
+
+### 修复
+
+- `lib/route-preview.mjs`（共享解析）：
+  - `resolveGroupEntries` 每条成员带 `source`（`named` / `match`）与 `covered`（是否也被匹配规则命中）；
+  - `previewGroups` 输出 `models[].source/covered` 和组级 `staleMembers`（members 里当前目录没有的点名条目），
+    `staleMembers` 只从 members 统计，不把 placed 里的过期顺序当成员；
+  - `flattenGroup` 给嵌套组展开的模型标 `source: "group"` 并保留 `via` 子组名；
+  - placed 排序前先按别名把内部 id 归一到 apiId，点名顺序不再丢。
+- `page/app.js`：
+  - `groupDraftView` 直接读宿主 `previewGroups[].models` 作为组卡片成员（match/嵌套组都在里面），
+    旧宿主没有 previewGroups 时退回 members∪placed，不再自己数 members+placed；
+  - 芯片按来源分类：点名成员可 ✕；**也被 match 覆盖的点名成员不给 ✕**（删了下次读组还会被规则匹配回来，
+    提示改用「停用成员」）；匹配成员提示改规则/停用成员；嵌套组模型提示去 magpie 改子组；本次勾选的模型提示去选择框取消；
+  - 过滤开关只作用于本次勾选新增的 `picked` 模型；已有 members / match / 嵌套组成员永远照常显示，标题数量保持真实；
+  - 卡片模型数 = 解析后的成员数；`staleMembers` 用一句话提示「另有 N 个成员当前不可用」，不擅自删；
+  - 保存：新增 `groupKeptRefs`，`group/<id>` 引用和 magpie 原生成员原样保留，插件以前加的模型只在仍勾选时保留，
+    ✕ 掉的删除；match 成员绝不写进 members/placed。✕ 一个同时被勾选的模型时同步取消勾选，避免宿主保存又加回来。
+    删除/所有权/勾选对照先把 provider/内部 id（含 effort 后缀）归一到 provider/apiId；写回保留 raw 引用。否则按钮存 canonical ref 却删不掉 raw alias。
+- `lib/group-models.mjs`：`reconcileSelectedModels` 的过滤只限制 `selectedOriginalRefs`（新增），
+  不再拿 `acceptable` 删除原生成员；`excluded` 不再参与匹配（它只可能是旧版自动写入的，没有用户入口）。
+- `host.js`：组保存不再把过滤结果累加进 `groupModelFilters[id].excluded`，只保存 `noChat`/`imageOnly` 两个开关。
+- `test-v0110-groups.mjs`（新增）：多组 match / 嵌套组 / 旧 placed 数据 / 内部 id 别名 / free: 与 re: / 循环引用 /
+  失败点名成员 / 严格模式 off / 过滤只限制新增 / 保存不污染 members 与所有权 / host 不写自动排除表。
+
+### 真实 counts 验证（只读 providers.json + 已安装插件 data.js，不输出任何账号凭据）
+
+| 组 | 0.11.0 宿主 modelCount | 修复前页面 | 修复后页面 | 来源 |
+| --- | --- | --- | --- | --- |
+| select | 54 | 41 | 54 | 点名/placed 29 + 匹配 25（12 个 placed 条目已下架，保留不删） |
+| easy | 33 | 0 | 33 | 匹配 33 |
+| design | 15 | 0 | 15 | 匹配 15 |
+| code | 40 | 0 | 40 | 匹配 40 |
+| write | 17 | 0 | 17 | 匹配 17 |
+| vision | 54 | 0 | 54 | 匹配 54 |
+| ir-compress | 20 | 23 | 20 | 点名 20（另有 3 个成员当前不可用：atomcode/coarena/sean） |
+
+- 页面卡片数现在与宿主 `modelCount`、预览路由顺序逐个一致；验证脚本在临时目录 `research/_scratch/`（不提交）。
+- 全量 `test-*.mjs` 67 个文件 0 失败；`node --check host.js / page/app.js / lib/*.mjs` 通过。
+
+### 以后注意（防回归）
+
+- 组的成员永远按 magpie 语义算：`members`（点名）∪ `match` 匹配到的（按目录顺序）∪ 旧数据 `placed`；
+  嵌套组继续展开。**placed 只是顺序，不是成员清单**；成员数不能只数 placed/members。
+- 页面不要自己重新实现一遍 match 解析：直接用宿主 `previewGroups`（同一共享模块），页面只负责显示与草稿。
+- 原生单组卡片 schema 不含 match/off；批量设置可提交 match/off，但草稿阶段不实时改成员/模型数，保存成功并拉取宿主新数据后重算。本轮不扩展实时 match 编辑预览；off 是停用成员不是删除成员，组成员数不应扣减。
+- 过滤开关是「禁止添加」，不是「删除」：只能影响新增 picked 模型，不能藏或删 magpie 的现有 members / match / 嵌套组成员；
+  也不要把过滤结果写进持久排除表。
+- 保存只写手写成员：match 匹配出来的模型绝不写进 members/placed，也不记插件所有权；嵌套组引用必须原样保留。
+- 被 match 覆盖的点名成员不能靠删 members 停用，要引导到「停用成员」或改规则。
+- 验证组数时用已安装插件的实时 data.js，不要用仓库里旧版本生成的 page/data.js（它可能停在 0.7.3）。
+
+## 2026-12-16：模型库永久更新与取消（0.11.1）
+
+用户要求：“模型库的数据怎么一直显示在更新中？更新时加个按钮取消，取消仍用原数据；接口新增数据截止日期直接使用。”
+
+- 真实安装证据：权威 .ir-library-job.json 已是 error，token=1797344135146、updatedAt=1797350886144；page/library-progress.js 同token仍为 downloading、updatedAt=1797344142890。page loadJobs 无条件拿旧进度脚本盖新 jobs.js，造成失败已发生但页面永远显示更新中。不是接口一直返回更新中。
+- 直接请求源接口成功：HTTP200，12,587,288字节，549个模型，dataDate=2026-12-15，updatedAt=2026-12-15T16:07:48.486Z。截止日期只用dataDate，更新时间不能推断截止日。归一化剔除能力证据等大字段后约435KB，保留16MB上限。
+- 更新中显示取消按钮，页面立即恢复已取消并继续显示旧缓存；取消选项经宿主写跨进程标记，worker AbortController中断网络，缓存临时写完成后最终提交仍核对取消/最新token。取消不重算、不应用新增模型、不改旧缓存内容和时间；手动刷新可以重新开始。
+- worker与宿主所有权威job读判写、进度文件、缓存提交使用同一跨进程互斥；锁touch/release/stale回收也序列化。采用每个操作自己的owner ticket，仅清理自己的ticket，死PID被忽略，避免短命宿主被杀后永远卡住。总时长120秒、停滞30秒，失败明确终态。
+- 页面按updatedAt选择新状态，终态不能被同token迟到下载状态降级；宿主写终态时同步权威job与页面进度。取消与新token不能被旧worker进度覆盖。
+- 回归：test-library-cancel真实12.5MB独立worker取消，检查旧缓存逐字节、mtime和size不变，成功后549条及fetchedAt/dataDate，网络挂起有界退出；test-library-race真实两进程抢stale锁、迟到touch/release、死亡guard恢复、旧进度与取消/新token竞争；test-library-refresh新增宿主取消零run/零spawn。
+- 每次修改库任务必须同时检查权威job、jobs.js和library-progress.js，绝不能只看phase选旧脚本；新功能需要穿过跨宿主取消、旧token迟到与真实并发IO测试，不仅断言纯函数。

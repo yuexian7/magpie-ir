@@ -35,6 +35,7 @@ import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger, readOps } from "./lib/log.mjs";
 import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURES } from "./lib/activity-scan.mjs";
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
+import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockActive, newerLibraryJob, readLibraryLock, releaseLibraryLock, terminalLibraryJob, withLibraryGuard } from "./lib/library-job.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections } from "./lib/group-models.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
@@ -55,6 +56,10 @@ const LOG_FILE = join(DIR, ".ir-log.txt");
 // 归档扫描游标：只记录「已经看完哪个归档」，不缓存任何事件内容。
 const ACTIVITY_FILE = join(DIR, ".ir-activity.json");
 const MODEL_LIBRARY = join(DIR, ".ir-model-library.json");
+const LIBRARY_JOB = join(DIR, ".ir-library-job.json");
+const LIBRARY_CANCEL = join(DIR, ".ir-library-cancel.json");
+const LIBRARY_LOCK = join(DIR, ".ir-library-job.lock");
+const LIBRARY_PROGRESS = join(PAGE, "library-progress.js");
 const JOBS = join(DIR, ".ir-jobs.json");
 const JOBS_JS = join(PAGE, "jobs.js");
 const ESTIMATES = join(DIR, ".ir-estimates.json");
@@ -66,7 +71,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.11.0";
+const VERSION = "0.11.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -86,7 +91,7 @@ function defaultConfigDir() {
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 // state 里这些键是「处理到哪个 token 了」的游标，只会往前走。
 const TOKEN_KEYS = ["lastRefreshAt", "lastFingerprint", "lastFpBankToken", "lastFpAction",
-  "lastLibraryToken", "lastGroupCommit", "lastGroupEdit", "lastCompressToken"];
+  "lastLibraryToken", "lastLibraryCancel", "lastGroupCommit", "lastGroupEdit", "lastCompressToken"];
 
 // ---------------------------------------------------------------- 读 magpie 数据
 // 大文件（plugin-providers 1.2MB、quota-history 343KB）不是每次都变，
@@ -121,6 +126,56 @@ async function writeAtomic(file, text) {
     try { await unlink(tmp); } catch {}
     throw err;
   }
+}
+
+// 模型库进度脚本是页面直接 <script> 注入的，比 jobs.js 更「新」也更容易
+// 残留旧 token。宿主写终态时必须同步它，否则 worker 崩溃后页面永远显示
+// 旧文件里的 downloading。
+async function readLibraryProgress() {
+  try {
+    const text = await readFile(LIBRARY_PROGRESS, "utf8");
+    const match = text.match(/window\.__IR_LIBRARY_PROGRESS__\s*=\s*(\{[\s\S]*\});?\s*$/);
+    return match ? JSON.parse(match[1]) : null;
+  } catch { return null; }
+}
+async function writeLibraryProgress(job) {
+  await writeAtomic(LIBRARY_PROGRESS, "window.__IR_LIBRARY_PROGRESS__ = " + JSON.stringify(job).replace(/</g, "\\u003c") + ";\n");
+}
+async function syncLibraryProgressUnlocked(job) {
+  if (!job) return;
+  const current = await readLibraryProgress();
+  // 终态优先：同一 token（或更新 token）的终态必须清掉残留的 downloading；
+  // 旧 token 的终态不能盖掉新一轮已经写下的进度。
+  if (!current || newerLibraryJob(job, current) === job ||
+      isLibraryTerminal(job) && Number(job.token || 0) >= Number(current.token || 0)) await writeLibraryProgress(job);
+}
+async function syncLibraryProgress(job) {
+  return withLibraryGuard(LIBRARY_JOB,async()=>{
+    const authoritative=await readJSONFile(LIBRARY_JOB);
+    if(authoritative&&Number(authoritative.token)>Number(job?.token))return;
+    if(authoritative?.phase==="cancelled"&&authoritative.token===job?.token&&job.phase!=="cancelled")return;
+    await syncLibraryProgressUnlocked(job);
+  });
+}
+async function writeLibraryJob(job) {
+  return withLibraryGuard(LIBRARY_JOB,async()=>{
+    const current=await readJSONFile(LIBRARY_JOB);
+    if(current&&Number(current.token)>Number(job.token))return false;
+    if(current&&current.phase==="cancelled"&&current.token===job.token)return false;
+    await writeAtomic(LIBRARY_JOB, JSON.stringify(job));
+    await syncLibraryProgressUnlocked(job);return true;
+  });
+}
+async function writeLibraryJobIfAllowed(job) {
+  return withLibraryGuard(LIBRARY_JOB,async()=>{
+    const current = await readJSONFile(LIBRARY_JOB);
+    if (current && !acceptLibraryJob(current, job)) return false;
+    await writeAtomic(LIBRARY_JOB, JSON.stringify(job));
+    await syncLibraryProgressUnlocked(job);return true;
+  });
+}
+async function writeLibraryCancelMarker(token, at = Date.now()) {
+  await writeAtomic(LIBRARY_CANCEL, JSON.stringify({ token: Number(token) || 0, at }));
 }
 
 // 内容没变就不写：不反复擦磁盘，也不无端触发中间件重载。
@@ -1171,7 +1226,7 @@ function applyOwnOptions(target, source, configDir) {
 const USER_ACTIONS = Object.freeze({
   irFingerprint: "fingerprint.start", irFingerprintCancel: "fingerprint.cancel",
   irRefreshAt: "data.refresh", irFpBankRefreshAt: "fingerprint.bank.refresh",
-  irLibraryRefreshAt: "model-library.refresh", irGroupCommit: "route-groups.save",
+  irLibraryRefreshAt: "model-library.refresh", irLibraryCancelAt: "model-library.cancel", irGroupCommit: "route-groups.save",
   irBridgeTestAt: "bridge.test",
   irGroupEdit: "route-groups.edit", irCompressRule: "compression.save",
   schemes: "routing-schemes.save", settings: "setting.change",
@@ -1244,8 +1299,18 @@ function updateJob(kind, patch, epoch = null) {
   jobQueue = jobQueue.then(async () => {
     if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
     if (!jobsCache) jobsCache = readJSON(JOBS) || {};
+    if(kind==="library"){
+      const authoritative=await readJSONFile(LIBRARY_JOB);
+      if(authoritative){
+        if(Number(authoritative.token)>Number(patch.token)||authoritative.token===patch.token&&isLibraryTerminal(authoritative))patch=authoritative;
+      }
+      const disk=readJSON(JOBS)||{};
+      const previousLibrary=disk.library;
+      if(previousLibrary&&Number(previousLibrary.token)>Number(patch.token))patch=previousLibrary;
+      jobsCache={...disk,...jobsCache};
+    }
     const previous = jobsCache[kind] || {};
-    jobsCache[kind] = { ...previous, ...patch, updatedAt: Date.now() };
+    jobsCache[kind] = kind==="library" ? {...patch,updatedAt:patch.updatedAt||Date.now()} : { ...previous, ...patch, updatedAt: Date.now() };
     if (patch.phase && patch.phase !== previous.phase) {
       log.op("job." + kind, { phase: patch.phase, token: patch.token ?? previous.token ?? null,
         providerId: patch.providerId || previous.providerId || "", modelId: patch.modelId || previous.modelId || "" });
@@ -1259,40 +1324,105 @@ function updateJob(kind, patch, epoch = null) {
 let libraryBusy = false;
 async function manageModelLibrary(options, force, run) {
   if(options.disableModelLibrary)return;
-  const requested=num(options.irLibraryRefreshAt)||0,st=await loadState(),now=Date.now();
-  const job=await readJSONFile(join(DIR,".ir-library-job.json"));
+  const requested=num(options.irLibraryRefreshAt)||0,cancelRequest=num(options.irLibraryCancelAt)||0;
+  const st=await loadState(),now=Date.now();
+  const job=await readJSONFile(LIBRARY_JOB);
   let newManual=force&&requested>(st.lastLibraryToken||0);
-  const current=job&&(job.token===requested || job.automatic&&!newManual);
+
+  // 取消是用户的终态：同步权威文件、jobs.js 和页面进度脚本；不碰旧缓存，
+  // 不调用 run()，所以不会应用模型库带来的路由组新增，也不改旧时间。
+  if(cancelRequest>(num(st.lastLibraryCancel)||0)){
+    const progress=await readLibraryProgress();
+    const authoritative=newerLibraryJob(job,progress);
+    if(authoritative&&!(isLibraryTerminal(authoritative)&&authoritative.phase==="ready")){
+      const token=Number(authoritative.token)||0;
+      if(token)await writeLibraryCancelMarker(token,cancelRequest);
+      const terminal=terminalLibraryJob(authoritative,"cancelled",{error:"已取消，继续使用原有数据",cancelAt:now,downloaded:false});
+      await writeLibraryJob(terminal);
+      await syncLibraryProgress(terminal);
+      await updateJob("library",terminal);
+      if(token)await releaseLibraryLock(LIBRARY_LOCK,token);
+      await mutateState(s=>{s.lastLibraryCancel=cancelRequest;s.lastLibraryAttemptAt=now;if(token)s.lastLibraryToken=Math.max(num(s.lastLibraryToken)||0,token);});
+    }else{
+      // 已经真的完成：取消不能把成功结果改成失败，只把残留的 downloading 清掉。
+      if(authoritative){await syncLibraryProgress(authoritative);await updateJob("library",authoritative);}
+      await mutateState(s=>{s.lastLibraryCancel=cancelRequest;});
+    }
+    return;
+  }
+  // 取消后保持旧数据；7 天 TTL 之后才允许自动更新，手动刷新随时可重开。
+  if(job&&job.phase==="cancelled"&&!newManual&&now-(job.updatedAt||0)<MODEL_LIBRARY_TTL){
+    await updateJob("library",job);
+    await syncLibraryProgress(job);
+    if(!job.automatic)await mutateState(s=>{s.lastLibraryToken=Math.max(num(s.lastLibraryToken)||0,Number(job.token)||0);});
+    return;
+  }
   if(job&&["downloading","parsing"].includes(job.phase)){
     if(now-(job.updatedAt||0)<90000){await updateJob("library",job);return;}
-    const terminal={...job,phase:"error",updatedAt:now,error:"下载进程中断或超时；旧缓存保留，请手动重试"};
+    if(job.token)await writeLibraryCancelMarker(job.token,now);
+    const terminal=terminalLibraryJob(job,"error",{error:"下载进程中断或超时；旧缓存保留，请手动重试",downloaded:false});
     // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
-    await writeAtomic(join(DIR,".ir-library-job.json"),JSON.stringify(terminal));
+    if(!await writeLibraryJobIfAllowed(terminal))return;
+    await syncLibraryProgress(terminal);
     await updateJob("library",terminal);
+    if(job.token)await releaseLibraryLock(LIBRARY_LOCK,job.token);
     await mutateState(s=>{s.lastLibraryAttemptAt=now;});return;
   }
-  if(current&&["ready","error"].includes(job.phase)){
-    if(job.phase==="ready"&&st.lastLibraryApplied!==job.token){
-      const result=await run("manual",{forceSave:true});
-      const applied=await loadState(),meta=await readModelLibraryMeta(MODEL_LIBRARY);
-      if(!result||!meta||applied.libraryMeta?.mtimeMs!==meta.mtimeMs||applied.libraryMeta?.size!==meta.size)return;
-      await mutateState(s=>{s.lastLibraryApplied=job.token;});
+  if(job&&["ready","error"].includes(job.phase)){
+    const current=job.token===requested || job.automatic&&!newManual;
+    if(current){
+      if(job.phase==="ready"&&st.lastLibraryApplied!==job.token){
+        const result=await run("manual",{forceSave:true});
+        const applied=await loadState(),meta=await readModelLibraryMeta(MODEL_LIBRARY);
+        if(!result||!meta||applied.libraryMeta?.mtimeMs!==meta.mtimeMs||applied.libraryMeta?.size!==meta.size)return;
+        await mutateState(s=>{s.lastLibraryApplied=job.token;});
+      }
+      await updateJob("library",job);
+      // 旧版这里只写 jobs.js；单独的进度脚本保持 downloading，页面永远更新中。
+      await syncLibraryProgress(job);
+      if(!job.automatic){await mutateState(s=>{s.lastLibraryToken=job.token;});newManual=false;}
+      if(job.phase==="error"&&now-(job.updatedAt||0)<60000)return;
     }
-    await updateJob("library",job);
-    if(!job.automatic){await mutateState(s=>{s.lastLibraryToken=job.token;});newManual=false;}
-    if(job.phase==="error"&&now-(job.updatedAt||0)<60000)return;
   }
   const meta=await readModelLibraryMeta(MODEL_LIBRARY);
   const due=!meta||now-meta.fetchedAt>=MODEL_LIBRARY_TTL;
   if(libraryBusy||!newManual&&(!due||now-(st.lastLibraryAttemptAt||0)<60000))return;
   const automatic=!newManual,token=automatic?now:requested;
+  // 跨宿主只允许一个下载者。锁由 worker 续心跳；宿主只负责抢锁和清死锁。
+  const held=await readLibraryLock(LIBRARY_LOCK);
+  if(held&&libraryLockActive(held,now)){
+    if(job&&isLibraryTerminal(job))await updateJob("library",job);
+    return;
+  }
+  const acquired=await acquireLibraryLock(LIBRARY_LOCK,token,{host:true,now});
+  if(!acquired){
+    if(job&&isLibraryTerminal(job))await updateJob("library",job);
+    return;
+  }
+  const initial={phase:"downloading",token,automatic,receivedBytes:0,totalBytes:null,error:"",updatedAt:now};
+  let spawned=false;
   libraryBusy=true;
   try {
-    await updateJob("library",{phase:"downloading",token,automatic,receivedBytes:0,totalBytes:null,error:""});
+    await writeLibraryJob(initial);
+    await syncLibraryProgress(initial);
+    await updateJob("library",initial);
     const {spawn}=await import("node:child_process");
     const child=spawn(process.versions.bun?"node":process.execPath,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:"ignore"});
-    child.once("error",err=>{void updateJob("library",{phase:"error",token,error:"无法启动模型库下载："+err.message});});child.unref();
+    child.once("error",err=>{
+      const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+err.message});
+      void writeLibraryJobIfAllowed(terminal).then((wrote)=>{if(!wrote)return;return syncLibraryProgress(terminal).then(()=>updateJob("library",terminal)).then(()=>releaseLibraryLock(LIBRARY_LOCK,token));}).catch(()=>{});
+    });child.unref();
+    spawned=true;
     await mutateState(s=>{s.lastLibraryAttemptAt=now;if(!automatic)s.lastLibraryToken=token;});
+  } catch(err) {
+    // worker 已经起来了就让它自己写终态；这时释放锁/写 error 会制造第二个下载者。
+    if(spawned){log.warn("library state update failed",{msg:err?.message});return;}
+    const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+(err?.message||String(err))});
+    if(await writeLibraryJobIfAllowed(terminal).catch(()=>false)){
+      await syncLibraryProgress(terminal).catch(()=>{});
+      await updateJob("library",terminal).catch(()=>{});
+    }
+    await releaseLibraryLock(LIBRARY_LOCK,token).catch(()=>{});
   } finally {libraryBusy=false;}
 }
 let groupBusy = false;
@@ -1478,7 +1608,13 @@ async function manageGroupEdit(options, run) {
       }
       // Only reconcile selected groups; preserve ownership of native members.
       savedFilters={...(st.groupModelFilters||{}),...(req.filters||{})};
-      for(const id of ids){const f=savedFilters[id]||{},old=st.groupModelFilters?.[id]||{},refs=new Set((data.rows||[]).flatMap(r=>(r.models||[]).filter(m=>(f.noChat&&m.callLimit==="chat")||(f.imageOnly&&!(m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x))))).map(m=>r.providerId+"/"+(m.apiId||m.id))));savedFilters[id]={...f,excluded:[...new Set([...(old.excluded||[]),...refs])]};}
+      // 过滤规则是「添加模型」时的即时判断，不能把被过滤的模型写进持久排除表：
+      // 旧实现一保存就把所有仅聊天/非图片模型记进 excluded，之后取消勾选也回不来。
+      for(const id of ids){
+        const raw=req.filters&&typeof req.filters==="object"&&!Array.isArray(req.filters)?req.filters[id]:null;
+        if(!raw||typeof raw!=="object"||Array.isArray(raw))continue;
+        savedFilters[id]={noChat:raw.noChat===true,imageOnly:raw.imageOnly===true};
+      }
       const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids]);
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }

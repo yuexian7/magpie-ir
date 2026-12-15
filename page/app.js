@@ -1929,8 +1929,20 @@
     try {
       const host = await readJobsSnapshot();
       delete host.probe;
-      try{await inject("library-progress.js?_="+Date.now(),"ir-library-progress");const job=window.__IR_LIBRARY_PROGRESS__;if(job?.token===state.options.irLibraryRefreshAt || job?.automatic&&!(pendingJobs.has("library")))host.library=job;}catch{}
+      try{
+        await inject("library-progress.js?_="+Date.now(),"ir-library-progress");
+        const job=window.__IR_LIBRARY_PROGRESS__;
+        const show=job&&(Number(job.token)===Number(state.options.irLibraryRefreshAt) || job.automatic&&!(pendingJobs.has("library")));
+        // 进度脚本不一定是更新的那一份：只在新于 jobs.js 时才采用。
+        if(show && newerLibraryDisplayJob(job,host.library)===job)host.library=job;
+      }catch{}
       const merged = { ...host };
+      // 取消后先保住本地的 cancelled，别让尚未处理取消的旧 downloading 闪回。
+      const localCancel=state.jobs?.library;
+      if(localCancel?.phase==="cancelled" && Number(localCancel.cancelAt||0) &&
+          Number(merged.library?.token||0)<=Number(localCancel.token||0) &&
+          Number(state.options.irLibraryRefreshAt||0)<=Number(localCancel.token||0) &&
+          merged.library?.phase!=="ready") merged.library=localCancel;
       // 常驻 Node 的静态进度脚本只读取当前 token；缺文件不抹掉已显示的进度。
       const fpToken = Number(state.options.irFingerprint?.token || state.jobs?.fingerprint?.token || 0);
       if (fpToken && window.IRFingerprintPage?.progress) {
@@ -1952,6 +1964,7 @@
         const h = merged[kind];
         if (h && Number(h.token || 0) <= Number(token)) delete merged[kind];
         const previous = state.jobs?.[kind];
+        if (kind === "library" && Number(previous?.token) === Number(token) && previous.phase === "cancelled") merged[kind] = previous;
         if (kind === "fingerprint" && Number(previous?.token) === Number(token) && ["error", "timeout"].includes(previous.phase)) merged[kind] = previous;
       }
       for (const [kind, p] of pendingJobs) {
@@ -2020,7 +2033,7 @@
     const g = j.groups;
     if (g && (g.phase === "done" || g.phase === "error")) add("g" + g.token);
     const l = j.library;
-    if (l && ["done","ready","error"].includes(l.phase)) add("l" + (l.fetchedAt || l.count || l.phase));
+    if (l && ["done","ready","error","cancelled"].includes(l.phase)) add("l" + (l.fetchedAt || l.count || l.phase));
     const ge = j.groupsEdit;
     if (ge && (ge.phase === "done" || ge.phase === "error")) add("ge" + (ge.token || 0) + (ge.phase || ""));
     const f = j.fingerprint;
@@ -3031,14 +3044,45 @@
     else ctl='<input'+attr+' type="'+(spec.type==="number"?"number":"text")+'" value="'+esc(value??"")+'"'+(spec.type==="readonly"?" readonly":"")+'>';
     return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+'</div></div>';
   }
+  // magpie 的组成员 = members 里点名的 + match 规则匹配到的，嵌套组（group/<id>）再展开。
+  // 宿主已经把这些解析进 previewGroups（含 source/staleMembers），页面照它显示；
+  // 以前这里只数 members ∪ placed，match 组就全显示成 0 个模型。
+  function groupResolvedView(g) {
+    const hit=(state.data?.previewGroups||[]).find(x=>String(x.id)===String(g.id));
+    if(hit&&Array.isArray(hit.models))return {models:hit.models,staleMembers:Array.isArray(hit.staleMembers)?hit.staleMembers:[]};
+    // 旧宿主没有 previewGroups：至少把点名的成员显示出来，别把整组藏成 0。
+    return {models:[...new Set([...(g.members||[]),...(g.placed||[])])].map(ref=>({placed:ref,source:"named",via:null})),staleMembers:[]};
+  }
+  // 比较/删除用 canonical provider/apiId；写回仍保留原 raw ref 和 effort 后缀。
+  function groupCanonicalRef(raw) {
+    const s=String(raw||"").trim().replace(/^magpie\//,"");if(s.startsWith("group/"))return s;
+    const base=s.replace(/:(?:none|minimal|low|medium|high|xhigh|max)(?:\+(?:none|minimal|low|medium|high|xhigh|max))*$/i,"");
+    for(const r of state.data?.rows||[])for(const m of r.models||[])if(base===r.providerId+"/"+m.id||base===r.providerId+"/"+(m.apiId||m.id))return r.providerId+"/"+(m.apiId||m.id);
+    return base;
+  }
   function groupDraftView(g) {
-    const id=String(g.id),selected=groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[],filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{},owned=new Set(state.data?.groupModelOwnership?.[id]||[]),removed=new Set(groupNativeRemoved.get(id)||[]);
+    const id=String(g.id),selected=groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[],filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{},owned=new Set((state.data?.groupModelOwnership?.[id]||[]).map(groupCanonicalRef)),removed=new Set((groupNativeRemoved.get(id)||[]).map(groupCanonicalRef));
     const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId),m})));
-    const matches=models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId));
-    const native=[...new Set([...(g.members||[]),...(g.placed||[])])].filter(ref=>!owned.has(ref)&&!removed.has(ref));
-    const all=[...new Set([...native,...matches.map(x=>x.ref)])];
-    const refs=all.filter(ref=>{if((filters.excluded||[]).includes(ref))return false;const m=models.find(x=>x.ref===ref)?.m;return (!filters.noChat||m?.callLimit!=="chat")&&(!filters.imageOnly||!!m&&(m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x))));});
-    return {id,selected,filters,models,refs,native};
+    const byRef=new Map();for(const x of models)if(!byRef.has(x.ref))byRef.set(x.ref,x);
+    const resolved=groupResolvedView(g);
+    const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)).map(x=>x.ref));
+    const imageOk=m=>!!m&&((m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x)))||m.image===true||m.vision===true);
+    // 「禁止添加」只拦本次新增勾选；现有 members/match/嵌套组都是 magpie 的真实成员，
+    // 不能被开关藏起来，更不能在保存时删掉。
+    const allowed=(ref,source)=>{if(source!=="picked")return true;const m=byRef.get(ref)?.m;return !(filters.noChat&&m?.callLimit==="chat")&&!(filters.imageOnly&&!imageOk(m));};
+    const chips=[],seen=new Set();
+    for(const entry of resolved.models){const ref=String(entry.placed||"");if(!ref||seen.has(ref))continue;const source=entry.source==="match"?"match":entry.source==="group"?"group":"named";if(source==="named"&&removed.has(ref))continue;if(!allowed(ref,source))continue;seen.add(ref);chips.push({ref,source,via:entry.via||null,covered:entry.covered===true,native:source==="named"&&!owned.has(ref)});}
+    // 本次勾选、还没写进 magpie 的模型先显示；保存时由宿主补进 members 并记所有权。
+    for(const ref of picked){if(seen.has(ref)||!allowed(ref,"picked"))continue;seen.add(ref);chips.push({ref,source:"picked",via:null,native:false});}
+    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,native:chips.filter(c=>c.native).map(c=>c.ref),stale:resolved.staleMembers};
+  }
+  // 保存时 members/placed 保留哪些原有条目：嵌套组引用和 magpie 自己的成员原样保留，
+  // 插件以前加进来的模型只在本次仍勾选时保留；✕ 掉的删除。match 匹配到的成员不在这里，
+  // 它们永远不写进 members，否则组就不再跟着匹配规则走。
+  function groupKeptRefs(g,owned,removed,picked) {
+    const own=new Set([...owned].map(groupCanonicalRef)),drop=new Set([...removed].map(groupCanonicalRef)),pick=new Set([...picked].map(groupCanonicalRef));
+    const keep=ref=>{const key=groupCanonicalRef(ref);if(drop.has(key))return false;if(key.startsWith("group/"))return true;if(!own.has(key))return true;return pick.has(key);};
+    return {members:(g.members||[]).filter(keep),placed:(g.placed||[]).filter(keep)};
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=state.data?.groupModelSelections?.[id]||[];
@@ -3047,8 +3091,8 @@
   function renderExistingGroups(box) {
     const groups=(state.data?.currentGroups||[]).filter(g=>!g.hidden);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
-      const chips=v.refs.map(ref=>{const native=v.native.includes(ref);return '<span class="group-chip" title="'+esc(native?ref:"真实模型匹配加入；只能在添加模型选择框取消勾选")+'">'+esc(v.models.find(x=>x.ref===ref)?.display||ref)+(native?'<button type="button" data-group-remove-ref="'+esc(v.id)+'" data-ref="'+esc(ref)+'" aria-label="删除模型">✕</button>':"")+'</span>';}).join("");
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim">'+v.refs.length+' 个模型</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+      const chips=v.chips.map(c=>{const tip=c.native?(c.covered?"这个模型既被点名也在匹配规则范围内；要去掉它请改匹配规则，或把它加进「停用成员」":"组里点名的模型；点 ✕ 从这个组删除"):c.source==="match"?"由匹配规则加入；不想用它就改匹配规则，或把它加进「停用成员」":c.source==="group"?"来自嵌套组"+(c.via?"「"+c.via+"」":"")+"；请到 magpie 里改那个组":"本次勾选加入；在「添加模型」里取消勾选同一个模型即可移除";return '<span class="group-chip" title="'+esc(tip)+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.native&&!c.covered?'<button type="button" data-group-remove-ref="'+esc(v.id)+'" data-ref="'+esc(c.ref)+'" aria-label="删除模型">✕</button>':"")+'</span>';}).join("");
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到，可能是供应商已关闭或模型改名；插件不会自动删除它们":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">magpie 中还没有可见路由组</div>';
   }
   function groupModelReleasedAt(model) {
@@ -3117,10 +3161,16 @@
   $("#groupPlans").addEventListener("click",async e=>{
     const choice=e.target.closest("[data-group-choice]");if(choice){const id=choice.dataset.groupId,k=choice.dataset.groupChoice,spec=groupSchema().find(x=>x.key===k),g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=JSON.parse(choice.dataset.value),old=groupSettingValue(g,k)||[];const next=spec.type==="multi"?(old.includes(value)?old.filter(x=>x!==value):old.concat(value)):value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:next});if(k==="sinkMode")groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),sink:value==="sink",noSink:value===""});renderGroups();return;}
     const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const old=groupSettingDrafts.get(id)?.disabled??g.disabled;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),disabled:!old});renderGroups();return;}
-    const remove=e.target.closest("[data-group-remove-ref]");if(remove){const id=remove.dataset.groupRemoveRef;groupNativeRemoved.set(id,[...(groupNativeRemoved.get(id)||[]),remove.dataset.ref]);renderGroups();return;}
+    const remove=e.target.closest("[data-group-remove-ref]");if(remove){const id=remove.dataset.groupRemoveRef,ref=remove.dataset.ref,g=state.data?.currentGroups?.find(x=>String(x.id)===id);groupNativeRemoved.set(id,[...(groupNativeRemoved.get(id)||[]),ref]);
+      // 同一个模型可能也在「添加模型」里勾着：一起取消勾选，免得宿主保存时又把它加回来。
+      if(g){const v=groupDraftView(g),drop=new Set(v.models.filter(x=>x.ref===ref).map(x=>x.m.realModel?.id||x.m.libraryId).filter(Boolean)),sel=v.selected.filter(x=>!drop.has(x));if(sel.length!==v.selected.length)groupModelDrafts.set(id,sel);}
+      renderGroups();return;}
     const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
     if(save){const id=save.dataset.groupModelSave,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const v=groupDraftView(g),patch={...groupSettingDrafts.get(id)};delete patch.sinkMode;
-      const owned=new Set(state.data?.groupModelOwnership?.[id]||[]);patch.members=(g.members||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));patch.placed=(g.placed||[]).filter(ref=>owned.has(ref)||v.refs.includes(ref));
+      // 保存只写「手写成员」：match 匹配出来的模型绝不写进 members/placed，
+      // 否则组就不再跟着匹配规则走，还会把这些匹配成员记成插件所有权。
+      const kept=groupKeptRefs(g,new Set(state.data?.groupModelOwnership?.[id]||[]),new Set(groupNativeRemoved.get(id)||[]),v.picked);
+      patch.members=kept.members;patch.placed=kept.placed;
       const selections={...(state.data?.groupModelSelections||{}),[id]:v.selected};const filters={...(state.data?.groupModelFilters||{}),[id]:v.filters};const providers={[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}};await saveGroupPatch(id,patch,selections,filters,providers);
     }
   });
@@ -3963,6 +4013,19 @@
     const newer=["ready","done"].includes(job?.phase)&&(job.fetchedAt||0)>(data?.fetchedAt||0);
     return newer?{...data,...job,dataDate:job.dataDate??data?.dataDate,updatedAt:job.updatedAtSource??data?.updatedAt}:data||{};
   }
+  // 与宿主/worker 同一套单调规则：先比 updatedAt，再让终态优先。旧版只看
+  // token 和有没有自动任务，于是 library-progress.js 里残留的 downloading
+  // 会盖掉 jobs.js 里更新的 error/cancelled，按钮永远停在「更新中…」。
+  function newerLibraryDisplayJob(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    const stamp = (j) => Number(j?.updatedAt ?? j?.finishedAt ?? j?.startedAt ?? 0) || 0;
+    const rank = (j) => ["ready", "error", "cancelled", "done"].includes(j?.phase) ? 2 : j?.phase === "parsing" ? 1 : 0;
+    const ta = stamp(a), tb = stamp(b);
+    if (ta !== tb) return ta > tb ? a : b;
+    if (rank(a) !== rank(b)) return rank(a) > rank(b) ? a : b;
+    return (Number(a.token) || 0) >= (Number(b.token) || 0) ? a : b;
+  }
   function renderSettings(focusKey) {
     // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
     // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
@@ -4013,9 +4076,11 @@
     let progress="等待下载";
     if(job.phase==="downloading")progress="已接收 "+Math.round((job.receivedBytes||0)/1024)+" KB"+(job.totalBytes?" / "+Math.round(job.totalBytes/1024)+" KB":"");
     else if(job.phase==="parsing")progress="正在解析";
+    else if(job.phase==="cancelled")progress="已取消，继续使用原有数据";
     else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");
     else if(lib.count!=null)progress=lib.count+" 个模型 · "+libraryCountChange(lib);
     const busy=job.phase==="downloading"||job.phase==="parsing";
+    const cancelBtn=busy?'<button class="btn" type="button" data-library-cancel>取消更新</button>':"";
     const pct=job.phase==="downloading"&&job.totalBytes>0?Math.min(100,Math.round((job.receivedBytes||0)/job.totalBytes*100)):(job.phase==="parsing"?100:null);
     const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";
     const guardOn=st.upstreamGuard===true;
@@ -4030,8 +4095,8 @@
     $("#settings").innerHTML=
       '<div class="settings-col settings-col-left">' +
 groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
-      '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></div>"+
-      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>模型数量</span><b>'+esc(lib.count!=null?lib.count+' 个 · '+libraryCountChange(lib):'尚未获取')+'</b><span>数据截止</span><b>'+esc(lib.dataDate||lib.updatedAt||'暂无数据日期')+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
+      '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><span class="set-head-actions">'+cancelBtn+'<button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></span></div>"+
+      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>模型数量</span><b>'+esc(lib.count!=null?lib.count+' 个 · '+libraryCountChange(lib):'尚未获取')+'</b><span>数据截止</span><b>'+esc(lib.dataDate||'暂无数据日期')+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
       '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
       '<p class="setting-note"><b>能力评分</b>：可用量页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当参照；之后每次刷新模型库，按 新参照分 ÷ 旧参照分 × 原值（四舍五入、夹在 0–100）同步，并重新挑参照。例：A=60，参照 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
 '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
@@ -4102,6 +4167,22 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       renderSettings();
       const saved=await flushSave(false);
       if(!saved){pendingJobs.delete("bridge");state.jobs={...state.jobs,bridge:{phase:"error",connected:false,error:"连通性测试请求未保存，请重试",token}};renderSettings();return;}
+      clearTimeout(jobPollTimer);pollJobs();return;
+    }
+    if(e.target.closest("[data-library-cancel]")){
+      const job={...(state.jobs?.library||{})},previousOptions=state.options,cancelAt=Date.now();
+      const token=Number(job.token||state.options.irLibraryRefreshAt||0);
+      state.options={...state.options,irLibraryCancelAt:cancelAt};
+      if(token)abandonedJobs.set("library",token);
+      pendingJobs.delete("library");
+      // 立即恢复：按钮和状态不再等下一次轮询；旧数据继续显示。
+      state.jobs={...state.jobs,library:{...job,phase:"cancelled",token,cancelAt,updatedAt:cancelAt,error:"已取消，继续使用原有数据"}};
+      renderSettings();toast("已取消更新，继续使用原有数据");
+      if(!await flushSave(false)){
+        state.options=previousOptions;
+        state.jobs={...state.jobs,library:job};
+        toast("取消请求未保存，请重试","bad");renderSettings();return;
+      }
       clearTimeout(jobPollTimer);pollJobs();return;
     }
     if(e.target.closest("[data-library-refresh]")){

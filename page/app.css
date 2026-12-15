@@ -407,6 +407,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-group { border: 1px solid var(--line); border-radius: 8px; background: var(--card); overflow: hidden; }
 .set-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px; background: var(--card-2); border-bottom: 1px solid var(--line-2); }
 .set-group-head .switch { margin: -2px 0; }
+.set-group-head .set-head-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .set-group-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--fg); }
 .set-group-body { padding: 4px 16px 12px; }
 .set-subsection { border-top: 1px solid var(--line-2); }

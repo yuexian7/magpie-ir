@@ -71,7 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复模型库刷新获取时间，增加数量增减/与上次一致及数据截止日期。恢复首次和七天自动更新，失败保留缓存。","- 每次刷新重新评估默认真实模型，保留人工选择，恢复默认使用最新匹配。","- 路由组支持供应商全选、展开单选及自动添加新发布模型，随保存持久化。","- 新增能力/价格分界设置，支持等号与缓存读取/输入/输出价，显式保存后统一生效。","- 优化模型测试后台准备、分阶段错误和250毫秒结果轮询；仍保留35秒生产宿主启动保护，不自动重放题目。","- 离线回归与隔离 Chromium 验证通过；真实收费模型完整轮次未测。"];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复旧模型库进度脚本覆盖新终态导致永久更新中；支持取消更新，保留原缓存与获取时间，不应用迟到结果。","- 直接显示接口 dataDate 作为数据截止日期，使用独立锁、有界总时长/停滞超时和终态保护。","- 修复原生路由组卡片忽略 match 的数量回归；规则匹配与嵌套组模型正常显示，保存不污染手写成员和所有权。","- 真实只读数据验证 select/easy/design/code/write/vision 为54/33/15/40/17/54；根因及每次开发注意事项已写入开发笔记。","- 新增独立worker 12.5MB取消、旧缓存mtime不变、旧进度合并、多组match/嵌套与保存安全回归。"];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}
