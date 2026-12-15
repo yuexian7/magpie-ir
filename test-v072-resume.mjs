@@ -18,7 +18,7 @@ function eq(name, got, want) {
   const same = JSON.stringify(got) === JSON.stringify(want);
   if (same) pass++; else { fail++; console.log("FAIL", name, "got", JSON.stringify(got), "want", JSON.stringify(want)); }
 }
-async function waitFor(fn, name, ms = 8000) {
+async function waitFor(fn, name, ms = 20000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     let value = null;

@@ -64,7 +64,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.10.1";
+const VERSION = "0.10.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1161,6 +1161,7 @@ function ownOptions(pluginsJson) {
     const o = p && p.options && typeof p.options === "object" ? p.options : null;
     if (!o) continue;
     if (normPath(p.spec) === mine) return o;
+    if (p.spec === "magpie-intelligent-routing" || p.spec === "github:yuexian7/magpie-ir") return o;
     if (o.irRefreshAt != null && fallback === null) fallback = o;
   }
   return fallback;
@@ -1603,12 +1604,40 @@ async function manageBridge(options, epoch = null) {
 }
 
 let fpServiceLaunch = null;
-async function manageFingerprint(options, run, hostEpoch, hostSignal) {
+const fpStartupTimers = new Map();
+async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = false) {
   const request = options?.irFingerprint, token = num(request?.token) || 0;
   const cancelOf = num(options?.irFingerprintCancel?.of) || 0;
   // 取消是用户唯一能按的刹车，不能被正在跑的启动任务挡住：否则要等下一个
   // 轮询才被看到，界面上看起来就是「按了取消完全没有反应」。
   if (!token || hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
+  // options.set can let the outgoing host see the intent before Magpie kills
+  // its process tree. Do not spawn a billable worker in that overlap window.
+  const key = hostEpoch + ":" + token;
+  if (cancelOf === token && fpStartupTimers.has(key)) {
+    clearTimeout(fpStartupTimers.get(key)); fpStartupTimers.delete(key);
+  }
+  const mailbox = join(DIR, ".ir-fp-mailbox", String(token));
+  if (request.transport === "page" && request.intent === "sample-v1" && cancelOf !== token && !settled
+    && !existsSync(join(mailbox, "request.json")) && !existsSync(join(mailbox, "terminal.json"))) {
+    if (!fpStartupTimers.has(key)) {
+      const clear = () => { clearTimeout(fpStartupTimers.get(key)); fpStartupTimers.delete(key); };
+      const timer = setTimeout(async () => {
+        clear(); hostSignal.removeEventListener("abort", clear);
+        if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
+        try {
+          const mine = ownOptions(await readJSONFile(join(options.configDir, "plugins.json")));
+          if (!mine || Number(mine.irFingerprint?.token) !== token) return;
+          await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
+        } catch (err) { log.warn("fingerprint startup failed", { msg: err?.message }); }
+      }, 6000);
+      fpStartupTimers.set(key, timer);
+      hostSignal.addEventListener("abort", clear, { once: true });
+      if (timer.unref) timer.unref();
+      await updateJob("fingerprint", { token, phase: "running", stage: "start", requestsDone: 0, requestsTotal: request.rounds * 3, dialogue: [], beat: Date.now() }, hostEpoch);
+    }
+    return;
+  }
   if (fpServiceLaunch && cancelOf !== token) return;
   const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
   if (request.transport !== "page" || request.intent !== "sample-v1") {

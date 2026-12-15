@@ -71,7 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复模型指纹在聊天列表未列出所选模型时误选默认供应商、导致 X-Magpie-Account 404 的问题。","- 发题前先核对账号和完整模型 ID。聊天列表内的模型使用原聊天入口；其余可用模型由同一后台页面向本机 Magpie 的 `/v1/messages` 显式指定。","- 不移除账号限定、不改路由组、不在失败后换接口或重试。确认框说明调用路径，默认轮数说明与实际的 1 轮 3 题一致。"];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复指纹测试在保存选项后过早启动采样进程、随旧插件宿主退出而中断的问题。","- 新任务先等待宿主稳定六秒，退出撤销定时器；发题前重新核对当前 token 与取消状态。已发送任务不会重放，取消仍立即处理。","- 保留 0.10.1 的账号、模型限定及发题前明确选模接口。新增旧宿主退出与等待期间取消的零发题回归。"];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}
