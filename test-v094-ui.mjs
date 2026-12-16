@@ -57,6 +57,7 @@ const renderDependencies = {
   fmtTime: () => '', fpResultCard: () => '', fpHistoryCard: () => '',
 };
 const render = new Function(...Object.keys(renderDependencies),
+  section('  function fpQueueCounts(', '  async function fpStart(') +
   section('  function renderFingerprint()', '  function fpResultCard') + '\nreturn renderFingerprint;')(...Object.values(renderDependencies));
 
 for (const phase of ['error', 'timeout']) {
@@ -74,7 +75,8 @@ assert.equal(confirmations.length, 1);
 assert.equal(launches.length, 0, 'cancel quota confirmation performs no launch');
 assert.equal(state.options.irFingerprint.token, oldToken);
 assert.match(confirmations[0].body, /后台内置聊天网页/);
-assert.match(confirmations[0].body, /3 轮、每轮 3 个请求/);
+assert.match(confirmations[0].body, /3 轮、共 9 个请求/);
+assert.match(confirmations[0].body, /所有轮次进入同一全局队列/);
 assert.match(confirmations[0].body, /消耗额度/);
 assert.equal(confirmations[0].focus, 'cancel');
 

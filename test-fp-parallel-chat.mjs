@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {createChatTransport} from './lib/fp-chat.mjs';
+import {runPageWorker} from './lib/fp-service.mjs';
+import {prepare,putOnce,dir,harvest} from './lib/fp-mailbox.mjs';
+import {fakeGateway,tempRoot,request,history,json,until} from './research/fp-test-support.mjs';
+const gw=await fakeGateway({hold:true}); let transport;
+try {
+ transport=await createChatTransport({url:gw.url,model:'p/m',accountPin:'fixture-pin-0'});
+ const pending=Array.from({length:4},(_,i)=>transport.ask({challenge:{prompt:'parallel '+i,expected_count:310}}));
+ await until('four independent real browser requests',()=>gw.seen.chats===4);
+ assert.equal(gw.seen.pins.every(p=>p==='fixture-pin-0'),true);
+ gw.release(); const answers=await Promise.all(pending);
+ assert.equal(answers.every(a=>a.ok&&a.numbers===310),true);
+ await transport.close(); transport=null;
+ const root=tempRoot('ir-parallel-'),token=991;
+ const configFile=join(root,'providers-fixture.json');
+ writeFileSync(configFile,JSON.stringify({providers:[{id:'p',maxConcurrency:1,accountConcurrency:{'account-0':4}}]}));
+ prepare(root,token); putOnce(join(dir(root,token),'request.json'),{target:request(token,{rounds:3}),gateway:gw.url,at:Date.now()});
+ gw.hold(); const worker=runPageWorker({root,token,configFile,detectorLoader:async()=>({builtAt:'fixture',detector:{analyze(outputs){return {used_outputs:outputs.length,results:[{model:'ref',display_name:'ref',score:.3,probability:.95}]};}}})});
+ await until('worker uses account limit across rounds',()=>gw.seen.chats===8);
+ const live=json(join(dir(root,token),'status.json'));
+ assert.equal(live.concurrency,4); assert.equal(live.dialogue.length,4);
+ assert.equal(live.dialogue.some(d=>d.round===2),true);
+ gw.release(); await worker; await harvest(root,token);
+ assert.equal(gw.seen.chats,13); assert.equal(history(root)[0].samples.length,9);
+ assert.equal(history(root)[0].decision,'scored');
+ assert.equal(history(root)[0].results[0].rounds,3);
+ assert.equal(json(join(dir(root,token),'terminal.json')).job.requestsDone,9);
+ console.log('PASS real browser parallel slots and worker account-limited cross-round queue, 9 unique requests');
+} finally {await transport?.close();await gw.close();}

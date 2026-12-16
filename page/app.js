@@ -2140,8 +2140,8 @@
       if (f && f.phase === "done" && !seenNotice(ft)) {
         state.fpBusy = false;
         fpState.cancelling = false;
-        toast(f.decision === "scored" || f.decision === "partial" ? "测试完成" : "测试完成，但没有可比的模型", f.decision === "unscorable" || f.decision === "not_model" ? "bad" : "good");
-        state.fpOpen = null;
+        toast("测试完成：" + fpDecisionName(f.decision), ["unscorable", "not_model", "unknown"].includes(f.decision) ? "bad" : "good");
+        fpState.open = null;
         void loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
       }
       if (f && ["error", "timeout"].includes(f.phase) && !seenNotice(ft)) {
@@ -3463,6 +3463,7 @@
     return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || null;
   }
   async function fpSetActual(providerId, account, modelId, name, candidate) {
+    if (!candidate || fpCombinedCandidate(candidate)) { toast("这个候选包含不可区分的型号，不能直接设为实际模型", "bad"); return; }
     const label = candidate?.display_name || candidate?.model || name;
     const ok = await confirmAction({
       title: "设为实际模型",
@@ -3496,12 +3497,37 @@
     void refresh(true);
   }
   function fpScore(result) {
-    const p = result.probability;
-    if (p != null && Number.isFinite(p)) return fmtPct(p);
-    return result.score != null && Number.isFinite(result.score) ? String(+Number(result.score).toFixed(3)) : "—";
+    // SDK score 是原始排名分数，不是百分比；probability 只在参考库闭集内
+    // 校准，不包含库外型号，不能当作实际型号的置信度或四舍五入成 100%。
+    const parts = [];
+    if (Number.isFinite(result.score)) parts.push("原始相似度（排名分数） " + String(result.score));
+    if (Number.isFinite(result.probability)) parts.push("库内闭集匹配概率 " + String(result.probability));
+    return parts.join(" · ") || "分数不可用";
+  }
+  function fpCombinedCandidate(candidate) {
+    if (!candidate) return false;
+    if (candidate.combined === true || candidate.ambiguous === true) return true;
+    if ([candidate.models, candidate.model_ids, candidate.candidates].some((v) => Array.isArray(v) && v.length > 1)) return true;
+    const model = String(candidate.model || ""), display = String(candidate.display_name || "");
+    // 库中 gpt-6-astra/6.1-sol 是一个条目的不可区分显示名；
+    // anthropic/claude 这类正常 provider/model ID 本身不是组合。
+    if (model && display !== model && display.startsWith(model + "/")) return true;
+    return /[+|]|\s\/\s/.test(String(candidate.model || "")) || /[+|]|\s\/\s/.test(String(candidate.display_name || ""));
+  }
+  function fpCandidateName(candidate) {
+    const label = candidate?.display_name || candidate?.model || "未知候选";
+    return fpCombinedCandidate(candidate) ? "不可区分的组合候选：" + label : "候选：" + label;
   }
   function fpDecisionName(decision) {
-    return decision === "scored" ? "已比对" : decision === "partial" ? "部分比对" : decision === "not_model" ? "不像模型输出" : "无法比对";
+    const labels = { scored: "已生成候选排名", partial: "部分样本候选排名", unknown: "未匹配到已知型号", ambiguous: "型号不可区分", unscorable: "有效样本不足，无法评分", not_model: "不像模型输出" };
+    return labels[decision] || (decision ? "未知判定（" + decision + "）" : "未提供判定");
+  }
+  function fpQueueCounts(job, total, completed) {
+    const count = (v) => Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+    const dialogue = Array.isArray(job.dialogue) ? job.dialogue : [];
+    const inFlight = count(job.inFlight) ?? dialogue.filter((d) => d.state === "running").length;
+    const cancelled = dialogue.filter((d) => d.state === "cancelled").length;
+    return { concurrency: count(job.concurrency), inFlight, queued: count(job.queued) ?? Math.max(0, total - completed - inFlight - cancelled) };
   }
   async function fpStart() {
     if (state.fpBusy || fpState.confirming) return;
@@ -3521,7 +3547,7 @@
     try {
       ok = await confirmAction({
         title: "开始测试",
-        body: "将在后台内置聊天网页对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + rounds + " 轮、每轮 3 个请求。测试会消耗额度，请求固定在这个账号上，不更换模型。聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。失败后不会自动重试。",
+        body: "将在后台内置聊天网页对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + rounds + " 轮、共 " + (rounds * 3) + " 个请求。所有轮次进入同一全局队列，按所选账号的并发限制调度，不等待上一轮全部返回才发下一轮。测试会消耗额度，请求固定在这个账号上，不更换模型。聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。失败后不会自动重试。",
         confirmLabel: "开始测试",
         focus: "cancel",
       });
@@ -3666,31 +3692,31 @@
     const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
     // 这里拼的是纯文本，最后由 esc(progressText()) 统一转义，别重复转义。
     const jobLabel = (jobProviderName || "") + (jobModel ? " · " + (jobModel.name || jobModel.id) : (job.modelName ? " · " + job.modelName : ""));
-    // 进度按请求走：宿主每落一条样本就写一次 job，页面把这些数字直接摆出来，
-    // 不再只显示「第 0 / 1 轮」那种看起来没动的字样。
-    const roundNow = Math.max(1, Number(job.round) || 1), roundTotal = Number(job.total) || fpState.rounds;
-    const roundDone = Number(job.roundDone) || 0, roundSize = Number(job.roundTotal) || 3;
+    // 所有轮次共享队列；轮号只用于定位样本，不暗示按轮串行。
+    const roundTotal = Number(job.total) || fpState.rounds;
     const answered = Number(job.requestsDone) || 0, asked = Number(job.requestsTotal) || roundTotal * 3;
+    const counts = fpQueueCounts(job, asked, answered);
+    const queueText = " · 全局跨轮队列 " + asked + " 个请求 / " + roundTotal + " 轮" +
+      " · 账号并发上限 " + (counts.concurrency == null ? "待核对" : counts.concurrency) +
+      " · 排队 " + counts.queued + " · 请求中 " + counts.inFlight + " · 已完成 " + answered + " / " + asked;
     const beat = Number(job.beat || job.updatedAt || 0);
     const quietMs = beat ? Date.now() - beat : 0;
     const recovering = running && !fpState.cancelling && quietMs > 15000;
     const progressText = () => {
       if (fpState.cancelling) return "正在取消，已发出的请求会尽快中断…";
-      if (job.stage === "start") return "正在等待插件后台稳定后启动测试；尚未发题，可取消…";
+      if (job.stage === "start") return "正在等待插件后台稳定后启动测试；尚未发题，可取消…" + queueText;
       if (job.stage === "chat") return job.detail || "正在创建隔离后台聊天；尚未发送题目…";
       if (job.stage === "preflight") return "正在向 magpie 核对账号和模型…";
       if (job.stage === "bank") return (job.bankCached || fpBankLabel())
         ? "正在读取本地参考数据；普通测试不会联网更新。"
         : "首次测试需要下载约 6.7 MB 的参考数据，之后只走本地缓存；手动点“更新参考数据”才会联网更新。";
-      if (job.detail && job.stage !== "sample") return job.detail;
+      if (job.detail && job.stage !== "sample") return job.detail + queueText;
       const states = { pending: "排队", queued: "排队", running: "请求中", done: "已返回", failed: "失败", cancelled: "已取消" };
       const sampleNote = job.stage === "sample" && job.sample
-        ? " · 第 " + Number(job.sample) + " 条" + (states[job.sampleState] || "") +
+        ? " · 样本定位：第 " + (Number(job.roundIndex || job.round) || 1) + " 轮，题 " + Number(job.sample) + (states[job.sampleState] || "") +
           (Number(job.attempt) > 1 ? "（第 " + Number(job.attempt) + " 次尝试）" : "") : "";
       return "正在后台聊天测试" + (jobLabel ? "：" + jobLabel : "") +
-        " · 第 " + roundNow + " / " + roundTotal + " 轮" +
-        " · 本轮 " + Math.min(roundDone, roundSize) + " / " + roundSize + " 已返回" +
-        " · 累计 " + answered + " / " + asked + " 个请求" +
+        queueText +
         sampleNote +
         (Number(job.failed) ? "（" + Number(job.failed) + " 条失败）" : "") +
         (job.bankAt ? " · 参考数据 " + (fmtTime(job.bankAt) || "") : "");
@@ -3708,7 +3734,7 @@
           '<div class="fp-head-side"><span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
           '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button></div>' +
         '</div>' +
-        '<p class="setting-note">在后台内置聊天网页发送数字题，与参考数据比对。默认 1 轮，每轮 3 个请求，会消耗额度。测试前先核对账号和模型；聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。不会切换账号或模型，响应不符立即停止。失败后可手动重试并再次确认额度，不会自动重试。</p>' +
+        '<p class="setting-note">在后台内置聊天网页发送数字题，与参考数据比对。默认 1 轮，每轮 3 个请求，会消耗额度。所有轮次共享全局队列，按所选账号的并发限制调度，不按轮串行等待。测试前先核对账号和模型；聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。不会切换账号或模型，响应不符立即停止。失败后可手动重试并再次确认额度，不会自动重试。</p>' +
         '<div class="fp-controls">' +
           '<label class="fp-field">供应商<select id="fpProvider">' + providerOptions + '</select></label>' +
           '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +
@@ -3727,17 +3753,19 @@
     const results = Array.isArray(record.results) ? record.results : [];
     const actual = fpActualOf(record.providerId, record.account, record.modelId);
     const rows = results.map((r, i) => {
-      const isActual = actual && String(actual.id) === String(r.model);
+      const combined = fpCombinedCandidate(r);
+      const isActual = !combined && actual && String(actual.id) === String(r.model);
       return '<div class="fp-result' + (isActual ? " on" : "") + '">' +
         '<span class="rank">' + (i + 1) + '</span>' +
-        '<span class="who"><b>' + esc(r.display_name || r.model) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
+        '<span class="who"><b>' + esc(fpCandidateName(r)) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
         '<span class="score">' + esc(fpScore(r)) + (r.rounds > 1 ? '<span class="dim"> ' + r.rounds + ' 轮</span>' : "") + '</span>' +
-        '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "实际模型" : "设为实际模型") + '</button>' +
+        (combined ? '<span class="dim">型号不可区分，不能直接指定</span>' : '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "实际模型" : "设为实际模型") + '</button>') +
         '</div>';
     }).join("");
     const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
     return '<section class="fp-card">' +
       '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
+      '<p class="setting-note">候选排名不等于型号确认。原始相似度是 SDK 排名分数；库内闭集匹配概率不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型。</p>' +
       (actual ? '<div class="fp-actual">当前实际模型：<b>' + esc(actual.name || actual.id) + '</b> <button class="btn" type="button" data-fp-actual-clear="' + esc(record.providerId + "|" + record.account + "|" + record.modelId) + '">取消</button></div>' : "") +
       (results.length ? '<div class="fp-results">' + rows + '</div>' : '<p class="setting-note">这一轮没有得出可比对的模型：' + esc(fpDecisionName(record.decision)) + '。</p>') +
       (samples ? '<div class="fp-samples"><span class="dim">每轮回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
@@ -3750,7 +3778,7 @@
         '<button class="fp-history-main" type="button" data-fp-open="' + esc(r.at) + '">' +
           '<span class="when">' + esc(fmtTime(r.at) || "") + '</span>' +
           '<span class="who">' + esc(r.providerId) + ' · ' + esc(r.modelName || r.modelId) + (r.account ? '<span class="dim"> · ' + esc(r.account) + '</span>' : "") + '</span>' +
-          '<span class="out">' + esc(top ? (top.display_name || top.model) : fpDecisionName(r.decision)) + '</span>' +
+          '<span class="out">' + esc(fpDecisionName(r.decision) + (top ? " · " + fpCandidateName(top) : "")) + '</span>' +
           '<span class="dim">' + esc(r.rounds + " 轮") + '</span>' +
         '</button>' +
         '<button class="icon-btn danger" type="button" data-fp-del="' + esc(r.at) + '" aria-label="删除这条记录" title="删除这条记录"><svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2m-7 0 1 10h8l1-10M9 9v4m2-4v4"/></svg></button>' +
@@ -3791,6 +3819,7 @@
       const record = (state.fingerprints || []).find((r) => r.at === Number(at));
       const candidate = record && (record.results || [])[Number(index)];
       if (!record || !candidate) return;
+      if (fpCombinedCandidate(candidate)) { toast("组合候选的型号不可区分，不能直接设为实际模型", "bad"); return; }
       await fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate);
       renderFingerprint();
       return;
