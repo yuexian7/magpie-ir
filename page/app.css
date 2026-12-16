@@ -296,11 +296,11 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .scope .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
 .scope.disabled { opacity: .4; cursor: not-allowed; pointer-events: none; }
 /* 「调用限制」选择框：沿用 .scope 的胶囊语言（同样的内边距/圆角/字号），
-   但默认态「无」不着色——没有限制是常态，不该抢注意力；改成「仅聊天」才用 warn 强调，
+   自动态使用主题色；手动设置（包括显式“无”）使用金色，
    因为带工具的请求会被路由跳过，属于需要留意的状态。宽度由内容决定，靠 max-width 兜住列宽。 */
-.calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--line-2); background: var(--card); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
+.calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
 .calllimit:hover { border-color: var(--accent); color: var(--accent); }
-.calllimit.chat { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
+.calllimit.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 .menu .it.disabled { opacity: .4; cursor: not-allowed; }
 .badge { display: inline-block; width: 4px; height: 4px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
 .badge.good { background: var(--good); }

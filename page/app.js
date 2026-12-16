@@ -739,7 +739,10 @@
     { id: "timed", name: "限时额度", cls: "timed" },
     { id: "limited", name: "专属额度", cls: "limited" },
   ];
-  const scopeOf = (r, m) => state.scopes[r.providerId + "|" + r.account + "|" + m.id] || null;
+  const accountOptionKey = (r) => r.providerId + "|" + r.account + "|@account";
+  const optionOf = (map, r, m) => map?.[modelKeyOf(r, m)] || map?.[accountOptionKey(r)] || null;
+  const scopeOf = (r, m) => optionOf(state.scopes, r, m);
+  const callLimitOf = (r, m) => optionOf(state.callLimits, r, m) || state.callLimits[r.providerId + "|" + (m.apiId || m.id)] || state.callLimits[r.providerId + "|" + m.id] || null;
 
   // num：数值格。未知值一律使用业务文案，绝不画占位横线。
   function cellNum(html, sub, subClass, align, extra = "", metric = "") {
@@ -771,8 +774,8 @@
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
   const rowKeyOf = (r, m) => r.key || (r.providerId + "|" + r.account);
   const modelKeyOf = (r, m) => r.providerId + "|" + r.account + "|" + m.id;
-  // 调用限制说的是「这个型号能不能干带工具的活」，跟哪个账号无关，所以不带账号。
-  const callLimitKeyOf = (r, m) => r.providerId + "|" + (m.apiId || m.id);
+  // 新设置按账号隔离；读取兼容旧的供应商/API模型级标记。
+  const callLimitKeyOf = (r, m) => modelKeyOf(r, m);
   const usablePerUnit = (m) => !!m && m.type !== "free" && finite(m.perUnit) && m.perUnit > 0;
   const tokenUnit = (r) => /^tokens?$/i.test(String(r?.unit || "").trim());
   // 样本来源：实测、共享分摊，以及沿用上一次刷新存下来的估算。
@@ -1032,14 +1035,57 @@
         cellNum(perUnit || null, null, null, "l", " group-start", "perUnit") +
         '<div class="num" role="cell"></div>' +
         '<div class="num group-start" role="cell"></div>' +
-        '<div class="num" role="cell"></div>' +
-        '<div class="num" role="cell"></div>' +
-        '<div class="num" role="cell"></div>' +
+        cellNum(accountOptionChip(r, "typeOverrides")) +
+        cellNum(accountOptionChip(r, "callLimits")) +
+        cellNum(accountOptionChip(r, "scopes")) +
         cellNum(finite(r.totalTokens) && (r.totalTokens > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtTok(r.totalTokens, cn)) + "</span>" : null, null, null, "r") +
         cellNum(finite(r.totalSpend) && (r.totalSpend > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtNum(r.totalSpend, cn)) + "</span>" : null, null, null, "r") +
       "</div>"
     );
   }
+  function accountOptionSummary(r, mapName) {
+    const models = r.models || [];
+    const configs = models.map(m => mapName === "callLimits" ? callLimitOf(r, m) : optionOf(state[mapName], r, m));
+    const values = models.map((m, i) => mapName === "typeOverrides" ? (configs[i]?.type && configs[i].type !== "auto" ? configs[i].type : m.typeAuto || m.type) : mapName === "callLimits" ? (configs[i]?.limit === "chat" || configs[i] === "chat" ? "chat" : "none") : (configs[i]?.scope === "timed" && !(r.timedChoices || []).length || configs[i]?.scope === "limited" && !(r.limitedChoices || []).length ? "general" : configs[i]?.scope || "general"));
+    const fallback = state[mapName]?.[accountOptionKey(r)];
+    const value = values.length ? (values.every(v => v === values[0]) ? values[0] : "custom") : (mapName === "typeOverrides" ? fallback?.type || "auto" : mapName === "callLimits" ? fallback?.limit || "none" : fallback?.scope || "general");
+    const manual = configs.some(cfg => !!cfg && (mapName !== "typeOverrides" || cfg.type !== "auto")) || (!models.length && !!fallback && fallback.type !== "auto");
+    const label = value === "custom" ? "自定义" : mapName === "typeOverrides" ? (value === "auto" ? "自动" : typeName(value)) : mapName === "callLimits" ? (value === "chat" ? "仅聊天" : "无") : (SCOPES.find(s => s.id === value)?.name || "通用额度");
+    return { value, label, manual };
+  }
+  function accountOptionChip(r, mapName) {
+    const summary = accountOptionSummary(r, mapName);
+    const cls = mapName === "typeOverrides" ? "chip" : mapName === "callLimits" ? "calllimit" : "scope";
+    return '<button type="button" class="' + cls + " account-option" + (summary.manual ? " manual" : "") + '" data-account-option="' + esc(encodeURIComponent(rowKeyOf(r)) + "|" + mapName) + '" title="选择后统一应用于该账号所有模型，包括未来新增模型；模型仍可单独修改">' + esc(summary.label) + "</button>";
+  }
+  function setAccountOption(r, mapName, value) {
+    if (!["typeOverrides", "callLimits", "scopes"].includes(mapName)) return;
+    const map = state[mapName] = asMap(state[mapName]);
+    const key = accountOptionKey(r);
+    if (value == null) delete map[key];
+    else map[key] = mapName === "typeOverrides" ? { type: value } : mapName === "callLimits" ? { limit: value } : { scope: value, windows: null };
+    state.dirtyKeys[mapName].add(key);
+    // 清除该账号的模型例外，让本次统一设置真正覆盖现有模型，并保持未来继承。
+    const prefix = r.providerId + "|" + r.account + "|";
+    for (const modelKey of Object.keys(map)) if (modelKey.startsWith(prefix) && modelKey !== key) {
+      delete map[modelKey]; state.dirtyKeys[mapName].add(modelKey);
+    }
+    touchConfig(); applyOverridesToRows(); renderEndurance(); renderGroups();
+    toast(value == null ? "该账号已恢复自动默认" : "已统一设置该账号所有模型，未来新增模型也会继承", "good");
+  }
+  function accountOptionMenu(anchor, r, mapName) {
+    const summary = accountOptionSummary(r, mapName);
+    const options = mapName === "typeOverrides" ? TYPE_ORDER.map(value => ({ value, label: typeName(value) })) : mapName === "callLimits" ? [{ value: "none", label: "无" }, { value: "chat", label: "仅聊天" }] : SCOPES.map(s => ({ value: s.id, label: s.name, disabled: s.id === "timed" ? !(r.timedChoices || []).length : s.id === "limited" ? !(r.limitedChoices || []).length : false }));
+    openMenu(anchor, [...options.map(o => ({ label: o.label, disabled: o.disabled, on: summary.value === o.value, pick: () => setAccountOption(r, mapName, o.value) })), { sep: true }, { label: "恢复自动默认", on: !summary.manual, pick: () => setAccountOption(r, mapName, null) }]);
+  }
+  document.addEventListener("click", (e) => {
+    const anchor = e.target.closest("[data-account-option]"); if (!anchor) return;
+    e.stopPropagation();
+    const [encodedKey, mapName] = anchor.dataset.accountOption.split("|");
+    let key; try { key = decodeURIComponent(encodedKey); } catch { return; }
+    const row = (state.data?.rows || []).find(r => rowKeyOf(r) === key);
+    if (row) accountOptionMenu(anchor, row, mapName);
+  });
 
   function scopeChip(r, m) {
     const sc = scopeOf(r, m);
@@ -1051,7 +1097,7 @@
     if (stale) s = SCOPES[0];
     const manual = sc && sc.scope === s.id && s.id !== "general" ? manualStar("手动指定的适用额度") : "";
     const note = stale ? "（原选额度已失效）" : "";
-    return '<button class="scope ' + s.cls + (sc && sc.scope === s.id ? " manual" : "") + (stale ? " stale-scope" : "") + '" type="button" data-scope="' + esc(modelDomValue(r, m)) + '"' +
+    return '<button class="scope ' + s.cls + (sc ? " manual" : "") + (stale ? " stale-scope" : "") + '" type="button" data-scope="' + esc(modelDomValue(r, m)) + '"' +
       ' aria-label="适用额度：' + esc(s.name + note) + '，点击修改" title="' + esc("点击修改这个模型按哪一份额度估算" + note) + '">' +
       '<span class="dot" aria-hidden="true"></span>' + esc(s.name) + manual + "</button>";
   }
@@ -1209,7 +1255,7 @@
   }
 
   function typeChip(r, m) {
-    const manual = !!m.typeOverride;
+    const manual = !!optionOf(state.typeOverrides, r, m)?.type && optionOf(state.typeOverrides, r, m).type !== "auto";
     const cls = m.type === "free" ? " free" : "";
     return '<button class="chip' + cls + (manual ? " manual" : "") + '" type="button" data-type="' +
       esc(modelDomValue(r, m)) + '" aria-label="计费方式：' + esc(typeName(m.type)) + '，点击修改" title="' +
@@ -1223,30 +1269,30 @@
     const title = chat
       ? "仅聊天：配套实验网关在带工具请求中优先尝试同级的其他模型，失败时仍可尝试本模型；原版网关只保存标记"
       : "未设置仅聊天标记；是否可调用仍由 Magpie 路由与供应商能力决定";
-    return '<button class="calllimit' + (chat ? " chat" : "") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
+    return '<button class="calllimit' + (chat ? " chat" : "") + (callLimitOf(r, m) ? " manual" : "") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
       ' aria-label="调用限制：' + (chat ? "仅聊天" : "无") + '，点击修改" title="' + esc(title) + '">' +
       (chat ? "仅聊天" : "无") + "</button>";
   }
   function setCallLimit(r, m, limit) {
     const key = callLimitKeyOf(r, m);
     state.callLimits = asMap(state.callLimits);
-    if (limit === "chat") {
-      state.callLimits[key] = { limit: "chat", providerId: r.providerId, modelId: m.id, apiId: m.apiId || m.id, at: Date.now() };
+    if (limit != null) {
+      state.callLimits[key] = { limit: limit === "chat" ? "chat" : "none", providerId: r.providerId, modelId: m.id, apiId: m.apiId || m.id, at: Date.now() };
     } else {
       delete state.callLimits[key];
     }
     state.dirtyKeys.callLimits.add(key);
     touchConfig();
     m.callLimit = limit === "chat" ? "chat" : "";
-    const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
-    if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
-    toast(limit === "chat" ? "已设为仅聊天；带工具时置后需配套实验网关" : "已清除仅聊天标记");
+    applyOverridesToRows(); renderEndurance();
+    toast(limit == null ? "调用限制已恢复账号默认 / 自动" : limit === "chat" ? "已设为仅聊天；带工具时置后需配套实验网关" : "已清除仅聊天标记");
   }
   function callLimitMenu(anchor, r, m) {
     const chat = m.callLimit === "chat";
     openMenu(anchor, [
       { label: "无", on: !chat, pick: () => setCallLimit(r, m, "none") },
       { label: "仅聊天", on: chat, pick: () => setCallLimit(r, m, "chat") },
+      { label: "恢复账号默认 / 自动", pick: () => setCallLimit(r, m, null) },
     ]);
   }
 
@@ -1407,14 +1453,14 @@
       // 限时/专属额度暂时不在列表里时，配置只显示“已失效”，绝不删除：
       // 供应商或账户恢复后，完全相同的窗口 ID 要能直接重新生效。
       for (const m of r.models || []) {
-        const key = modelKeyOf(r, m);
-        const type = state.typeOverrides[key]?.type;
-        if (type) { m.type = type; m.typeOverride = type; }
+        const type = optionOf(state.typeOverrides, r, m)?.type;
+        if (type && type !== "auto") { m.type = type; m.typeOverride = type; }
         else { m.type = m.typeAuto || m.type; m.typeOverride = null; }
-        const cfg = state.scopes[key];
+        const cfg = scopeOf(r, m);
         m.scope = cfg?.scope || "general";
         m.scopeWindows = Array.isArray(cfg?.windows) ? cfg.windows.slice() : null;
-        m.callLimit = state.callLimits[callLimitKeyOf(r, m)]?.limit === "chat" ? "chat" : "";
+        const callCfg = callLimitOf(r, m);
+        m.callLimit = callCfg === "chat" || callCfg?.limit === "chat" ? "chat" : "";
       }
       const qid = state.quotaPicks[r.key] || r.quotaAuto || r.quotaPick;
       const q = (r.quotas || []).find((x) => x.id === qid) || null;
@@ -1526,7 +1572,7 @@
   // 行点击：展开 / 收起。R7：展开一个就收起其他所有
   document.addEventListener("click", (e) => {
     const t = e.target;
-    if (t.closest("[data-real-model],[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
+    if (t.closest("[data-account-option],[data-real-model],[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
     const pr = t.closest(".prow");
     if (!pr) return;
     const key = pr.dataset.row;
@@ -1669,17 +1715,16 @@
   // ── 适用额度类型（R15）
   function setScope(r, m, scope, wins) {
     const key = modelKeyOf(r, m);
-    if (scope === "general") delete state.scopes[key];
+    if (scope == null) delete state.scopes[key];
     else state.scopes[key] = { scope, windows: wins == null ? null : wins.slice() };
     state.dirtyKeys.scopes.add(key);
     touchConfig();
     m.scope = scope;
     m.scopeWindows = wins == null ? null : wins.slice();
     recomputeScope(r, m);
-    const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
-    if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+    applyOverridesToRows(); renderEndurance();
     const sc = SCOPES.find((x) => x.id === scope);
-    toast(scope === "general" ? "适用额度已恢复通用" : "适用额度已改为" + (sc ? sc.name : scope));
+    toast(scope == null ? "适用额度已恢复账号默认 / 自动" : "适用额度已改为" + (sc ? sc.name : scope));
   }
 
   // 按所选额度重算 quotaLeft 与剩余 token。
@@ -1771,7 +1816,7 @@
       const pool = cfg.scope === "timed" ? (r.timedChoices || []) : (r.limitedChoices || []);
       if (pool.length) items.push({ label: "选择额度…", on: false, pick: () => windowMenu(liveAnchor(r, m), r, m, pool) });
     }
-    items.push({ label: "恢复默认", on: !cfg || cfg.scope === "general", pick: () => setScope(r, m, "general", null) });
+    items.push({ label: "恢复账号默认 / 自动", on: !state.scopes[modelKeyOf(r, m)], pick: () => setScope(r, m, null, null) });
     return items;
   }
 
@@ -1816,15 +1861,14 @@
     const pick = (t) => {
       const k = modelKeyOf(r, m);
       state.typeOverrides = asMap(state.typeOverrides);
-      if (!t || t === m.typeAuto) delete state.typeOverrides[k];
+      if (!t) delete state.typeOverrides[k];
       else state.typeOverrides[k] = { type: t };
       state.dirtyKeys.typeOverrides.add(k);
       m.type = t || m.typeAuto;
-      m.typeOverride = t && t !== m.typeAuto ? t : null;
+      m.typeOverride = t || null;
       touchConfig();
       // 计费方式同时影响免费标、每单位 token 和续航，必须整块重画。
-      const wrap = document.querySelector('[data-wrap="' + CSS.escape(r.key) + '"]');
-      if (wrap) wrap.innerHTML = r.models.map((x) => modelRow(r, x)).join("");
+      applyOverridesToRows(); renderEndurance();
       const perUnitCell = document.querySelector('.prow[data-row="' + CSS.escape(r.key) + '"] [data-metric="perUnit"]');
       if (perUnitCell) perUnitCell.outerHTML = cellNum(perUnitControl(r) || null, null, null, "l", " group-start", "perUnit");
       toast(t ? "计费方式已改为" + typeName(t) : "计费方式已恢复默认");
@@ -2507,9 +2551,10 @@
       const info = { ...(original || {}) };
       if (row && model) {
         const key = modelKeyOf(row, model);
-        const typeOverride = overrides.typeOverrides?.[key]?.type;
-        const scopeOverride = overrides.scopes?.[key];
-        const type = typeOverride || model.type || info.type;
+        const accountKey = row.providerId + "|" + row.account + "|@account";
+        const typeOverride = (overrides.typeOverrides?.[key] || overrides.typeOverrides?.[accountKey])?.type;
+        const scopeOverride = overrides.scopes?.[key] || overrides.scopes?.[accountKey];
+        const type = typeOverride === "auto" ? model.typeAuto || model.type || info.type : typeOverride || model.type || info.type;
         let perUnit = usablePerUnit(model) ? model.perUnit : null;
         let perSource = model.perUnitSource || info.perUnitSource || "none";
         let perUnitMix = model.perUnitMix ?? perUnit;
