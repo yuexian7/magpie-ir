@@ -4,6 +4,8 @@
   'use strict';
   let cancelledThrough = 0;
   let active = 0;
+  let dialogueToken;
+  const expanded = new Set();
   const valid = token => Number.isSafeInteger(token) && token > 0;
   window.IRFingerprintPage = Object.freeze({
     async launch({ request, setOptions }) {
@@ -26,13 +28,17 @@
     },
     renderDialogue(box, job) {
       if (!box) return;
+      if (dialogueToken !== job?.token) { expanded.clear(); dialogueToken = job?.token; }
       box.replaceChildren();
       const rows = Array.isArray(job?.dialogue) ? job.dialogue.slice(0, 9) : [];
       if (!rows.length) return;
       const heading = document.createElement('h3');
       heading.textContent = '独立聊天网页测试对话'; box.append(heading);
       for (const item of rows) {
-        const row = document.createElement('details'); row.open = true;
+        const row = document.createElement('details');
+        const key = String(item.round) + ":" + String(item.sample);
+        row.open = expanded.has(key);
+        row.addEventListener('toggle', () => { if (row.open) expanded.add(key); else expanded.delete(key); });
         const title = document.createElement('summary');
         const name = {running:'等待回答',done:'已返回',failed:'未成功',cancelled:'已中断'}[item.state] || '准备中';
         title.textContent = '第 ' + item.round + ' 轮 · 题 ' + item.sample + ' · ' + name;

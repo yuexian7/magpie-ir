@@ -6,16 +6,21 @@ import {join} from "node:path";
 import {resolveFingerprintConcurrency as resolve} from "./lib/fp-concurrency.mjs";
 const root = await mkdtemp(join(tmpdir(), "ir-fp-concurrency-"));
 const configFile = join(root, "providers.json");
+const pluginConfigFile = join(root, "plugin-providers.json");
 const pinned = {ok:true, accountId:"a1", pin:"p/a1", user:"me@example.com", account:"My Account"};
 const target = {providerId:"p", rounds:3, account:"DO_NOT_TRUST_SELECTION"};
 let checks = 0;
 async function check(name, provider, want, extra = {}) {
+  const {plugins = [], ...options} = extra;
   const bytes = JSON.stringify({providers:[{id:"p", key:"sk-PRIVATE_SENTINEL", ...provider}]});
   await writeFile(configFile, bytes);
+  const pluginBytes = JSON.stringify(plugins);
+  await writeFile(pluginConfigFile, pluginBytes);
   const before = await readFile(configFile, "utf8");
-  const got = await resolve({gateway:"https://must-not-be-requested.invalid", pinned, target, configFile, ...extra});
+  const got = await resolve({gateway:"https://must-not-be-requested.invalid", pinned, target, configFile, ...options});
   assert.equal(got, want, name);
   assert.equal(await readFile(configFile, "utf8"), before, "config must not change");
+  assert.equal(await readFile(pluginConfigFile, "utf8"), pluginBytes, "plugin cache must not change");
   assert.equal(Number.isInteger(got) && got >= 1 && got <= 9, true);
   checks++;
 }
@@ -24,6 +29,22 @@ globalThis.fetch = () => { throw new Error("No network allowed"); };
 try {
   await check("unknown defaults to one", {}, 1);
   await check("provider fallback", {maxConcurrency:5}, 5);
+  const plugin = {id:"p", spec:"offline-auth", authType:"oauth", accounts:[{id:"a1"}], maxConcurrency:4};
+  await check("actual plugin cache array supplies default four", {}, 4, {plugins:[plugin]});
+  await check("null user bound follows plugin default", {maxConcurrency:null}, 4, {plugins:[plugin]});
+  await check("explicit provider bound wins over plugin", {maxConcurrency:2}, 2, {plugins:[plugin]});
+  await check("explicit unlimited wins over plugin", {maxConcurrency:0}, 9, {plugins:[plugin]});
+  await check("account bound wins over plugin", {accountConcurrency:{a1:2}}, 2, {plugins:[plugin]});
+  await check("account four wins over plugin", {accountConcurrency:{a1:4}}, 4, {plugins:[{...plugin,maxConcurrency:1}]});
+  await check("invalid explicit bound never falls back", {maxConcurrency:"4"}, 1, {plugins:[plugin]});
+  await check("another plugin ignored", {}, 1, {plugins:[{...plugin,id:"other"}]});
+  await check("duplicate plugin declarations fail closed", {}, 1, {plugins:[plugin,plugin]});
+  await check("plugin cache object is not actual array", {}, 1, {plugins:{providers:[plugin]}});
+  await check("plugin maxAccounts is not lane concurrency", {}, 1, {plugins:[{id:"p",maxAccounts:4}]});
+  await check("plugin unlimited is bounded", {}, 9, {plugins:[{...plugin,maxConcurrency:0}]});
+  await check("plugin four respects one-round cap", {}, 3, {plugins:[plugin],target:{...target,rounds:1}});
+  for (const value of [null,"4",true,-1,2.5,{},[],1e30])
+    await check("invalid plugin limit", {}, 1, {plugins:[{...plugin,maxConcurrency:value}]});
   await check("maxAccounts is not request concurrency", {maxAccounts:9}, 1);
   for (const ref of ["a1", "p/a1", "me@example.com", "My Account"]) {
     await check("exact pinned alias "+ref, {maxConcurrency:1, accountConcurrency:{[ref]:4}}, 4);
@@ -56,6 +77,11 @@ try {
   for (const bytes of ["{bad", "null", "{}", JSON.stringify({providers:[{id:"p",maxConcurrency:9},{id:"p",maxConcurrency:9}]})]) {
     await writeFile(configFile, bytes); assert.equal(await resolve({pinned,target,configFile}),1); checks++;
   }
+  await writeFile(configFile, JSON.stringify({providers:[{id:"p"}]}));
+  for (const bytes of ["{bad", "null", "{}"]) {
+    await writeFile(pluginConfigFile, bytes); assert.equal(await resolve({pinned,target,configFile}),1); checks++;
+  }
+  await rm(pluginConfigFile); assert.equal(await resolve({pinned,target,configFile}),1); checks++;
   await rm(configFile); assert.equal(await resolve({pinned,target,configFile}),1); checks++;
   console.log("ok fingerprint concurrency: "+checks+" cases; pinned exact identity, account precedence, bounded 0, no writes/network/secrets");
 } finally { globalThis.fetch = realFetch; await rm(root, {recursive:true, force:true}); }

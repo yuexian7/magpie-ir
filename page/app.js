@@ -321,7 +321,7 @@
     const o = opts || {};
     return new Promise((resolve) => {
       const el = $("#confirm");
-      if (!el) { resolve(true); return; }
+      if (!el) { resolve(false); return; }
       closeMenu();
       $("#confirmTitle").textContent = o.title || "确认删除";
       $("#confirmBody").textContent = o.body || "";
@@ -3455,16 +3455,46 @@
     return state.fingerprints;
   }
   function fpActualKey(providerId, account, modelId) {
-    const model=(state.data?.rows||[]).filter(r=>r.providerId===providerId).flatMap(r=>r.models||[]).find(m=>m.id===modelId || m.apiId===modelId);
+    const row = fpTargetRow(providerId, account, modelId);
+    const model = (row?.models || []).find(m=>m.id===modelId || m.apiId===modelId);
     return providerId + "||" + (model?.apiId || modelId);
+  }
+  function fpTargetRow(providerId, account, modelId) {
+    const rows = (state.data?.rows || []).filter(r => r.providerId === providerId && (r.models || []).some(m => m.id === modelId || m.apiId === modelId));
+    return rows.find(r => String(r.account || "") === String(account || "")) || (rows.length === 1 ? rows[0] : null);
   }
   function fpActualOf(providerId, account, modelId) {
     const host = asMap(state.actualModels);
-    return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || null;
+    const row = fpTargetRow(providerId, account, modelId);
+    const model = (row?.models || []).find(m => m.id === modelId || m.apiId === modelId);
+    return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || (model && realModelSelection(row, model).current) || null;
   }
-  async function fpSetActual(providerId, account, modelId, name, candidate) {
-    if (!candidate || fpCombinedCandidate(candidate)) { toast("这个候选包含不可区分的型号，不能直接设为实际模型", "bad"); return; }
-    const label = candidate?.display_name || candidate?.model || name;
+  function fpCandidateEntries(candidate) {
+    const combined = fpCombinedCandidate(candidate);
+    const labels = [candidate?.model, candidate?.display_name];
+    for (const values of [candidate?.models, candidate?.model_ids, candidate?.candidates]) {
+      if (Array.isArray(values)) for (const v of values) labels.push(typeof v === "string" ? v : v?.model || v?.id || v?.display_name);
+    }
+    const tokens = new Set(labels.filter(Boolean).flatMap(v => combined ? [String(v), ...String(v).split(/[+|\u002f]/)] : [String(v)]).map(v => v.trim().toLowerCase()).filter(Boolean));
+    const prefix = String(candidate?.model || "").match(/^([a-z]+-)(?=\d)/i)?.[1];
+    if (combined && prefix) for (const token of [...tokens]) if (/^\d/.test(token)) tokens.add(prefix.toLowerCase() + token);
+    const seen = new Set();
+    return (state.data?.modelLibraryEntries || []).filter(entry => {
+      const aliases = [entry.id, entry.canonicalModelId, entry.name].filter(Boolean).map(v => String(v).toLowerCase());
+      const matched = aliases.some(v => tokens.has(v) || (combined && v.includes("/") && tokens.has(v.slice(v.lastIndexOf("/") + 1))));
+      if (!matched || seen.has(entry.id)) return false;
+      seen.add(entry.id); return true;
+    });
+  }
+  function fpIsCurrent(actual, entry) {
+    return !!actual && !!entry && [entry.id, entry.canonicalModelId].filter(Boolean).includes(actual.id);
+  }
+  async function fpSetActual(providerId, account, modelId, name, candidate, selectedEntry) {
+    const entries = fpCandidateEntries(candidate);
+    const entry = selectedEntry ? entries.find(m => m.id === selectedEntry.id) : !fpCombinedCandidate(candidate) && entries[0];
+    if (!entry) { toast("请先选择一个模型库中的实际模型", "bad"); return; }
+    if (fpIsCurrent(fpActualOf(providerId, account, modelId), entry)) return;
+    const label = entry.name || entry.id;
     const ok = await confirmAction({
       title: "设为实际模型",
       body: "把「" + name + "」的实际模型记为 " + label + "？之后插件比对能力与价格时会按 " + label + " 去查，而不是原模型。",
@@ -3473,8 +3503,6 @@
     });
     if (!ok) return;
     state.actualModels = asMap(state.actualModels);
-    const entry=(state.data?.modelLibraryEntries||[]).find(m=>m.id===candidate.model || m.canonicalModelId===candidate.model || m.name===candidate.display_name);
-    if(!entry){toast("模型库暂未收录这个测试结果，请在续航估算中搜索并选择相近模型");return;}
     const key=fpActualKey(providerId, account, modelId);
     state.actualModels[key] = { id: entry.id, name: entry.name, at: Date.now() };
     state.dirtyKeys.actualModels.add(key);
@@ -3497,12 +3525,10 @@
     void refresh(true);
   }
   function fpScore(result) {
-    // SDK score 是原始排名分数，不是百分比；probability 只在参考库闭集内
-    // 校准，不包含库外型号，不能当作实际型号的置信度或四舍五入成 100%。
-    const parts = [];
-    if (Number.isFinite(result.score)) parts.push("原始相似度（排名分数） " + String(result.score));
-    if (Number.isFinite(result.probability)) parts.push("库内闭集匹配概率 " + String(result.probability));
-    return parts.join(" · ") || "分数不可用";
+    // 只显示闭集归一化值；不能将无界的原始排名分数当成百分比。
+    const value = result.probability;
+    if (!Number.isFinite(value) || value < 0 || value > 1) return "相似度不可用";
+    return "相似度 " + String(Number((value * 100).toFixed(4))) + "%";
   }
   function fpCombinedCandidate(candidate) {
     if (!candidate) return false;
@@ -3754,18 +3780,19 @@
     const actual = fpActualOf(record.providerId, record.account, record.modelId);
     const rows = results.map((r, i) => {
       const combined = fpCombinedCandidate(r);
-      const isActual = !combined && actual && String(actual.id) === String(r.model);
+      const entries = fpCandidateEntries(r);
+      const isActual = !combined && entries.some(entry => fpIsCurrent(actual, entry));
       return '<div class="fp-result' + (isActual ? " on" : "") + '">' +
         '<span class="rank">' + (i + 1) + '</span>' +
         '<span class="who"><b>' + esc(fpCandidateName(r)) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
         '<span class="score">' + esc(fpScore(r)) + (r.rounds > 1 ? '<span class="dim"> ' + r.rounds + ' 轮</span>' : "") + '</span>' +
-        (combined ? '<span class="dim">型号不可区分，不能直接指定</span>' : '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "实际模型" : "设为实际模型") + '</button>') +
+        '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "已是当前模型" : "设为实际模型") + '</button>' +
         '</div>';
     }).join("");
     const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
     return '<section class="fp-card">' +
       '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
-      '<p class="setting-note">候选排名不等于型号确认。原始相似度是 SDK 排名分数；库内闭集匹配概率不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型。</p>' +
+      '<p class="setting-note">相似度仅表示参考库内的匹配程度，不代表实际型号已确认，也不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型；设为实际模型时请先选择具体型号，再确认保存。</p>' +
       (actual ? '<div class="fp-actual">当前实际模型：<b>' + esc(actual.name || actual.id) + '</b> <button class="btn" type="button" data-fp-actual-clear="' + esc(record.providerId + "|" + record.account + "|" + record.modelId) + '">取消</button></div>' : "") +
       (results.length ? '<div class="fp-results">' + rows + '</div>' : '<p class="setting-note">这一轮没有得出可比对的模型：' + esc(fpDecisionName(record.decision)) + '。</p>') +
       (samples ? '<div class="fp-samples"><span class="dim">每轮回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
@@ -3818,8 +3845,18 @@
       const [at, index] = actual.dataset.fpActual.split("|");
       const record = (state.fingerprints || []).find((r) => r.at === Number(at));
       const candidate = record && (record.results || [])[Number(index)];
-      if (!record || !candidate) return;
-      if (fpCombinedCandidate(candidate)) { toast("组合候选的型号不可区分，不能直接设为实际模型", "bad"); return; }
+      if (!record || !candidate || actual.disabled) return;
+      if (fpCombinedCandidate(candidate)) {
+        const entries = fpCandidateEntries(candidate);
+        if (!entries.length) { toast("模型库暂未收录这些候选，请在续航估算中搜索并选择实际模型", "bad"); return; }
+        const current = fpActualOf(record.providerId, record.account, record.modelId);
+        openMenu(actual, [{ label: "请选择具体实际模型", disabled: true }, ...entries.map(entry => ({
+          label: (entry.name || entry.id) + " · " + entry.id + (fpIsCurrent(current, entry) ? " · 已是当前模型" : ""),
+          disabled: fpIsCurrent(current, entry),
+          pick: () => { void fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate, entry); },
+        }))]);
+        return;
+      }
       await fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate);
       renderFingerprint();
       return;
