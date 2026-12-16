@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import {copyFile,mkdtemp,mkdir,readFile,rm,writeFile} from "node:fs/promises";
+import {createServer} from "node:http";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {spawn} from "node:child_process";
+const source=await readFile("lib/library-worker.mjs","utf8");
+const root=await mkdtemp(join(tmpdir(),"ir-worker-io-"));
+const payload=JSON.stringify({dataDate:"2026-12-16",models:[{id:"io-model",name:"IO",evidence:"x".repeat(600000)}]});
+const server=createServer((req,res)=>{
+  res.writeHead(200,{"content-type":"application/json"});let offset=0;
+  const tick=()=>{if(res.destroyed)return;if(offset>=payload.length){res.end();return;}res.write(payload.slice(offset,offset+8192));offset+=8192;setTimeout(tick,10);};tick();
+});
+await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+const url="http://127.0.0.1:"+server.address().port;
+async function run(mode,urlOverride=url){
+  const dir=join(root,mode);await mkdir(join(dir,"lib"),{recursive:true});await mkdir(join(dir,"page"));
+  for(const name of ["model-library.mjs","library-job.mjs"])await copyFile(join("lib",name),join(dir,"lib",name));
+  const injected=["let injected=0;","async function rename(from,to){","  if(to.endsWith(\".ir-library-job.json\")){","    const job=JSON.parse(await readFile(from,\"utf8\"));","    const active=[\"downloading\",\"parsing\"].includes(job.phase)&&job.receivedBytes>0;","    if(MODE===\"stale-fallback\"&&injected===13){","      const newer={token:124,phase:\"cancelled\",updatedAt:Date.now()+10000};","      await writeFile(to,JSON.stringify(newer));","      await writeFile(join(root,\"page/library-progress.js\"),\"window.__IR_LIBRARY_PROGRESS__ = \"+JSON.stringify(newer)+\";\");","    }","    if((MODE===\"transient\"&&active&&injected<2)||(MODE===\"progress-permanent\"&&active)||(MODE===\"all-permanent\"||MODE===\"stale-fallback\")){","      injected++;await writeFile(join(root,\"injected.json\"),JSON.stringify({injected}));","      throw Object.assign(new Error(\"injected Windows rename contention\"),{code:injected%2?\"EPERM\":\"EBUSY\"});","    }","  }","  return fsRename(from,to);","}"].join(String.fromCharCode(10)).replaceAll("MODE",JSON.stringify(mode));
+  const code=mode==="live"?source:source.replace("{readFile,writeFile,rename,unlink}","{readFile,writeFile,rename:fsRename,unlink}").replace("async function atomic(path,text){",injected+String.fromCharCode(10)+"async function atomic(path,text){");
+  // ES import aliases use `as`, not object destructuring syntax.
+  await writeFile(join(dir,"lib/library-worker.mjs"),code.replace("rename:fsRename","rename as fsRename"));
+  const old=JSON.stringify({v:1,fetchedAt:1,dataDate:"2026-12-13",count:1,models:[{id:"old"}]});
+  await writeFile(join(dir,".ir-model-library.json"),old);
+  const child=spawn(process.execPath,[join(dir,"lib/library-worker.mjs"),"123","manual"],{cwd:dir,stdio:["ignore","ignore","pipe"],env:{...process.env,IR_MODEL_LIBRARY_URL:urlOverride}});
+  let stderr="";child.stderr.on("data",chunk=>{stderr+=chunk;});
+  const result=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{child.kill();reject(new Error(mode+" timed out"));},60000);child.once("error",reject);child.once("exit",(code,signal)=>{clearTimeout(timer);resolve({code,signal});});});
+  assert.doesNotMatch(stderr,/UnhandledPromiseRejection|triggerUncaughtException/);
+  const cache=JSON.parse(await readFile(join(dir,".ir-model-library.json"),"utf8"));
+  let job;try{job=JSON.parse(await readFile(join(dir,".ir-library-job.json"),"utf8"));}catch{}
+  if(mode==="transient"||mode==="live"){
+    assert.equal(result.code,0,stderr);assert.equal(job.phase,"ready");assert.equal(cache.dataDate,mode==="live"?job.dataDate:"2026-12-16");assert.ok(cache.fetchedAt>1);
+    if(mode==="transient")assert.equal(JSON.parse(await readFile(join(dir,"injected.json"),"utf8")).injected,2);
+  }else{
+    assert.equal(cache.dataDate,"2026-12-13");
+    if(mode==="progress-permanent"){assert.equal(job.phase,"error");assert.match(job.error,/状态写入失败.*(EPERM|EBUSY)/);assert.equal(result.code,0,stderr);}
+    else if(mode==="stale-fallback"){assert.equal(result.code,1);assert.equal(job.token,124);assert.equal(job.phase,"cancelled");const text=await readFile(join(dir,"page/library-progress.js"),"utf8");assert.match(text,/"token":124/);assert.match(text,/"phase":"cancelled"/);assert.doesNotMatch(text,/终态写入失败/);}
+    else{assert.equal(result.code,1);assert.match(stderr,/终态写入失败.*(EPERM|EBUSY)/);const progress=await readFile(join(dir,"page/library-progress.js"),"utf8");assert.match(progress,/"phase":"error"/);assert.match(progress,/终态写入失败/);}
+  }
+  console.log(mode+": "+JSON.stringify({code:result.code,phase:job?.phase,dataDate:cache.dataDate,bytes:job?.receivedBytes}));
+}
+try{
+  await run("transient");await run("progress-permanent");await run("all-permanent");await run("stale-fallback");
+  if(process.env.IR_TEST_LIVE_LIBRARY==="1")await run("live","https://deepsuck.icu/api/llm-ranking/models");
+  console.log("library worker IO: transient retry, observed progress rejection, bounded permanent error PASS");
+}finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});}

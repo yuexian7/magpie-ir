@@ -660,3 +660,13 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 - 页面按updatedAt选择新状态，终态不能被同token迟到下载状态降级；宿主写终态时同步权威job与页面进度。取消与新token不能被旧worker进度覆盖。
 - 回归：test-library-cancel真实12.5MB独立worker取消，检查旧缓存逐字节、mtime和size不变，成功后549条及fetchedAt/dataDate，网络挂起有界退出；test-library-race真实两进程抢stale锁、迟到touch/release、死亡guard恢复、旧进度与取消/新token竞争；test-library-refresh新增宿主取消零run/零spawn。
 - 每次修改库任务必须同时检查权威job、jobs.js和library-progress.js，绝不能只看phase选旧脚本；新功能需要穿过跨宿主取消、旧token迟到与真实并发IO测试，不仅断言纯函数。
+
+## 2026-12-17：模型库刷新一直保留12月13日（0.11.2）
+
+- 用户已安装0.11.1，真实缓存最后修改2026-12-14 18:12:35、dataDate仍2026-12-13；最新任务token1797446835158，pid15852，receivedBytes=0，约94.762秒后被宿主写“下载进程中断或超时”。旧缓存保留本身正确，错误在下载进程为什么退出。
+- 插件下载函数直接请求真实接口2.564秒成功：12,685,592字节、552条、dataDate2026-12-16、updatedAt2026-12-16T16:07:48.499Z，排除接口返回旧数据。
+- 隔离目录保持父进程等待子进程，真实worker仍exit1；开放stderr后捕获Windows EPERM rename：.ir-library-job.json.<pid>.<time>.tmp替换.ir-library-job.json失败，栈在worker atomic/queue/withLibraryGuard。旧atomic没有宿主已有的Windows有界退避；onProgress里的void queue Promise拒绝未立即处理，导致Node因未处理拒绝退出。此前stdio ignore吞掉根因，宿主仅95秒后报通用超时。不是Bun找不到node，也不能凭父子进程猜测“被父进程杀”。
+- 修复worker EPERM/EBUSY有界重试，进度Promise立即接住拒绝，提交缓存前检查进度写入错误，永久IO故障明确终态/独立进度错误而非静默死亡。所有fallback仍需跨进程guard保护，不能覆盖新token或取消。
+- 修复后同一真实Magpie Bun1.4.4父进程启动Node worker：exit0、ready、552条、dataDate2026-12-16、12,685,592字节，锁正常释放。用户实际安装目录已备份并局部替换worker，缓存由547条/2026-12-13更新到552条/2026-12-16。取消、迟到结果和旧缓存保护专项保持通过。
+- 全量门禁还复现锁竞争的旧时钟问题：等待guard前采样的now可能早于已拿锁者的beatAt，误判活锁为未来/失活。acquire在guard内重新采样时钟，新增传now=1仍不可抢活锁的确定性回归。
+- 每次涉及独立worker必须运行真实接口+真实宿主启动链，至少一轮开放stderr确认实际退出码；模拟HTTP服务与纯函数全绿不能证明Windows文件替换无异常。任何void异步任务必须立即处理拒绝，进度文件也需Windows原子替换退避，不能只给主缓存加重试。

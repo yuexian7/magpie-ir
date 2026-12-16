@@ -15,6 +15,8 @@ try{
  const results=await Promise.all([2,3].map(t=>readFile(join(root,"result-"+t),"utf8").then(JSON.parse)));
  assert.equal(results.filter(Boolean).length,1,"stale recovery must produce exactly one claim");
  const owner=(await readLibraryLock(lock)).token;
+ assert.equal(await acquireLibraryLock(lock,4,{now:1,pid:process.pid}),null,"queued caller stale clock must not reclaim a live lock");
+ assert.equal((await readLibraryLock(lock)).token,owner);
  await releaseLibraryLock(lock,1);await touchLibraryLock(lock,1,{pid:123});
  assert.equal((await readLibraryLock(lock)).token,owner,"late release/touch must not mutate new owner");
  // dead guard ticket: ignored without deleting/replacing somebody else's guard.
