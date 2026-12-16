@@ -1262,14 +1262,26 @@
   }
 
   function realModelKey(r,m) { return r.providerId + "||" + (m.apiId || m.id); }
-  function realModelChip(r,m) {
+  function realModelSelection(r,m) {
     const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.providerId+"||"+m.id] || state.actualModels[r.key+"|"+m.id];
-    const entries=state.data?.modelLibraryEntries || [];
-    const real = entries.find(x=>x.id===manual?.id) || m.realModel;
-    const automatic = entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]));
-    const shownName = real?.name || manual?.name || m.name || m.apiId || m.id;
-    const shownId = real?.id || manual?.id || m.apiId || m.id;
-    const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(real?.name || "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
+    const entries = state.data?.modelLibraryEntries || [];
+    const automatic = entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0])) || m.realModelAutomatic || null;
+    const current = manual ? entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id) || manual : m.realModel || automatic;
+    return { manual, automatic, current };
+  }
+  function realModelOptions(r,m) {
+    const entries = state.data?.modelLibraryEntries || [], seen = new Set();
+    const candidates = (m.realModelCandidates||[]).map(id=>entries.find(x=>x.id===id)).filter(x=>{
+      if(!x || seen.has(x.id))return false; seen.add(x.id); return true;
+    }).slice(0,5);
+    return { candidates, ...realModelSelection(r,m) };
+  }
+  function realModelChip(r,m) {
+    const { manual, automatic, current } = realModelSelection(r,m);
+    // 框外始终保留供应商身份；真实模型只用于框内勾选和能力/价格比较。
+    const shownName = m.name || m.apiId || m.id;
+    const shownId = m.apiId || m.id;
+    const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(current ? (current.name || current.id)+" · "+current.id : "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
     return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
@@ -1306,8 +1318,10 @@
     const at=m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0;
     return at(b)-at(a)||String(a.id).localeCompare(String(b.id));
   }
-  function searchableModelMenu(anchor, candidates, select, reset, autoId) {
-    const current=(state.data?.modelLibraryEntries||[]).find(m=>m.id===autoId);
+  function searchableModelMenu(anchor, candidates, select, reset, autoId, selected) {
+    const current=selected || (state.data?.modelLibraryEntries||[]).find(m=>m.id===autoId);
+    const seen=new Set();
+    candidates=candidates.filter(m=>{if(!m?.id||seen.has(m.id))return false;seen.add(m.id);return true;});
     if(current&&!candidates.some(m=>m.id===autoId))candidates=candidates.concat(current);
     const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,on:m.id===autoId,pick:()=>select(m)}));
     if(reset)items.push({sep:true},{label:"恢复默认（自动匹配）",pick:reset});
@@ -1320,7 +1334,7 @@
       for(const node of Array.from(menu.children)) if(node!==input && node!==results)node.hidden=!!input.value.trim();
       results.replaceChildren(); const q=input.value.trim().toLowerCase();if(!q)return;
       for(const m of (state.data?.modelLibraryEntries||[]).slice().sort(newestModelFirst).filter(m=>[m.id,m.canonicalModelId,m.name,m.providerId,m.providerName].join(" ").toLowerCase().includes(q))){
-        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;if(m.id===autoId){b.classList.add("on");b.title="模型库自动匹配";const tick=document.createElement("span");tick.className="tick";tick.textContent="✓";b.append(tick);}b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
+        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;if(m.id===autoId){b.classList.add("on");b.title="当前勾选的真实模型";const tick=document.createElement("span");tick.className="tick";tick.textContent="✓";b.append(tick);}b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
       }
       if(!results.children.length)results.textContent="没有匹配的模型";
       positionMenu(anchor,menu);
@@ -1330,9 +1344,8 @@
     const anchor=e.target.closest("[data-real-model]");if(!anchor)return;e.stopPropagation();
     const [key]=parseModelDomKey(anchor.dataset.realModel);const r=(state.data?.rows||[]).find(r=>rowKeyOf(r,null)===key);if(!r)return;
     const m=findModelDom(r,anchor.dataset.realModel);if(!m)return;
-    const entries=state.data?.modelLibraryEntries||[];
-    const candidates=(m.realModelCandidates||[]).slice(0,5).map(id=>entries.find(x=>x.id===id)).filter(Boolean);
-    searchableModelMenu(anchor,candidates,entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null),state.actualModels[realModelKey(r,m)]?.id||state.actualModels[r.key+"|"+m.id]?.id||m.realModelCandidates?.[0]);
+    const { candidates, current } = realModelOptions(r,m);
+    searchableModelMenu(anchor,candidates,entry=>chooseRealModel(r,m,entry),()=>chooseRealModel(r,m,null),current?.id,current);
   });
   function modelRow(r, m) {
     const cn = cnUnits();
@@ -2113,7 +2126,7 @@
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
         toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
-        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupNativeRemoved.delete(id);}
+        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
         await pullData();
         state.batchEdit = {};
         state.groupSelected = new Set();
@@ -3033,8 +3046,19 @@
   const GROUP_JSON_KEYS = new Set(["rules","weights","effortMaps"]);
   const GROUP_NUMBER_KEYS = new Set(["context","firstToken","patience","compact"]);
   const GROUP_BOOL_KEYS = new Set(["unlists","hidden","sink","noSink","classifyImage","disabled"]);
-  const groupFilterDrafts=new Map(),groupNativeRemoved=new Map();
-  const groupSchema=()=>state.data?.groupSettingsSchema||[];
+  const groupFilterDrafts=new Map();
+  const isIRGroupId=id=>typeof id==="string"&&id.startsWith("IR-");
+  // 压缩组由「压缩模型设置」维护，不在路由组页出现，避免两条写入口互相覆盖。
+  const COMPRESS_NOTE="IR 插件：上下文压缩模型（自动维护）";
+  const isManagedGroup=g=>isIRGroupId(g?.id)&&g?.hidden!==true&&g?.note!==COMPRESS_NOTE;
+  function groupBaseSelection(g) {
+    const saved=state.data?.groupModelSelections||{},id=String(g.id);
+    if(Object.prototype.hasOwnProperty.call(saved,id))return saved[id]||[];
+    const refs=new Set(groupResolvedView(g).models.map(x=>groupCanonicalRef(x.placed)));
+    return [...new Set((state.data?.rows||[]).flatMap(r=>(r.models||[]).filter(m=>refs.has(r.providerId+"/"+(m.apiId||m.id))).map(m=>m.realModel?.id||m.libraryId)).filter(Boolean))];
+  }
+  const groupMemberFields=new Set(["members","placed","match","off","fast","ultra","pick","review","weights","effortMaps","rules","classifier","classifierMore"]);
+  const groupSchema=()=>(state.data?.groupSettingsSchema||[]).filter(x=>!groupMemberFields.has(x.key));
   function groupSettingValue(g,k) {return groupSettingDrafts.get(String(g.id))?.[k]??(k==="sinkMode"?(g.sink?"sink":g.noSink?"":"def"):g[k]);}
   function groupSettingField(g,k) {
     const spec=groupSchema().find(x=>x.key===k);if(!spec)return "";
@@ -3061,39 +3085,25 @@
     return base;
   }
   function groupDraftView(g) {
-    const id=String(g.id),selected=groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[],filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{},owned=new Set((state.data?.groupModelOwnership?.[id]||[]).map(groupCanonicalRef)),removed=new Set((groupNativeRemoved.get(id)||[]).map(groupCanonicalRef));
+    const id=String(g.id),selected=groupModelDrafts.get(id)||groupBaseSelection(g),filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
     const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId),m})));
     const byRef=new Map();for(const x of models)if(!byRef.has(x.ref))byRef.set(x.ref,x);
-    const resolved=groupResolvedView(g);
-    const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)).map(x=>x.ref));
-    const imageOk=m=>!!m&&((m.realModel?.input||m.input||[]).some(x=>/^(image|images|图片)$/i.test(String(x)))||m.image===true||m.vision===true);
-    // 「禁止添加」只拦本次新增勾选；现有 members/match/嵌套组都是 magpie 的真实成员，
-    // 不能被开关藏起来，更不能在保存时删掉。
-    const allowed=(ref,source)=>{if(source!=="picked")return true;const m=byRef.get(ref)?.m;return !(filters.noChat&&m?.callLimit==="chat")&&!(filters.imageOnly&&!imageOk(m));};
-    const chips=[],seen=new Set();
-    for(const entry of resolved.models){const ref=String(entry.placed||"");if(!ref||seen.has(ref))continue;const source=entry.source==="match"?"match":entry.source==="group"?"group":"named";if(source==="named"&&removed.has(ref))continue;if(!allowed(ref,source))continue;seen.add(ref);chips.push({ref,source,via:entry.via||null,covered:entry.covered===true,native:source==="named"&&!owned.has(ref)});}
-    // 本次勾选、还没写进 magpie 的模型先显示；保存时由宿主补进 members 并记所有权。
-    for(const ref of picked){if(seen.has(ref)||!allowed(ref,"picked"))continue;seen.add(ref);chips.push({ref,source:"picked",via:null,native:false});}
-    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,native:chips.filter(c=>c.native).map(c=>c.ref),stale:resolved.staleMembers};
-  }
-  // 保存时 members/placed 保留哪些原有条目：嵌套组引用和 magpie 自己的成员原样保留，
-  // 插件以前加进来的模型只在本次仍勾选时保留；✕ 掉的删除。match 匹配到的成员不在这里，
-  // 它们永远不写进 members，否则组就不再跟着匹配规则走。
-  function groupKeptRefs(g,owned,removed,picked) {
-    const own=new Set([...owned].map(groupCanonicalRef)),drop=new Set([...removed].map(groupCanonicalRef)),pick=new Set([...picked].map(groupCanonicalRef));
-    const keep=ref=>{const key=groupCanonicalRef(ref);if(drop.has(key))return false;if(key.startsWith("group/"))return true;if(!own.has(key))return true;return pick.has(key);};
-    return {members:(g.members||[]).filter(keep),placed:(g.placed||[]).filter(keep)};
+    const allowed=m=>!m.off&&!m.disabled&&!(filters.noChat&&m.callLimit==="chat")&&!(filters.imageOnly&&m.magpieSupportsImage!==true);
+    const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)).map(x=>x.ref));
+    const chips=[...picked].map(ref=>({ref,source:"picked"}));
+    const resolved=groupResolvedView(g),stale=[...resolved.staleMembers,...resolved.models.filter(x=>!byRef.get(groupCanonicalRef(x.placed))?.m?.realModel?.id&&!byRef.get(groupCanonicalRef(x.placed))?.m?.libraryId)];
+    return {id,selected,filters,models,byRef,refs:[...picked],chips,picked,stale};
   }
   function groupChanged(g) {
-    const id=String(g.id),v=groupDraftView(g),base=state.data?.groupModelSelections?.[id]||[];
-    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)))||(groupNativeRemoved.get(id)||[]).length>0;
+    const id=String(g.id),v=groupDraftView(g),base=groupBaseSelection(g);
+    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
   }
   function renderExistingGroups(box) {
-    const groups=(state.data?.currentGroups||[]).filter(g=>!g.hidden);
+    const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
-      const chips=v.chips.map(c=>{const tip=c.native?(c.covered?"这个模型既被点名也在匹配规则范围内；要去掉它请改匹配规则，或把它加进「停用成员」":"组里点名的模型；点 ✕ 从这个组删除"):c.source==="match"?"由匹配规则加入；不想用它就改匹配规则，或把它加进「停用成员」":c.source==="group"?"来自嵌套组"+(c.via?"「"+c.via+"」":"")+"；请到 magpie 里改那个组":"本次勾选加入；在「添加模型」里取消勾选同一个模型即可移除";return '<span class="group-chip" title="'+esc(tip)+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.native&&!c.covered?'<button type="button" data-group-remove-ref="'+esc(v.id)+'" data-ref="'+esc(c.ref)+'" aria-label="删除模型">✕</button>':"")+'</span>';}).join("");
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到，可能是供应商已关闭或模型改名；插件不会自动删除它们":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
-    }).join("")||'<div class="empty-card">magpie 中还没有可见路由组</div>';
+      const chips=v.chips.map(c=>'<span class="group-chip" title="在添加模型中取消勾选真实模型，会移除全部供应商对应引用">'+esc(v.byRef.get(c.ref)?.display||c.ref)+'</span>').join("");
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="ID 锁定，不可修改">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到，尚无真实模型映射；保存统一选择后将清理遗留引用，不能单独删除":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+    }).join("")||'<div class="empty-card">还没有可见的 IR- 路由组</div>';
   }
   function groupModelReleasedAt(model) {
     const raw=Number(model?.releasedAt);
@@ -3127,7 +3137,8 @@
     openMenu(anchor,[]);const menu=$("#menu");menu.classList.add("group-model-picker");
     const input=document.createElement("input"),list=document.createElement("div"),head=document.createElement("div"),done=document.createElement("button");
     head.className="group-picker-head";list.className="group-picker-list";input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
-    const picked=new Set(groupModelDrafts.get(id)||state.data?.groupModelSelections?.[id]||[]),expanded=new Set();
+    const currentGroup=state.data?.currentGroups?.find(g=>String(g.id)===id&&isManagedGroup(g));if(!currentGroup){closeMenu();return;}
+    const picked=new Set(groupModelDrafts.get(id)||groupBaseSelection(currentGroup)),expanded=new Set();
     let subscriptions=JSON.parse(JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}));
     const allEntries=state.data?.modelLibraryEntries||[];
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
@@ -3161,24 +3172,17 @@
   $("#groupPlans").addEventListener("click",async e=>{
     const choice=e.target.closest("[data-group-choice]");if(choice){const id=choice.dataset.groupId,k=choice.dataset.groupChoice,spec=groupSchema().find(x=>x.key===k),g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=JSON.parse(choice.dataset.value),old=groupSettingValue(g,k)||[];const next=spec.type==="multi"?(old.includes(value)?old.filter(x=>x!==value):old.concat(value)):value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:next});if(k==="sinkMode")groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),sink:value==="sink",noSink:value===""});renderGroups();return;}
     const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const old=groupSettingDrafts.get(id)?.disabled??g.disabled;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),disabled:!old});renderGroups();return;}
-    const remove=e.target.closest("[data-group-remove-ref]");if(remove){const id=remove.dataset.groupRemoveRef,ref=remove.dataset.ref,g=state.data?.currentGroups?.find(x=>String(x.id)===id);groupNativeRemoved.set(id,[...(groupNativeRemoved.get(id)||[]),ref]);
-      // 同一个模型可能也在「添加模型」里勾着：一起取消勾选，免得宿主保存时又把它加回来。
-      if(g){const v=groupDraftView(g),drop=new Set(v.models.filter(x=>x.ref===ref).map(x=>x.m.realModel?.id||x.m.libraryId).filter(Boolean)),sel=v.selected.filter(x=>!drop.has(x));if(sel.length!==v.selected.length)groupModelDrafts.set(id,sel);}
-      renderGroups();return;}
     const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
     if(save){const id=save.dataset.groupModelSave,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const v=groupDraftView(g),patch={...groupSettingDrafts.get(id)};delete patch.sinkMode;
-      // 保存只写「手写成员」：match 匹配出来的模型绝不写进 members/placed，
-      // 否则组就不再跟着匹配规则走，还会把这些匹配成员记成插件所有权。
-      const kept=groupKeptRefs(g,new Set(state.data?.groupModelOwnership?.[id]||[]),new Set(groupNativeRemoved.get(id)||[]),v.picked);
-      patch.members=kept.members;patch.placed=kept.placed;
-      const selections={...(state.data?.groupModelSelections||{}),[id]:v.selected};const filters={...(state.data?.groupModelFilters||{}),[id]:v.filters};const providers={[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}};await saveGroupPatch(id,patch,selections,filters,providers);
+      const selections={[id]:v.selected},filters={[id]:v.filters},providers={[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}};await saveGroupPatch(id,patch,selections,filters,providers);
     }
   });
   function renderGroups() {
     const box=$("#groupPlans"), current=state.groupView==="current";
-    $("#groupTitle").textContent=current?"批量编辑路由组":"magpie 路由组";
+    $("#groupTitle").textContent=current?"批量编辑 IR 路由组":"IR 路由组";
     $("#toggleGroups").textContent=current?"返回路由组":"批量编辑";
-    $("#addGroupPlan").hidden=true;
+    $("#addGroupPlan").hidden=false;
+    $("#addGroupPlan").textContent="新建路由组";
     if(current){
       renderCurrentGroups(box);
       return;
@@ -3229,16 +3233,15 @@
     return v === "session" ? "整个会话" : v === "turn" ? "单轮内" : v === "off" ? "关闭" : v === "strict" ? "严格绑定" : "自动";
   }
   function renderCurrentGroups(box) {
-    const groups = (state.data?.currentGroups || []).filter(g=>!g.hidden);
+    const groups = (state.data?.currentGroups || []).filter(isManagedGroup);
     // 已经不在 magpie 里的选中项直接丢掉，避免批量编辑打到不存在的组。
     const alive = new Set(groups.map((g) => String(g.id)));
     for (const id of Array.from(state.groupSelected)) if (!alive.has(id)) state.groupSelected.delete(id);
     const b = state.batchEdit;
-    const routingOptions = GROUP_ROUTING_CHOICES();
     const select = (key, current, choices, allLabel) =>
       '<select data-batch="'+key+'" aria-label="批量设置'+esc(allLabel)+'">' +
-      '<option value="">'+esc(allLabel)+'</option>' +
-      choices.map(([v,n]) => '<option value="'+esc(v)+'"'+(String(current||"")===String(v)?" selected":"")+'>'+esc(n)+'</option>').join("") +
+      '<option value="__ir_no_change__"'+(!Object.prototype.hasOwnProperty.call(b,key)?" selected":"")+'>'+esc(allLabel)+'</option>' +
+      choices.map(([v,n]) => '<option value="'+esc(JSON.stringify(v))+'"'+(Object.prototype.hasOwnProperty.call(b,key)&&JSON.stringify(current)===JSON.stringify(v)?" selected":"")+'>'+esc(n)+'</option>').join("") +
       '</select>';
     const rows = groups.map((g) => {
       const id = String(g.id);
@@ -3257,10 +3260,10 @@
         '<div class="batch-head"><span class="count">已选 ' + state.groupSelected.size + ' 个</span><span class="spacer"></span>' +
           '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
           '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button></div>' +
-        '<div class="batch-grid">'+groupSchema().filter(s=>!["name","id","members"].includes(s.key)).map(s=>{
-          const key=s.key,choices=s.choices||[];
+        '<div class="batch-grid">'+groupSchema().filter(s=>s.type!=="readonly").map(s=>{
+          const key=s.key,choices=key==="routing"?(s.choices||[]).concat(state.schemes.filter(x=>x.enabled!==false).map(x=>({value:"magpie-intelligent-routing/"+x.slug,label:x.name}))):s.choices||[];
           if(s.type==="multi")return '<label class="batch-field">'+esc(s.label)+'<div class="native-segments">'+choices.map(c=>'<button type="button" class="btn native-pill'+((b[key]||[]).includes(c.value)?" on":"")+'" data-batch-level="'+esc(c.value)+'">'+esc(c.label)+'</button>').join("")+'</div></label>';
-          return '<label class="batch-field">'+esc(s.label)+(choices.length?select(key,b[key],choices.map(c=>[String(c.value),c.label]),"不修改"):'<input data-batch="'+esc(key)+'" type="'+(s.type==="number"?"number":"text")+'" value="'+esc(b[key]??"")+'" placeholder="不修改">')+'</label>';
+          return '<label class="batch-field">'+esc(s.label)+(choices.length?select(key,b[key],choices.map(c=>[c.value,c.label]),"不修改"):'<input data-batch="'+esc(key)+'" type="'+(s.type==="number"?"number":"text")+'" value="'+esc(b[key]??"")+'" placeholder="不修改">')+'</label>';
         }).join("")+'</div>' +
       '</div>' +
       '<div class="group-table">' +
@@ -3268,32 +3271,42 @@
         rows +
       '</div>' +
       '<p class="setting-note">勾选后在上方选要改的设置项，再点「应用到所选」。只改勾中的路由组，写前会备份 providers.json；隐藏的分组不会出现在这里。</p>';
-    if(!groups.length) box.innerHTML = '<div class="empty-card"><span class="t">magpie 中还没有可见的路由组</span><span class="d">在 magpie 里建好路由组后，这里会列出它们当前的路由方式。</span></div>';
+    if(!groups.length) box.innerHTML = '<div class="empty-card"><span class="t">还没有可见的 IR- 路由组</span><span class="d">点击「新建路由组」，再按真实模型选择成员。这里只显示严格 IR- 开头的路由组。</span></div>';
+  }
+  function groupBatchPatch(b, schema) {
+    const patch = {};
+    for(const spec of schema) {
+      const key=spec.key;
+      if(spec.type==="readonly"||groupMemberFields.has(key)||!Object.prototype.hasOwnProperty.call(b,key))continue;
+      const value=b[key];
+      if(key==="sinkMode") {
+        if(!["def","","sink"].includes(value))throw new Error("未知的被限流设置");
+        patch.sink=value==="sink";patch.noSink=value==="";
+      } else if(spec.type==="number"||typeof spec.choices?.[0]?.value==="number") {
+        if(value===""||value==null)continue;
+        const n=Number(value),min=["firstToken","patience"].includes(key)?-1:0;
+        if(!Number.isFinite(n)||n<min)throw new Error(spec.label+"不是有效数值");
+        patch[key]=Math.round(n);
+      } else if(spec.type==="multi") {
+        if(!Array.isArray(value))throw new Error(spec.label+"不是有效列表");
+        patch[key]=[...value];
+      } else if(typeof spec.choices?.[0]?.value==="boolean") {
+        if(typeof value!=="boolean")throw new Error(spec.label+"不是有效开关");
+        patch[key]=value;
+      } else {
+        if(typeof value!=="string")throw new Error(spec.label+"不是有效文本");
+        patch[key]=value.trim();
+      }
+    }
+    return patch;
   }
   async function applyBatchEdit() {
     const ids = Array.from(state.groupSelected);
+    if(ids.some(id=>!isIRGroupId(id))){toast("只能批量编辑 IR- 路由组","bad");return;}
     if (!ids.length) { toast("请先勾选路由组"); return; }
-    const b = state.batchEdit, patch = {};
-    for (const key of ["routing", "affinity", "note", "family", "effort", "classifier", "classifyPrompt", "pick", "review", "redact", "template"]) {
-      if (String(b[key] || "").trim()) patch[key] = String(b[key]).trim();
-    }
-    for (const key of ["context", "firstToken", "patience", "compact"]) {
-      if (b[key] !== "" && b[key] != null && Number.isFinite(Number(b[key])) && Number(b[key]) >= 0) patch[key] = Math.round(Number(b[key]));
-    }
-    for (const key of ["unlists", "hidden", "sink", "noSink", "classifyImage", "disabled"]) {
-      if (b[key] === "true") patch[key] = true;
-      if (b[key] === "false") patch[key] = false;
-    }
-    for (const key of ["levels", "match", "off", "fast", "ultra", "classifierMore"]) {
-      const text = Array.isArray(b[key]) ? b[key].join(",") : String(b[key] || "");
-      if (text.trim()) patch[key] = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
-    }
-    for (const key of ["rules", "weights", "effortMaps"]) {
-      const text = String(b[key] || "").trim();
-      if (!text) continue;
-      try { patch[key] = JSON.parse(text); }
-      catch { toast((BATCH_FIELD_NAMES[key] || key) + " 不是合法 JSON，请检查后再应用", "bad"); return; }
-    }
+    let patch;
+    try {patch=groupBatchPatch(state.batchEdit,groupSchema());}
+    catch(err){toast(err.message,"bad");return;}
     if (!Object.keys(patch).length) { toast("还没有选择要修改的设置项"); return; }
     const names = Object.keys(patch).map((k) => BATCH_FIELD_NAMES[k] || k).join("、");
     const ok = await confirmAction({ title: "批量修改路由组", body: "把所选 " + ids.length + " 个路由组的" + names + "写入 magpie？写入前会自动备份 providers.json。", confirmLabel: "应用", focus: "cancel" });
@@ -3320,10 +3333,11 @@
     state.jobs={...state.jobs,groups:{phase:"saving",token,error:""}};
     await flushSave(false);await loadJobs();clearTimeout(jobPollTimer);pollJobs();
   }
-  $("#addGroupPlan").addEventListener("click",()=>{
-    let n=1;while(state.groupPlans.some((p)=>p.name==="路由组方案 "+n))n++;
-    const p={id:"gp-"+Math.random().toString(36).slice(2,10),name:"路由组方案 "+n,mode:"model",useGroups:false,collapsed:true,groups:[],config:{routing:"IR/Smart",affinity:"turn",context:272000,levels:REASONING_LEVELS.slice(),unlists:true}};
-    state.groupPlans.push(p);state.openPlans.add(p.id);savePlanDraft();renderGroups();
+  $("#addGroupPlan").addEventListener("click",async()=>{
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,create:true,ids:[],patch:{}}};
+    markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("新建失败，请重试","bad");return;}
+    state.groupView="plans";renderGroups();pollJobs();
   });
   $("#toggleGroups").addEventListener("click",()=>{state.groupView=state.groupView==="current"?"plans":"current";renderGroups();});
   // 当前路由组：勾选、批量设置与应用
@@ -3336,14 +3350,18 @@
     }
     const all=e.target.closest("[data-group-pick-all]");
     if(all){
-      const groups=(state.data?.currentGroups||[]).filter((g)=>g.hidden!==true);
+      const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
       state.groupSelected=all.checked?new Set(groups.map((g)=>String(g.id))):new Set();
       renderGroups();return;
     }
     const field=e.target.closest("[data-batch]");
     if(field){
       const key=field.dataset.batch;
-      state.batchEdit={...state.batchEdit,[key]:field.type==="number"?field.value:field.value};
+      state.batchEdit={...state.batchEdit};
+      if(field.tagName==="SELECT") {
+        if(field.value==="__ir_no_change__")delete state.batchEdit[key];
+        else state.batchEdit[key]=JSON.parse(field.value);
+      } else state.batchEdit[key]=field.value;
       renderGroups();
     }
   });

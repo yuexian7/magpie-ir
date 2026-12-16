@@ -71,7 +71,7 @@ if(mode==='inspect') {
   const list=await call(path+'/releases?per_page=40'); let rel=list.find(r=>r.tag_name===tag);
   if(mode==='release') {
     if(rel)throw Error('release already exists; inspect and resume without recreating');
-    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 修复Windows独立更新进程写进度文件遇到EPERM/EBUSY时未经处理的异步错误，导致刷新反复保留旧模型库。","- 进度原子替换有界重试；永久IO错误明确显示；紧急终态仍受取消与新token保护。","- 真实Magpie Bun1.4.4启动worker及用户安装目录刷新成功：552条，dataDate=2026-12-16，12,685,592字节。","- 新增瞬态文件锁、永久写失败、迟到fallback保护专项，旧缓存与取消规则保持。"];
+    const notes=dsh ? ["修复Desktop设置接口相对路径、按钮无反馈与状态轮询；显式测试不合并进心跳。","声明connection.authentication依赖，接受已认证Desktop owner；保留本机、authority、origin与写操作头安全边界。","真实DSH Desktop设置页按钮产生共享双向challenge通过记录。81项回归与release离线安装验证通过。","默认关闭，不修改模型配置；双向连通不等于真实付费模型恢复，后者未测。"] : ["- 路由组只显示和修改严格 IR- 前缀的组；其它组不显示、不改写，宿主写入口整批拒绝混入的非 IR 组。","- 新增新建路由组按钮，ID 由宿主锁定为 IR-new1、IR-new2…自动递增。","- IR 组统一按真实模型增删成员：保存重置 members/placed 并清空 match/off/fast/ultra，移除单 ref 删除入口。","- 模型选择框框外恢复供应商原名称与原始 ID，框内显示当前勾选真实模型与匹配度前 5 候选。","- 两个过滤项改为读取续航调用限制与 Magpie 原始 input/inputs/image/vision，不再用模型库目录能力兜底。","- 新增 IR 组策略、批量设置、过滤来源、真实模型选择专项测试；全量测试通过。"];
     rel=await call(path+'/releases',{method:'POST',json:{tag_name:tag,target_commitish:head,name:(dsh?'上游异常自动继续 ':'IR ')+version,body:notes.join('\n\n'),draft:dsh,prerelease:false}});
   } else if(!rel)throw Error('release not found');
   if(mode==='assets') {if(!dsh||!rel.draft)throw Error('uploads require matching draft');await inspectAssets(rel,true);}

@@ -34,7 +34,7 @@ assert.ok(app.includes("previewState.loading") && app.includes("正在按当前�
 assert.ok(css.includes(".rp-spin") && css.includes(".rp-progress"));
 assert.ok(app.includes("Number.isFinite(g.modelCount) ? g.modelCount : (g.models || []).length"));
 // Batch settings reuse the same native schema and segmented level controls.
-assert.ok(app.includes('groupSchema().filter(s=>!["name","id","members"].includes(s.key))'));
+assert.ok(app.includes('groupSchema().filter(s=>s.type!=="readonly")'));
 assert.ok(app.includes("data-batch-level"));
 assert.ok(host.includes('"rules", "weights", "effortMaps"') && host.includes("GROUP_JSON_FIELDS"));
 assert.ok(app.includes("native-segments"));

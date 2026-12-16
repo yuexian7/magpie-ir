@@ -37,7 +37,9 @@ import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURE
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
 import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockActive, newerLibraryJob, readLibraryLock, releaseLibraryLock, terminalLibraryJob, withLibraryGuard } from "./lib/library-job.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
+import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections } from "./lib/group-models.mjs";
+import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup } from "./lib/group-policy.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -71,7 +73,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.11.2";
+const VERSION = "0.12.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -480,7 +482,7 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
       const id = String(raw || "");
       if (!id || /\/(image|video|tts|embedding)s?\b|\b(?:image|video|tts|embedding|draw)[-_a-z0-9]*\b/i.test(id)) continue;
       const lib = index.lookup({ id, name: id });
-      const m = { id, name: lib?.name || id, rate: 1, rateSource: "library" };
+      const m = { id, name: id, rate: 1, rateSource: "library" };
       if (lib?.id) m.canonicalModelId = lib.id;
       const usd = lib?.prices?.usd;
       if (usd) m.cost = { input: usd.input, output: usd.output, cache: { read: usd.cacheRead, write: usd.cacheWrite } };
@@ -950,6 +952,8 @@ async function refresh(options, reason, readOpts = {}) {
     m.account = r.account;
   }
   enrichClassificationRows(data.rows, stored, modelLibrary, abilityScores);
+  // 组过滤只使用续航调用限制和 Magpie 原始模型能力摘要。
+  enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders });
   const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // 当前配置匹配到的仅聊天成员；不是请求级置后的执行证据。
   // 策略与请求钩子不共享实例；配套网关消费请求钩子提示，原版网关不消费。
@@ -1088,7 +1092,7 @@ async function refresh(options, reason, readOpts = {}) {
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
     currentGroups: publicGroups,
-    groupSettingsSchema: GROUP_SETTINGS,
+    groupSettingsSchema: GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)),
     // 压缩模型是本机保存的选择，不从 magpie 路由组规则反推。group 为 false 时
     // 页面会显示「保存」（旧版写过的规则还没迁移成插件组）。
     compressSaved: {
@@ -1434,34 +1438,8 @@ async function manageGroupCommit(options, run) {
   if (token <= (num(st.lastGroupCommit) || 0)) return;
   if (groupBusy) return;
   groupBusy = true;
-  await updateJob("groups", { phase: "saving", token, error: "" });
   try {
-    const file = join(options.configDir, "providers.json");
-    const beforeText = await readFile(file, "utf8");
-    const before = JSON.parse(beforeText);
-    const plans = normalizeGroupPlans(req.plans);
-    const library = await readModelLibrary(MODEL_LIBRARY);
-    // 先用最近生成的行数据做精确 placed 匹配；保存动作随后会强制刷新。
-    const pluginProviders = (await readJSONFile(join(options.configDir, "plugin-providers.json"))) || [];
-    const data = await collect({ providersJson: before, pluginProviders,
-      quota: (await readJSONFile(join(options.configDir, "quotas.json"))) || {}, quotaHistory: {}, creditsDaily: {}, settings: {}, ix: { days: {}, all: {} },
-      typeOverrides: options.typeOverrides || {}, scopes: options.scopes || {}, quotaPicks: options.quotaPicks || {},
-      perUnitDefaults: perUnitDefaultsOf(options) });
-    enrichProviderMetadata(data.rows, pluginProviders);
-    enrichClassificationRows(data.rows, options, library);
-    const committed = commitGroupPlans(before, plans, st.groupSnapshots || {}, { rows: data.rows, currentGroups: before.groups || [], library, classification: options.settings?.classification });
-    const latest = await readFile(file, "utf8");
-    if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重新打开方案后再保存");
-    await mkdir(join(DIR, "backups"), { recursive: true });
-    await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
-    await writeAtomic(file, JSON.stringify(committed.providersJson, null, 2) + "\n");
-    st.groupSnapshots = committed.snapshots;
-    st.lastGroupCommit = token;
-    await mutateState((s) => { s.groupSnapshots = committed.snapshots; s.lastGroupCommit = token; });
-    clearFileCache();
-    const count = Object.values(committed.snapshots).reduce((n, list) => n + list.length, 0);
-    await updateJob("groups", { phase: "done", token, count, error: "" });
-    await run("manual", { forceSave: true });
+    throw new Error("旧批量创建方案已停用；请新建 IR- 路由组并按真实模型统一选择成员");
   } catch (err) {
     st.lastGroupCommit = token;
     await mutateState((s) => { s.lastGroupCommit = token; });
@@ -1495,19 +1473,20 @@ async function syncGroupModels(options, run, explicit=false) {
   if(!selections || typeof selections!=="object" || Array.isArray(selections))return;
   groupModelsBusy=true;
   try {
+    if(explicit)assertIRGroupIds(Object.keys(selections));
     const file=join(options.configDir,"providers.json"), text=await readFile(file,"utf8"), before=JSON.parse(text);
     const script=await readFile(DATA_JS,"utf8");
     const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
     const library=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
     // Without a library every selection would be filtered away; wait for it.
     if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
-    const advanced=advanceProviderSelections(selections,st.groupModelProviders||{},library);
-    const clean={}; const known=new Set(library.map(m=>m.id));
+    const advanced=advanceProviderSelections(selections,st.groupModelProviders||{},library,Object.keys(selections).filter(isIRGroupId));
+    const clean={...(st.groupModelSelections||{})}; const known=new Set(library.map(m=>m.id));
     for(const [id,list] of Object.entries(advanced.selections)){
-      if(!Array.isArray(list) || !before.groups?.some(g=>String(g.id)===id))continue;
+      if(!isIRGroupId(id)||!Array.isArray(list) || !before.groups?.some(g=>String(g.id)===id))continue;
       clean[id]=[...new Set(list.map(String))].filter(id=>known.has(id));
     }
-    const result=reconcileSelectedModels(before,clean,data?.rows||[],st.groupModelOwnership||{},st.groupModelFilters||{});
+    const result=reconcileSelectedModels(before,clean,data?.rows||[],st.groupModelOwnership||{},st.groupModelFilters||{},Object.keys(advanced.selections).filter(isIRGroupId));
     const changed=JSON.stringify(result.config)!==JSON.stringify(before);
     if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
@@ -1534,13 +1513,22 @@ async function manageGroupEdit(options, run) {
   try {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
-    const before = JSON.parse(beforeText);
-    const ids = new Set(Array.isArray(req.ids) ? req.ids.map(String) : []);
-    if (!ids.size) throw new Error("没有选中路由组");
+    let before = JSON.parse(beforeText);
     const patch = req.patch && typeof req.patch === "object" ? req.patch : {};
+    assertGroupSettingsPatch(patch);
+    const requestedIds = Array.isArray(req.ids) ? req.ids.map(String) : [];
+    assertIRGroupIds(requestedIds);
+    for(const map of [req.selections,req.filters,req.providers])if(map&&typeof map==="object"&&!Array.isArray(map))assertIRGroupIds(Object.keys(map));
+    if(req.create===true){
+      if(requestedIds.length||Object.keys(patch).length||req.selections||req.filters||req.providers)throw new Error("新建路由组不接受自定义 ID、设置或成员");
+      const created=createIRGroup(before);before=created.config;requestedIds.push(created.id);
+    }
+    const ids = new Set(requestedIds);
+    if (!ids.size) throw new Error("没有选中路由组");
+    if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 IR- 路由组已隐藏或删除");
     let changed = 0;
     for (const g of before.groups || []) {
-      if (g.hidden === true || !ids.has(String(g.id))) continue;
+      if (!isIRGroupId(g.id) || g.hidden === true || !ids.has(String(g.id))) continue;
       for (const field of GROUP_EDIT_FIELDS) {
         if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
         const value = patch[field];
@@ -1585,10 +1573,12 @@ async function manageGroupEdit(options, run) {
       }
       changed++;
     }
-    if (!changed) throw new Error("选中的路由组都已隐藏或删除");
+    if (!changed && req.create !== true) throw new Error("选中的路由组都已隐藏或删除");
     let savedSelections, savedOwnership, savedFilters, savedProviders;
     if(req.selections && typeof req.selections==="object" && !Array.isArray(req.selections)){
       const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
+      if(!known.size)throw new Error("模型库尚未就绪，请先更新模型库");
+      for(const id of ids)if(!Array.isArray(req.selections[id]))throw new Error("请提交所选组的完整真实模型选择");
       savedSelections={...(st.groupModelSelections||{})};
       for(const id of ids)if(Array.isArray(req.selections[id]))savedSelections[id]=[...new Set(req.selections[id].map(String))].filter(id=>known.has(id));
       const script=await readFile(DATA_JS,"utf8"), data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
@@ -1607,7 +1597,7 @@ async function manageGroupEdit(options, run) {
         }
       }
       // Only reconcile selected groups; preserve ownership of native members.
-      savedFilters={...(st.groupModelFilters||{}),...(req.filters||{})};
+      savedFilters={...(st.groupModelFilters||{})};
       // 过滤规则是「添加模型」时的即时判断，不能把被过滤的模型写进持久排除表：
       // 旧实现一保存就把所有仅聊天/非图片模型记进 excluded，之后取消勾选也回不来。
       for(const id of ids){

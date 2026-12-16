@@ -12,6 +12,43 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-17：IR 路由组专属管理与真实模型选择（0.12.0）
+
+用户要求（原文）：
+
+1. > “续航估算页面的模型选择框，外面显示供应商的原模型名和ID，里面显示当前勾选的真实模型，以及匹配度最高的5个。”
+2. > “路由组页面的批量编辑旁边加一个新建路由组按钮，ID 锁定 IR-new1、IR-new2……自动递增。”
+3. > “插件只显示和修改 IR- 前缀的路由组；其它组既不显示也不支持修改。”
+4. > “IR 路由组统一按真实模型添加/删除，不能单个添加/删除供应商模型 ref。”
+5. > “两个过滤项要真的生效：禁止添加仅聊天模型要读续航估算页面的调用限制类型；仅添加支持图片输入要直接读 magpie 的模型配置数据。”
+
+### 根因
+
+- 模型选择框把“当前真实模型”的显示名/ID 覆盖到了框外，供应商原模型名与原始 ID 丢失；候选未去重、也没有把当前手动项补进候选。
+- 旧页面的“新建方案”走的是另一套 plan 机制，ID 为小写 ir-，保存时还会删快照里的非 IR 组；这与“只动 IR- 组”冲突。
+- 旧组编辑依赖 `groupKeptRefs` 和手工 members/placed 旁路，允许单独删除一个 ref；这不是“按真实模型统一增删”。
+- 「禁止添加仅聊天模型」读的是 `m.callLimit`，但宿主只在 refresh 的 `applyOverridesToRows` 之外没赋值，`lib/group-models.mjs` 在宿主侧永远读不到，过滤等于失效。
+- 「仅添加支持图片输入」读的是模型库 `realModel.input`，那是模型目录能力，不代表本地账号实际开了图片输入；Magpie 原始配置里的能力字段根本没被采集。
+
+### 改动
+
+- `page/app.js`：框外恢复供应商原名称与原始 apiId/id；框内显示当前勾选的真实模型（手动/自动/旧值/已失效仍保留身份），候选按匹配度去重取前 5，选中项在候选内不重复，仍支持全库供应商/名称/ID 搜索。新增测试 `test-real-model-picker.mjs`（VM 真实跑 chip/helpers/menu）。
+- 新增 `lib/group-policy.mjs`：`isIRGroupId` 严格区分大小写（只有大写 `IR-` 前缀算 IR 组；`ir-compress` 这类不是）、`assertIRGroupIds` 整批拒绝非 IR、`assertGroupSettingsPatch` 拒绝 members/placed/match/off/fast/ultra 等 ref 旁路、`createIRGroup` 自动 `IR-newN`（取现有最大编号 +1，不复用缺号）。
+- `host.js`：组编辑 `irGroupEdit.create=true` 新建（忽略用户自定义 ID）；编辑/选择/过滤/供应商映射只要混入非 IR 一律整批报错；`syncGroupModels` 只处理 IR 组，非 IR 组与 providers 原样保留；旧批量方案 `manageGroupCommit` 明确停用（不再用小写 ir- 生成或删旧快照）；`groupSettingsSchema` 过滤掉 ref 旁路字段；压缩组仍由「压缩模型设置」独立维护（继续使用原 ir-compress 组，不进 IR 路由组页面），避免出现第二个压缩组。
+- `lib/group-models.mjs`：`reconcileSelectedModels` 对 IR 组按所选真实模型统一重置 members/placed，并清空 match/off/fast/ultra，防止匹配规则或嵌套/原生引用把取消勾选的模型加回来。
+- 新增 `lib/group-filter-enrich.mjs`：`enrichGroupFilterRows` 在 refresh 后逐 ref 回填 `m.callLimit`（provider|apiId 优先，兼容内部 id；值可以是 `"chat"` 或 `{limit:"chat"}`，明确非 chat 也会覆盖旧值）和 Magpie 原始能力摘要 `m.magpieCapabilities`（只白名单 input/inputs/image/vision）与 `m.magpieSupportsImage` 严格布尔。providers.json 字段级优先，缺失才用 pluginProviders 补；`input:[]/image:false/vision:false` 绝不回退模型库能力。
+- `lib/group-models.mjs` 的 `supportsImage` 只认 `magpieSupportsImage` 或 Magpie 原始 input/inputs/image/vision，不再读 `realModel.input`。
+- 组页面：标题改“IR 路由组”，新增“新建路由组”按钮，卡片名称旁显示锁定 ID；“全部设置”批量项改为按 schema 遍历（补上 listedAs/output/noReroute/speed、sinkMode 三态、firstToken/patience=-1、空值和空数组可显式写入），select 用独立 `__ir_no_change__` sentinel 区分“不修改”。压缩标记组（note=压缩标记）不在组页面显示，避免两条写入口互相覆盖。
+- 新增/迁移测试：`test-ir-group-policy.mjs`、`test-group-batch.mjs`、`test-group-filter-enrich.mjs`、`test-real-model-picker.mjs`；`test-v0110-groups/test-group-publishers/test-v097-features/test-v076-compact/test-v091-fixes` 迁移到 IR 语义但保留非 IR 完整不改的核心断言。
+
+### 以后注意（防回归）
+
+- IR 组判定必须严格大小写敏感，只认 `IR-`；任何写入口（含批量 ids、selections/filters/providers 的 key、压缩组）都要在宿主端再校验一次，页面过滤不能当作安全边界。
+- IR 组员的唯一来源是“真实模型选择”；保存时统一重置 members/placed，并清 match/off/fast/ultra。不要再加任何按 ref 单删的入口或 members/placed 手工编辑。
+- 过滤开关是“添加时判断”，不要再写持久排除表；“仅聊天”只认续航页同一份 callLimits（provider|apiId），“图片输入”只认 Magpie 原始配置，绝不能拿模型库能力兜底。
+- 新建组 ID 只能由宿主生成 `IR-newN`，页面传的 ID 一律忽略；用户可改显示名，但 ID 不变。
+- 压缩组由“压缩模型设置”独立维护，不能出现在 IR 路由组页面，否则统一成员对账会清掉它的 ref。
+
 ## 2026-12-07 用户反馈（0.7.4 修复目标）
 
 1. > “预览路由顺序还是只有第一个路由组才有模型，其它都是0个模型。这个预览路由顺序不需要提前算的，点开预览路由顺序的路由组的时候你再去计算顺序就行了，因为实际路由顺序也不可能是一模一样的，可能剩余额度稍微动一点顺序就会变，所以临时算预览顺序就行，结果没出来前用转动的小圈圈展示。”

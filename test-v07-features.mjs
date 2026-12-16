@@ -273,11 +273,11 @@ const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(val
 write("providers.json", {
   providers: [{ id: "p", models: ["m"] }],
   groups: [
-    { id: "g1", name: "组一", routing: "IR/smart", placed: ["p/m"], members: [] },
-    { id: "g2", name: "组二", routing: "IR/smart", placed: [], members: [] },
-    { id: "g3", name: "隐藏组", hidden: true, routing: "IR/smart", placed: [], members: [] },
+    { id: "IR-g1", name: "组一", routing: "IR/smart", placed: ["p/m"], members: [] },
+    { id: "IR-g2", name: "组二", routing: "IR/smart", placed: [], members: [] },
+    { id: "IR-g3", name: "隐藏组", hidden: true, routing: "IR/smart", placed: [], members: [] },
   ],
-  groupOrder: ["g1", "g2", "g3"],
+  groupOrder: ["IR-g1", "IR-g2", "IR-g3"],
 });
 write("plugin-providers.json", [{ id: "p", name: "P", accounts: [{ accountId: "a" }], models: [{ id: "m", name: "M", rate: 1 }] }]);
 write("quotas.json", { "p/a": { quota: { plan: "订阅", windows: [{ name: "通用", limit: 1000, amount: 1000, display: "已用 1000 / 1000 积分" }] } } });
@@ -332,7 +332,7 @@ const data = await waitFor(() => (existsSync(join(WORK, "page", "data.js")) ? da
 await waitFor(() => (existsSync(join(WORK, "page", "fingerprints.js")) ? true : null), "指纹脚本");
 await waitFor(() => (existsSync(join(WORK, ".ir-estimates.json")) ? true : null), "估算缓存");
 ok("旧版 1 万的默认值被丢掉", data && !(data.perUnitDefaults || {})["p|a"]);
-ok("隐藏路由组不进页面数据", data && !(data.groups || []).some((g) => g.id === "g3"));
+ok("隐藏路由组不进页面数据", data && !(data.groups || []).some((g) => g.id === "IR-g3"));
 ok("指纹历史脚本已发布", existsSync(join(WORK, "page", "fingerprints.js")));
 // 指定过实际模型的行，页面数据里要带着它，界面才能标出来。
 const actualModel = data && data.rows[0] && data.rows[0].models[0] && data.rows[0].models[0].actual;
@@ -358,30 +358,26 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
 // 批量编辑：一次改多个组的上下文窗口与路由方式。
 {
   const token = Date.now();
-  options = { ...options, irGroupEdit: { token, ids: ["g1", "g2"], patch: {
+  options = { ...options, irGroupEdit: { token, ids: ["IR-g1", "IR-g2"], patch: {
     context: 128000, routing: "IR/cheap", affinity: "off",
-    note: "批量说明", family: "gpt", effort: "high", classifier: "group/code", pick: "p/m",
+    note: "批量说明", family: "gpt", effort: "high",
     sink: true, noSink: false, firstToken: 1200, patience: 2, compact: 90000,
-    classifyImage: true, unlists: false, levels: ["low", "high"], match: ["*flash*"],
-    off: ["p/hidden-one"], fast: ["p/m"], ultra: ["p/m2"],
-    classifierMore: ["group/extra"], classifyPrompt: "分类说明", disabled: false,
-    redact: "secret", template: "tpl", rules: [{ when: "x", group: "g" }],
-    weights: { quality: 1 }, effortMaps: { high: "p/m" },
+    classifyImage: true, unlists: false, levels: ["low", "high"],
+    classifyPrompt: "分类说明", disabled: false,
+    redact: "secret", template: "tpl",
   } } };
   publish();
   await new Promise((r) => setTimeout(r, 1600));
   const providers = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
-  const g1 = providers.groups.find((g) => g.id === "g1");
-  const g2 = providers.groups.find((g) => g.id === "g2");
-  const g3 = providers.groups.find((g) => g.id === "g3");
+  const g1 = providers.groups.find((g) => g.id === "IR-g1");
+  const g2 = providers.groups.find((g) => g.id === "IR-g2");
+  const g3 = providers.groups.find((g) => g.id === "IR-g3");
   eq("批量编辑写入路由方式", g1?.routing, "IR/cheap");
   eq("批量编辑写入上下文窗口", g1?.context, 128000);
   eq("批量编辑写入会话保持", g1?.affinity, "off");
   eq("批量编辑写入说明", g1?.note, "批量说明");
   eq("批量编辑写入家族", g1?.family, "gpt");
   eq("批量编辑写入推理强度", g1?.effort, "high");
-  eq("批量编辑写入分类器", g1?.classifier, "group/code");
-  eq("批量编辑写入首选模型", g1?.pick, "p/m");
   eq("批量编辑写入承接压缩", g1?.sink, true);
   eq("批量编辑清除不接压缩", g1?.noSink, false);
   eq("批量编辑写入首字等待", g1?.firstToken, 1200);
@@ -390,18 +386,10 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
   eq("批量编辑写入图片分类", g1?.classifyImage, true);
   eq("批量编辑写入模型列表显示", g1?.unlists, false);
   eq("批量编辑写入推理档位", g1?.levels?.join(","), "low,high");
-  eq("批量编辑写入匹配规则", g1?.match?.join(","), "*flash*");
-  eq("批量编辑写入停用成员", g1?.off?.join(","), "p/hidden-one");
-  eq("批量编辑写入快速成员", g1?.fast?.join(","), "p/m");
-  eq("批量编辑写入极速成员", g1?.ultra?.join(","), "p/m2");
-  eq("批量编辑写入分类器追加", g1?.classifierMore?.join(","), "group/extra");
   eq("批量编辑写入分类提示", g1?.classifyPrompt, "分类说明");
   eq("批量编辑写入停用状态", g1?.disabled, false);
   eq("批量编辑写入脱敏", g1?.redact, "secret");
   eq("批量编辑写入模板", g1?.template, "tpl");
-  eq("批量编辑写入规则 JSON", g1?.rules?.[0]?.when, "x");
-  eq("批量编辑写入权重 JSON", g1?.weights?.quality, 1);
-  eq("批量编辑写入档位映射 JSON", g1?.effortMaps?.high, "p/m");
   eq("第二个组同样被改", g2?.context, 128000);
   eq("隐藏组不在批量范围内", g3?.context, undefined);
   ok("改前有备份", existsSync(join(WORK, "backups")) && readdirSync(join(WORK, "backups")).some((f) => f.startsWith("providers-")));
@@ -415,10 +403,10 @@ ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Obje
 
 // 0.9.8 single-group editor: empty values clear old settings, switch shares disabled.
 {
-  const token=Date.now();options={...options,irGroupEdit:{token,ids:["g1"],patch:{name:"已修改名称",note:"",affinity:"",off:[],match:[],disabled:true,context:0}}};publish();
+  const token=Date.now();options={...options,irGroupEdit:{token,ids:["IR-g1"],patch:{name:"已修改名称",note:"",affinity:"",disabled:true,context:0}}};publish();
   await waitFor(()=>{const j=JSON.parse(readFileSync(join(WORK,"page","jobs.js"),"utf8").replace(/^window\.__IR_JOBS__\s*=\s*/,"").replace(/;\s*$/, ""));return j.groupsEdit?.token===token&&j.groupsEdit.phase==="done";},"单组编辑回执");
-  const g=JSON.parse(readFileSync(join(CFG,"providers.json"),"utf8")).groups.find(g=>g.id==="g1");
-  eq("单组名称保存",g.name,"已修改名称");eq("说明允许清空",g.note,"");eq("会话保持恢复自动",g.affinity,"");eq("成员停用允许清空",g.off,[]);eq("匹配规则允许清空",g.match,[]);eq("开关修改原生disabled",g.disabled,true);eq("窗口允许归零",g.context,0);
+  const g=JSON.parse(readFileSync(join(CFG,"providers.json"),"utf8")).groups.find(g=>g.id==="IR-g1");
+  eq("单组名称保存",g.name,"已修改名称");eq("说明允许清空",g.note,"");eq("会话保持恢复自动",g.affinity,"");eq("开关修改原生disabled",g.disabled,true);eq("窗口允许归零",g.context,0);
 }
 await plugin.dispose?.();
 // 保留隔离临时工作树供失败诊断；不永久删除夹具。
