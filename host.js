@@ -38,8 +38,9 @@ import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRA
 import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockActive, newerLibraryJob, readLibraryLock, releaseLibraryLock, terminalLibraryJob, withLibraryGuard } from "./lib/library-job.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
-import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections } from "./lib/group-models.mjs";
+import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
+import {renameIRGroup,renameGroupState} from "./lib/group-id.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -78,7 +79,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.7";
+const VERSION = "0.12.8";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -810,11 +811,11 @@ async function bootQuickSkip(options) {
 // 每轮只扫新增的少量归档，游标写在插件自己目录里；扫描失败不影响刷新。
 let activityBusy = false;
 let activityLastAt = 0;
-async function recordActivity({ cfg, stored, chatOnlyByGroup }) {
+async function recordActivity({ cfg, stored, chatOnlyByGroup, force=false }) {
   if (activityBusy) return;
   // 宿主可能几秒启动一次：目录扫描不能跟着每次刷新走。
   const now = Date.now();
-  if (now - activityLastAt < 60000) return;
+  if (now - activityLastAt < (force?4000:60000)) return;
   activityLastAt = now;
   activityBusy = true;
   try {
@@ -823,9 +824,10 @@ async function recordActivity({ cfg, stored, chatOnlyByGroup }) {
       archiveDir: join(cfg, "request-archive"),
       cursor,
       cap: 40,
+      latest: true,
       settings: (stored && stored.settings) || {},
       chatOnlyByGroup,
-      compressGroup: String((stored && stored.compressGroup) || "ir-compress"),
+      compressGroup: String((stored && stored.compressGroup) || "IR-compress"),
     });
     for (const ev of res.events) {
       log.op("activity." + ev.feature, {
@@ -833,6 +835,7 @@ async function recordActivity({ cfg, stored, chatOnlyByGroup }) {
       });
     }
     if (res.cursor && res.cursor !== cursor) await writeActivityCursor(ACTIVITY_FILE, res.cursor);
+    await log.flush();
   } catch (err) {
     log.warn("activity scan failed", { msg: err && err.message });
   } finally {
@@ -840,6 +843,18 @@ async function recordActivity({ cfg, stored, chatOnlyByGroup }) {
   }
 }
 
+let observationsBusy=false;
+async function publishObservations(options,force=false){
+  if(observationsBusy)return;observationsBusy=true;
+  try{
+    const st=await loadState();
+    let chatOnlyByGroup=null;try{const script=await readFile(DATA_JS,"utf8");const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));const config=JSON.parse(await readFile(join(options.configDir,"providers.json"),"utf8"));if(Array.isArray(data.rows))chatOnlyByGroup=buildChatOnlyByGroup(config.groups||[],data.rows,options.callLimits||{},options.settings?.routeScopes?.chatLimit==="ir"?"ir":"all");}catch{}
+    if(chatOnlyByGroup)await recordActivity({cfg:options.configDir,stored:{...options,compressGroup:st.compressGroup},chatOnlyByGroup,force});
+    await log.flush();
+    const activity={};for(const feature of ACTIVITY_FEATURES)activity[feature]=await readOps(LOG_FILE,"activity."+feature,5);
+    await writeIfChanged(join(PAGE,"observations.js"),"window.__IR_ACTIVITY__ = "+JSON.stringify({activity})+";\n");
+  }catch(err){log.warn("observations refresh failed",{msg:err?.message});}finally{observationsBusy=false;}
+}
 async function refresh(options, reason, readOpts = {}) {
   const cfg = options?.configDir || null;
   if (!cfg) { log.warn("no config dir"); return null; }
@@ -975,8 +990,8 @@ async function refresh(options, reason, readOpts = {}) {
   const publicGroups = visibleGroups.filter(g => g.hidden !== true).map((g) => ({
     id: g.id, name: g.name, hidden: g.hidden === true, match: g.match || [], placed: g.placed || [],
     members: g.members || [],
-    routing: g.routing || "order", affinity: g.affinity || "", context: g.context || 0,
-    levels: g.levels || [], unlists: g.unlists !== false,
+    routing: g.routing ?? "", affinity: g.affinity ?? "", context: g.context || 272000,
+    levels: g.levels || [], unlists: g.unlists === true,
     modelCount: countByGroup.get(String(g.id)) || 0,
     // 批量编辑要能看到并改回 magpie 路由组的其它设置；keys/accounts 是凭据，不公开。
     listedAs:g.listedAs||"", output:g.output||0, noReroute:g.noReroute===true, speed:g.speed||"",
@@ -1064,12 +1079,14 @@ async function refresh(options, reason, readOpts = {}) {
   // 四项功能的最近生效记录：直接从插件日志读，不另存状态文件。
   const activity = {};
   for (const feature of ACTIVITY_FEATURES) {
-    try { activity[feature] = await readOps(LOG_FILE, "activity." + feature, 10); }
+    try { activity[feature] = await readOps(LOG_FILE, "activity." + feature, 5); }
     catch { activity[feature] = []; }
   }
+  await writeIfChanged(join(PAGE,"observations.js"),"window.__IR_ACTIVITY__ = "+JSON.stringify({activity})+";\n");
 
   const payload = {
     v: VERSION,
+    providerSig,
     // page/app.js 用它拼路由方式键；不要写死 "IR/"，正式安装实际是包名前缀。
     routingPrefix: ROUTING_PREFIX,
     at: data.generatedAt,
@@ -1476,10 +1493,10 @@ const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
 const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
 let groupModelsBusy=false;
 async function syncGroupModels(options, run, explicit=false) {
-  if(groupModelsBusy)return;
+  if(groupModelsBusy||groupEditBusy||compressBusy)return;
   const req=options?.irGroupModels, token=num(req?.token)||0, st=await loadState();
   if(explicit && (!token || token<= (st.lastGroupModels||0)))return;
-  const selections=explicit ? req.selections : st.groupModelSelections;
+  const selections=explicit ? req.selections : st.groupModelSelections||{};
   if(!selections || typeof selections!=="object" || Array.isArray(selections))return;
   groupModelsBusy=true;
   try {
@@ -1488,25 +1505,35 @@ async function syncGroupModels(options, run, explicit=false) {
     const script=await readFile(DATA_JS,"utf8");
     const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
     const library=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
+    if(data.providerSig && data.providerSig!==await providerSigOf(options.configDir))throw new Error("模型目录已变化，请先刷新数据再同步路由组");
+    const snapshotRefs=new Set((data.rows||[]).flatMap(r=>(r.models||[]).map(m=>r.providerId+"/"+m.id)));
+    const currentRefs=normalizeModelRefs((before.providers||[]).filter(p=>!p.disabled&&!p.off&&!p.hidden&&!p.noModels).flatMap(p=>(p.models||[]).filter(m=>typeof m==="string"||!m.disabled&&!m.off).map(m=>p.id+"/"+(typeof m==="string"?m:m.id))),data.rows||[]);
+    if(currentRefs.some(ref=>!snapshotRefs.has(ref)))throw new Error("模型快照不完整，保留原路由组，请刷新数据");
     // Without a library every selection would be filtered away; wait for it.
     if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
-    const advanced=advanceProviderSelections(selections,st.groupModelProviders||{},library,Object.keys(selections).filter(isIRGroupId));
-    const clean={...(st.groupModelSelections||{})}; const known=new Set(library.map(m=>m.id));
-    for(const [id,list] of Object.entries(advanced.selections)){
-      if(!isIRGroupId(id)||!Array.isArray(list) || !before.groups?.some(g=>String(g.id)===id))continue;
-      clean[id]=[...new Set(list.map(String))].filter(id=>known.has(id));
+    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows)});
+    const clean=result.selections,advanced={providers:result.providers};
+    let compressId=st.compressGroup,compressModels=st.compressModels;
+    const compress=result.config.groups?.find(g=>g.id===st.compressGroup&&g.note===COMPRESS_MARK);
+    if(compress&&Array.isArray(data?.rows)){
+      if(!isIRGroupId(compress.id)){let candidate="IR-compress",n=0;while(result.config.groups.some(g=>g!==compress&&g.id===candidate))candidate="IR-compress-"+(++n);result.config=renameIRGroup(result.config,compress.id,candidate,true);compressId=candidate;}
+      const live=new Set((data.rows||[]).flatMap(r=>(r.models||[]).map(m=>r.providerId+"/"+m.id)));
+      compressModels=normalizeCompressRefs(st.compressModels||compress.members,data.rows).filter(ref=>live.has(ref));
+      const group=result.config.groups.find(g=>g.id===compressId);group.members=compressModels.slice();group.placed=compressModels.slice();
     }
-    const result=reconcileSelectedModels(before,clean,data?.rows||[],st.groupModelOwnership||{},st.groupModelFilters||{},Object.keys(advanced.selections).filter(isIRGroupId));
+    for(const g of result.config.groups||[])if(isIRGroupId(g.id)&&!g.context)g.context=272000;
     const changed=JSON.stringify(result.config)!==JSON.stringify(before);
     if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
       await mkdir(join(DIR,"backups"),{recursive:true});
       await writeFile(join(DIR,"backups","group-models-"+Date.now()+".json"),text);
+      if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
       await writeAtomic(file,JSON.stringify(result.config,null,2)+"\n");clearFileCache();
     }
-    const stateChanged=JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean)||JSON.stringify(st.groupModelProviders||{})!==JSON.stringify(advanced.providers)||JSON.stringify(st.groupModelOwnership||{})!==JSON.stringify(result.ownership);
-    if(explicit || stateChanged)await mutateState(s=>{s.groupModelSelections=clean;s.groupModelProviders=advanced.providers;s.groupModelOwnership=result.ownership;if(explicit)s.lastGroupModels=token;});
+    const stateChanged=JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean)||JSON.stringify(st.groupModelProviders||{})!==JSON.stringify(advanced.providers)||JSON.stringify(st.groupModelOwnership||{})!==JSON.stringify(result.ownership)||st.compressGroup!==compressId||JSON.stringify(st.compressModels)!==JSON.stringify(compressModels);
+    if(explicit || stateChanged)await mutateState(s=>{s.groupModelSelections=clean;s.groupModelProviders=advanced.providers;s.groupModelOwnership=result.ownership;s.compressGroup=compressId;s.compressModels=compressModels;if(explicit)s.lastGroupModels=token;});
     if(explicit){await updateJob("groupsEdit",{phase:"done",token,count:result.added,error:""});await run("manual",{forceSave:true});}
+    if(changed)log.op("route-groups.auto-sync",{added:result.added,removed:result.removed});
     return changed||stateChanged;
   } catch(err) {if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:err.message});else log.warn("group model sync failed",{msg:err.message});}
   finally {groupModelsBusy=false;}
@@ -1517,9 +1544,9 @@ async function manageGroupEdit(options, run) {
   if (!token) return;
   const st = await loadState();
   if (token <= (num(st.lastGroupEdit) || 0)) return;
-  if (groupEditBusy) return;
+  if (groupEditBusy || groupModelsBusy || compressBusy) return;
   groupEditBusy = true;
-  await updateJob("groupsEdit", { phase: "saving", token, error: "", createdGroup: null, deletedIds: [] });
+  await updateJob("groupsEdit", { phase: "saving", token, error: "", createdGroup: null, deletedIds: [], renamedGroup:null });
   try {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
@@ -1534,6 +1561,8 @@ async function manageGroupEdit(options, run) {
       const created=createIRGroup(before);before=created.config;requestedIds.push(created.id);
     }
     const ids = new Set(requestedIds);
+    const renameFrom=requestedIds[0],renameTo=req.renameTo;
+    if(renameTo && (req.create||req.delete||requestedIds.length!==1))throw new Error("修改 ID 只能操作一个现有路由组");
     if (!ids.size) throw new Error("没有选中路由组");
     if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 IR- 路由组已隐藏或删除");
     if(req.delete===true){
@@ -1594,7 +1623,10 @@ async function manageGroupEdit(options, run) {
       if(!known.size)throw new Error("模型库尚未就绪，请先更新模型库");
       for(const id of ids)if(!Array.isArray(req.selections[id]))throw new Error("请提交所选组的完整真实模型选择");
       savedSelections={...(st.groupModelSelections||{})};
-      for(const id of ids)if(Array.isArray(req.selections[id]))savedSelections[id]=[...new Set(req.selections[id].map(String))].filter(id=>known.has(id));
+      for(const id of ids)if(Array.isArray(req.selections[id])){
+        if(req.selections[id].some(model=>!known.has(String(model))))throw new Error("选中的真实模型尚未完整载入模型库，保留原组，请更新模型库后重试");
+        savedSelections[id]=[...new Set(req.selections[id].map(String))];
+      }
       const script=await readFile(DATA_JS,"utf8"), data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
       if(req.providers && typeof req.providers==="object" && !Array.isArray(req.providers)){
         savedProviders={...(st.groupModelProviders||{})};
@@ -1622,19 +1654,26 @@ async function manageGroupEdit(options, run) {
       const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids]);
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }
+    if(renameTo){
+      before=renameIRGroup(before,renameFrom,renameTo);
+      if(renameFrom!==renameTo)for(const map of [savedSelections,savedOwnership,savedFilters,savedProviders])if(map&&Object.hasOwn(map,renameFrom)){map[renameTo]=map[renameFrom];delete map[renameFrom];}
+    }
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
     await mkdir(join(DIR, "backups"), { recursive: true });
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
+    if(await readFile(file,"utf8")!==beforeText)throw new Error("路由组刚在 magpie 中变化，请重试");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
     await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders;
       if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"])for(const id of ids)if(s[key])delete s[key][id];
+      if(renameTo)renameGroupState(s,renameFrom,renameTo);
+      if(ids.has(st.compressGroup)&&req.selections){const group=before.groups.find(g=>g.id===(renameTo||st.compressGroup));if(group)s.compressModels=(group.members||[]).slice();}
     });
     clearFileCache();
     // Publish the saved group itself: a short-lived host may stop before data.js refreshes.
     const createdGroup=req.create===true?before.groups.find(g=>g.id===requestedIds[0]):null;
-    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[] });
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:before.groups.find(g=>g.id===renameTo)}:null });
     try {await run("manual", { forceSave: true });}
     catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {
@@ -1985,7 +2024,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
   }
   let group = old;
   if (!group) {
-    let base = "ir-compress", n = 0, candidate = base;
+      let base = "IR-compress", n = 0, candidate = base;
     while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
     let name = "IR 压缩模型", k = 2;
     while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
@@ -1996,6 +2035,8 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
   group.hidden = false;
   group.disabled = false;
   group.note = COMPRESS_MARK;
+  if(!isIRGroupId(group.id)){let candidate="IR-compress",n=0;while(groups.some(g=>g!==group&&g.id===candidate))candidate="IR-compress-"+(++n);group.id=candidate;}
+  if(!group.context)group.context=272000;
   // 先清空旧成员，再填入本次的模型。
   group.members = [];
   group.placed = [];
@@ -2018,7 +2059,7 @@ async function manageCompressRule(options, run) {
   // 重启宿主，若在动手前就记成「已处理」，新宿主会直接跳过，删掉的模型就会
   // 继续留在压缩组里。
   if (token <= (num(st.lastCompressToken) || 0)) return;
-  if (compressBusy) return;
+  if (compressBusy || groupEditBusy || groupModelsBusy) return;
   compressBusy = true;
   await updateJob("compress", { phase: "running", token, error: "" });
   try {
@@ -2065,7 +2106,13 @@ async function manageCompressRule(options, run) {
     const freshBefore = JSON.stringify(fresh, null, 2) + "\n";
     const freshGroup = findOurGroup(fresh.groups);
     let removedRules = dropOursRules(fresh.groups);
-    const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), freshGroup, on, keptModels);
+    const previousCompressId=freshGroup?.id;
+    if(previousCompressId&&!isIRGroupId(previousCompressId)){
+      let candidate="IR-compress",n=0;while(fresh.groups.some(g=>g!==freshGroup&&g.id===candidate))candidate="IR-compress-"+(++n);
+      Object.assign(fresh,renameIRGroup(fresh,previousCompressId,candidate,true));
+    }
+    const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), findOurGroup(fresh.groups), on, keptModels);
+    if(Array.isArray(fresh.groupOrder)&&previousCompressId&&result.gid)fresh.groupOrder=fresh.groupOrder.map(id=>id===previousCompressId?result.gid:id);
     const nextText = JSON.stringify(fresh, null, 2) + "\n";
     const changed = nextText !== freshBefore;
     // 组没变但状态变了（例如组已存在、这次只是把开关打开），也必须重算
@@ -2226,6 +2273,9 @@ export default function IntelligentRoutingPlugin(input, options) {
   timers.push(t0);
 
   // 双侧测试共享桥接 proof；独立轻量轮询，不能等 10 秒待办/数据刷新。
+  void publishObservations(opts,true);
+  const observationsWatch=setInterval(()=>{if(!disposed)void publishObservations(opts,true);},5000);
+  if(observationsWatch.unref)observationsWatch.unref();timers.push(observationsWatch);
   const bridgeWatch = setInterval(() => { if (!disposed) void manageBridge(opts, hostEpoch); }, 5000);
   if (bridgeWatch.unref) bridgeWatch.unref();
   timers.push(bridgeWatch);

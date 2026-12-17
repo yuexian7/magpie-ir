@@ -814,6 +814,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .native-setting { display:grid; grid-template-columns:130px minmax(0,1fr); gap:18px; padding:12px 0; border-bottom:1px solid var(--line); align-items:start; }
 .native-setting > label {padding-top:7px; font-size:13px; color:var(--muted);}
 .native-setting input {width:100%; max-width:650px;}
+.group-id-input {display:flex;align-items:center;gap:0;max-width:650px;}
+.group-id-input > span {padding:7px 10px;background:var(--bg-2);border:1px solid var(--line-2);border-right:0;border-radius:5px 0 0 5px;font-family:var(--code);}
+.group-id-input > input {border-radius:0 5px 5px 0;min-width:0;}
 .native-segments { display:flex; flex-wrap:wrap; gap:6px; }.native-pill {border-radius:999px;}
 .native-pill.on {background:var(--accent-soft);border-color:var(--accent);color:var(--accent);}
 .group-model-picker {overflow:hidden !important;display:flex;flex-direction:column; max-height:min(70vh,600px)!important;}

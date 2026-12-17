@@ -23,9 +23,9 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   const stale = Array.from({ length: 18 }, (_, i) => "p/old" + i);
   write("providers.json", {
     providers: [{ id: "p" }],
-    groups: [{ id: "ir-compress", name: "IR 压缩模型", note: "IR 插件：上下文压缩模型（自动维护）",
+    groups: [{ id: "IR-compress", name: "IR 压缩模型", note: "IR 插件：上下文压缩模型（自动维护）",
       routing: "magpie-intelligent-routing/IRCompact", members: stale, placed: stale, match: [], rules: [] }],
-    groupOrder: ["ir-compress"],
+    groupOrder: ["IR-compress"],
   });
   write("plugin-providers.json", [{ id: "p", name: "Provider", accounts: [{ accountId: "a" }], models: [
     { id: "m0", name: "M0", rate: 1 }, { id: "m1", name: "M1", rate: 1 },
@@ -64,10 +64,10 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   Object.assign(options, { irCompressRule: { token, enabled: true, models: ["p/m0", "p/m1"] } });
   publish();
   await waitFor(() => {
-    const g = (providers().groups || []).find((x) => x.id === "ir-compress");
+    const g = (providers().groups || []).find((x) => x.id === "IR-compress");
     return g && Array.isArray(g.members) && g.members.length === 2;
   }, "compress group rewritten");
-  const g = (providers().groups || []).find((x) => x.id === "ir-compress");
+  const g = (providers().groups || []).find((x) => x.id === "IR-compress");
   assert.deepEqual(g.members, ["p/m0", "p/m1"], "旧成员必须被清掉，只留这次勾选的");
   assert.deepEqual(g.placed, ["p/m0", "p/m1"], "placed 也要一起换掉");
   assert.deepEqual(g.match, [], "match 要清空");
@@ -132,10 +132,10 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   Object.assign(options, { irCompressRule: { token, enabled: true, models: ['p/m0', 'p/m1'] } });
   publish();
   await waitFor(() => {
-    const gg = (providers().groups || []).find((x) => x.id === 'ir-compress');
+    const gg = (providers().groups || []).find((x) => x.id === 'IR-compress');
     return gg && Array.isArray(gg.members);
   }, 'compress group written');
-  const gg = (providers().groups || []).find((x) => x.id === 'ir-compress');
+  const gg = (providers().groups || []).find((x) => x.id === 'IR-compress');
   assert.deepEqual(gg.members, ['p/m0'], '已经下架的模型必须被剔除，页面渲染不出来所以用户没法取消勾选');
   assert.equal(gg.members.includes('p/m1'), false, '失效模型还在组里');
   // 状态是 providers.json 写成功之后才提交的：等 token 记下来再断言，

@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+import {renameIRGroup,renameGroupState} from "./lib/group-id.mjs";
+import {createIRGroup,deleteIRGroups,assertIRGroupIds,assertGroupSettingsPatch,isIRGroupId} from "./lib/group-policy.mjs";
+const host=readFileSync("host.js","utf8");
+let text=JSON.stringify({providers:[{id:"keep"}],groups:[{id:"IR-old",name:"普通名称",members:[]},{id:"IR-parent",members:["group/IR-old"]}],groupOrder:["IR-old"]}),job,saved={groupModelSelections:{"IR-old":[]},compressGroup:"IR-old"};
+const ctx={num:Number,loadState:async()=>saved,updateJob:async(_k,p)=>job={...job,...p},join:(...p)=>p.join("/"),readFile:async()=>text,writeAtomic:async(_f,v)=>text=v,mkdir:async()=>{},writeFile:async()=>{},mutateState:async fn=>fn(saved),clearFileCache:()=>{},DIR:"owned",assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,deleteIRGroups,isIRGroupId,renameIRGroup,renameGroupState,GROUP_EDIT_FIELDS:["context"],GROUP_INT_FIELDS:new Set(["context"]),GROUP_LIST_FIELDS:new Set(),groupModelsBusy:false,compressBusy:false,groupEditBusy:false};
+vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),host.indexOf("// ---------------------------------------------------------------- 模型指纹"))+";this.manage=manageGroupEdit",ctx);
+await ctx.manage({configDir:"fixture",irGroupEdit:{token:1,ids:["IR-old"],patch:{context:272000},renameTo:"IR-code"}},async()=>{});
+assert.equal(job.phase,"done");assert.equal(job.renamedGroup.from,"IR-old");assert.equal(job.renamedGroup.group.id,"IR-code");assert.equal(job.renamedGroup.group.context,272000);
+assert.equal(JSON.parse(text).groups[1].members[0],"group/IR-code");assert.equal(saved.compressGroup,"IR-code");assert.deepEqual(saved.groupModelSelections["IR-code"],[]);assert.equal(saved.groupModelSelections["IR-old"],undefined);
+await ctx.manage({configDir:"fixture",irGroupEdit:{token:2,ids:["IR-code"],patch:{},renameTo:"IR-parent"}},async()=>{});assert.equal(job.phase,"error");assert.equal(JSON.parse(text).groups[0].id,"IR-code");
+ctx.readModelLibrary=async()=>({models:[{id:"pub/other"}]});ctx.MODEL_LIBRARY="library";
+await ctx.manage({configDir:"fixture",irGroupEdit:{token:3,ids:["IR-code"],patch:{},selections:{"IR-code":["pub/missing"]}}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/完整/);assert.equal(JSON.parse(text).groups[0].id,"IR-code");
+console.log("host rename: atomic identity/ref/order/default/state update and collision failure PASS");

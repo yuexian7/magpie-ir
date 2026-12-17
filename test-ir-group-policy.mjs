@@ -11,7 +11,7 @@ const foreign={id:"ir-compress",members:["old/x"],placed:["old/x"],match:["*"],r
 const config={providers:[{id:"keep",models:[{id:"real"}]}],groups:[foreign,{id:"IR-new1",members:["p/one","old/native","group/other"],placed:["q/two"],match:["*"],off:["q/two"]},{id:"IR-new3",members:[],placed:[]}],groupOrder:["ir-compress","IR-new1","IR-new3"]};
 const original=JSON.stringify(config),rows=[{providerId:"p",models:[{id:"one",realModel:{id:"real-a"}}]},{providerId:"q",models:[{id:"two",libraryId:"real-a"},{id:"three",libraryId:"real-b"}]}];
 assert.equal(createIRGroup({groups:[{id:"IR-new1"},{id:"IR-new7"},{id:"ir-new9"}]}).id,"IR-new8");
-const created=createIRGroup(config);assert.equal(created.id,"IR-new4");assert.deepEqual(created.config.groups.at(-1),{id:"IR-new4",name:"IR-new4",members:[],placed:[]});
+const created=createIRGroup(config);assert.equal(created.id,"IR-new4");assert.deepEqual(created.config.groups.at(-1),{id:"IR-new4",name:"IR-new4",members:[],placed:[],context:272000});
 assert.equal(JSON.stringify(config),original);assert.deepEqual(created.config.providers,config.providers);
 let result=reconcileSelectedModels(config,{"IR-new1":["real-a"],"ir-compress":[]},rows);
 assert.deepEqual(result.config.groups[0],foreign);assert.deepEqual(result.config.providers,config.providers);

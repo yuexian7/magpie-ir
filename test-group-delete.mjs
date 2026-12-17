@@ -10,7 +10,7 @@ for(const field of ["members","placed","off","fast","ultra","compact"]){const co
 for(const ref of ["magpie/group/IR-new2","  group/IR-new2  "," magpie/group/IR-new2:high "]){const config=structuredClone(original);config.groups[0].members=[ref];assert.throws(()=>deleteIRGroups(config,["IR-new2"]),/引用/);}
 const host=readFileSync("host.js","utf8"),app=readFileSync("page/app.js","utf8");
 let text=JSON.stringify(original),saved={groupModelSelections:{"IR-new2":["m"]},groupModelOwnership:{"IR-new2":{}},groupModelFilters:{"IR-new2":{}},groupModelProviders:{"IR-new2":{}}},job,writes=0,backups=0;
-const ctx={num:Number,loadState:async()=>saved,updateJob:async(_k,p)=>{job={...job,...p};},join:(...p)=>p.join("/"),readFile:async()=>text,writeAtomic:async(_f,v)=>{writes++;text=v;},mkdir:async()=>{},writeFile:async()=>{backups++;},mutateState:async fn=>fn(saved),clearFileCache:()=>{},DIR:"owned",assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,deleteIRGroups,isIRGroupId,GROUP_EDIT_FIELDS:[],groupEditBusy:false};
+const ctx={num:Number,loadState:async()=>saved,updateJob:async(_k,p)=>{job={...job,...p};},join:(...p)=>p.join("/"),readFile:async()=>text,writeAtomic:async(_f,v)=>{writes++;text=v;},mkdir:async()=>{},writeFile:async()=>{backups++;},mutateState:async fn=>fn(saved),clearFileCache:()=>{},DIR:"owned",assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,deleteIRGroups,isIRGroupId,GROUP_EDIT_FIELDS:[],groupModelsBusy:false,compressBusy:false,groupEditBusy:false};
 vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),host.indexOf("// ---------------------------------------------------------------- 模型指纹"))+";this.manage=manageGroupEdit",ctx);
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:1,delete:true,ids:["IR-new2"],patch:{}}},async()=>{});
 assert.equal(job.phase,"done");assert.equal(JSON.stringify(job.deletedIds),JSON.stringify(["IR-new2"]));assert.equal(writes,1);assert.equal(backups,1);for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"])assert.equal(Object.hasOwn(saved[key],"IR-new2"),false);
@@ -36,7 +36,7 @@ assert.throws(()=>deleteIRGroups(dependent,["IR-new2","foreign"]),/IR-/);
 text=JSON.stringify(original);let reads=0;ctx.readFile=async()=>++reads===1?text:text+" ";
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:4,delete:true,ids:["IR-new2"],patch:{}}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/变化/);assert.equal(writes,1);
 // Execute the real card renderer: only visible managed groups get delete controls.
-const box={innerHTML:""};Object.assign(ui,{esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],stale:[],refs:[],filters:{},byRef:new Map()})});
+const box={innerHTML:""};Object.assign(ui,{groupSettingsOpen:new Set(),esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],stale:[],refs:[],filters:{},byRef:new Map()})});
 vm.runInNewContext(app.slice(app.indexOf("  function renderExistingGroups("),app.indexOf("  function groupModelReleasedAt("))+";this.render=renderExistingGroups",ui);ui.render(box);
 assert.ok(box.innerHTML.includes('data-group-delete="IR-new2"'));assert.ok(!box.innerHTML.includes('data-group-delete="foreign"'));
 assert.ok(app.includes("data-batch-delete"));

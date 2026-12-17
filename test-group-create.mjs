@@ -5,7 +5,7 @@ import {createIRGroup,assertIRGroupIds,assertGroupSettingsPatch,isIRGroupId} fro
 const host=readFileSync("host.js","utf8"),app=readFileSync("page/app.js","utf8");
 const original={providers:[{id:"keep"}],groups:[{id:"foreign",members:["keep/m"]},{id:"IR-new2",members:[]}],groupOrder:["foreign","IR-new2"]};
 let text=JSON.stringify(original),saved={},job,refreshes=0;
-const ctx={num:Number,loadState:async()=>saved,updateJob:async(_kind,p)=>{job={...job,...p};},join:(...p)=>p.join("/"),readFile:async()=>text,writeAtomic:async(_file,v)=>{text=v;},mkdir:async()=>{},writeFile:async()=>{},mutateState:async fn=>fn(saved),clearFileCache:()=>{},DIR:"owned",assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,isIRGroupId,GROUP_EDIT_FIELDS:[],groupEditBusy:false};
+const ctx={num:Number,loadState:async()=>saved,updateJob:async(_kind,p)=>{job={...job,...p};},join:(...p)=>p.join("/"),readFile:async()=>text,writeAtomic:async(_file,v)=>{text=v;},mkdir:async()=>{},writeFile:async()=>{},mutateState:async fn=>fn(saved),clearFileCache:()=>{},DIR:"owned",assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,isIRGroupId,GROUP_EDIT_FIELDS:[],groupModelsBusy:false,compressBusy:false,groupEditBusy:false};
 vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),host.indexOf("// ---------------------------------------------------------------- 模型指纹"))+";this.manage=manageGroupEdit",ctx);
 const run=async()=>{refreshes++;assert.equal(job.phase,"done");assert.equal(job.createdGroup.id,"IR-new3");};
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:1,create:true,ids:[],patch:{}}},run);

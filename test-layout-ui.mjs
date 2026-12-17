@@ -79,7 +79,7 @@ assert.ok(app.includes("测试仅检查本机服务，不请求模型、不消�
 
 // 只在设置页可见时低频读轻量jobs；过期心跳绝不能永久显示绿色。
 const bridgeStart = app.indexOf("  const BRIDGE_POLL_MS =");
-const bridgeEnd = app.indexOf("  function renderSettings(", bridgeStart);
+const bridgeEnd = app.indexOf("  // ── 路由范围配置与最近观察记录", bridgeStart);
 const bridgeCode = app.slice(bridgeStart, bridgeEnd);
 assert.ok(bridgeCode.includes('state.tab === "settings" && !document.hidden'));
 assert.equal(/loadData|loadVersion|flushSave|renderSettings/.test(bridgeCode), false);

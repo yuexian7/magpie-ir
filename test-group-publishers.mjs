@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {advanceProviderSelections,reconcileSelectedModels} from "./lib/group-models.mjs";
+import {normalizeModelRefs} from "./lib/model-refs.mjs";
+import {advanceProviderSelections,reconcileSelectedModels,planGroupModelSync} from "./lib/group-models.mjs";
 // 专项回归：路由组「添加模型」按发布供应商分组勾选、供应商全选/取消、
 // 「自动添加新发布模型」开关跨刷新快照，以及现有过滤规则不被破坏。
 const provider=(id,name)=>({providerId:id,providerName:name});
@@ -63,7 +64,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(toggled)),{"pub-a":{enabled:true,know
 assert.equal(page.toggle(toggled,"pub-a",false,providerModels)["pub-a"].enabled,false,"开关可关闭，快照保留");
 assert.ok(app.includes("group-provider-row")&&app.includes("check.indeterminate")&&app.includes("自动添加新发布模型"));
 assert.ok(app.includes("groupProviderDrafts.delete(id)"),"保存成功后清理供应商草稿");
-assert.ok(app.includes("...(providers?{providers}:{})")&&app.includes("providers={[id]:groupProviderDrafts.get(id)"),"保存时提交供应商开关状态");
+assert.ok(app.includes("...(providers?{providers}:{})")&&app.includes("providers=memberChanged?{[id]:groupProviderDrafts.get(id)"),"保存时提交供应商开关状态");
 assert.ok(hostText.includes("groupModelProviders")&&hostText.includes("advanceProviderSelections"),"宿主持久化并推进供应商快照");
 assert.ok(hostText.includes("if(result && await syncGroupModels(requestOptions, run))result=await refresh"),"刷新后按最新本地模型应用新发布模型");
 assert.ok(hostText.includes("模型库尚未就绪，请先更新模型库"),"模型库缺失时不误删勾选");
@@ -105,7 +106,7 @@ let stored={groupModelSelections:{"IR-g":["pub-a/old"]},groupModelProviders:{"IR
 let configText=JSON.stringify({groups:[{id:"IR-g",members:["native/keep"],placed:["native/keep"]}]});
 let configWrites=0;
 const hostRows={rows:[{providerId:"local",models:[{id:"old",realModel:{id:"pub-a/old"}},{id:"new",realModel:{id:"pub-a/new"}},{id:"chat",callLimit:"chat",realModel:{id:"pub-a/chat"}}]}]};
-const sandbox={isIRGroupId:id=>id.startsWith("IR-"),advanceProviderSelections,reconcileSelectedModels,JSON,Date,num:x=>Number(x)||0,loadState:async()=>stored,mutateState:async fn=>fn(stored),join:(...parts)=>parts.join("/"),DIR:"plugin",DATA_JS:"page/data.js",MODEL_LIBRARY:"library",readFile:async path=>path==="page/data.js"?"window.__IR_DATA__ = "+JSON.stringify(hostRows)+";":configText,readModelLibrary:async()=>({models:entriesLater}),mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(path,text)=>{configText=text;configWrites++;},clearFileCache:()=>{},updateJob:async()=>{},log:{warn:()=>{}}};
+const sandbox={groupEditBusy:false,compressBusy:false,isIRGroupId:id=>id.startsWith("IR-"),advanceProviderSelections,reconcileSelectedModels,planGroupModelSync,normalizeModelRefs,JSON,Date,num:x=>Number(x)||0,loadState:async()=>stored,mutateState:async fn=>fn(stored),join:(...parts)=>parts.join("/"),DIR:"plugin",DATA_JS:"page/data.js",MODEL_LIBRARY:"library",readFile:async path=>path==="page/data.js"?"window.__IR_DATA__ = "+JSON.stringify(hostRows)+";":configText,readModelLibrary:async()=>({models:entriesLater}),mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(path,text)=>{configText=text;configWrites++;},clearFileCache:()=>{},updateJob:async()=>{},log:{warn:()=>{},op:()=>{}}};
 const syncStart=hostText.indexOf("let groupModelsBusy=false;");
 vm.runInNewContext(hostText.slice(syncStart,hostText.indexOf("async function manageGroupEdit(",syncStart))+";this.sync=syncGroupModels;",sandbox);
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),true,"刷新同步写入新模型");
@@ -115,4 +116,11 @@ assert.ok(stored.groupModelProviders["IR-g"]["pub-a"].known.includes("pub-a/new"
 assert.deepEqual([...stored.groupModelOwnership["IR-g"]],["local/old","local/new"],"ownership 跨刷新保存");
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),false,"第二次刷新不写入");
 assert.equal(configWrites,1,"幂等只写一次配置");
+configText=JSON.stringify({providers:[{id:"local",models:["new"]},{id:"hidden",hidden:true,models:["missing"]},{id:"none",noModels:true,models:["missing"]}],groups:[{id:"IR-g",members:["local/new"],placed:["local/new"]}]});
+sandbox.readFile=async path=>path==="page/data.js"?'window.__IR_DATA__ = {"rows":[{"providerId":"local","models":[{"id":"old","realModel":{"id":"pub-a/old"}}]}]};':configText;
+const beforeWrites=configWrites;await sandbox.sync({configDir:"cfg"},async()=>{});assert.equal(configWrites,beforeWrites,"stale/missing current model snapshot never writes");
+sandbox.readFile=async path=>path==="page/data.js"?'window.__IR_DATA__ = {"rows":[{"providerId":"local","models":[{"id":"internal","apiId":"new","realModel":{"id":"pub-a/new"}}]}]};':configText;
+stored.groupModelSelections={"IR-g":["pub-a/new"]};stored.groupModelProviders={};
+assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),true,"string models, hidden/noModels exclusion and apiId normalization permit valid sync");
+assert.equal(JSON.parse(configText).groups[0].members[0],"local/internal");
 console.log("group publisher picker, select-all, auto-add snapshot and filters PASS");

@@ -480,6 +480,26 @@ await test("状态文件：写入失败不抛异常，返回 false", async () =>
   assert.equal(await writeActivityCursor("", "x"), false);
 });
 
+await test("latest 模式只读取新增尾部，游标直达最新，不逐页补采旧积压", async () => {
+  const dir = await archiveDir();
+  const ids = [];
+  for (let i = 0; i < 8; i++) ids.push(await putArchive(dir, "2026-12-16", "01060" + i + "-latest", makeArchive({
+    time: "2026-12-16T01:06:0" + i + ".000Z", status: 400,
+  })));
+  const res = await scanActivity({ archiveDir: dir, latest: true, cap: 3, settings: { messageGuard: true } });
+  assert.deepEqual(res.events.map(e => e.ref), ids.slice(-3));
+  assert.equal(res.cursor, ids.at(-1));
+  assert.equal(res.events[0].at, Date.parse("2026-12-16T01:06:05.000Z"));
+  assert.deepEqual((await scanActivity({ archiveDir: dir, cursor: res.cursor, latest: true, settings: { messageGuard: true } })).events, []);
+});
+await test("文件名顺序不替代 call.time：真实事件时间排序", async () => {
+  const dir = await archiveDir();
+  await putArchive(dir, "2026-12-16", "010600-a", makeArchive({ time: "2026-12-16T02:00:00.000Z", status: 400 }));
+  await putArchive(dir, "2026-12-16", "010601-b", makeArchive({ time: "2026-12-16T01:00:00.000Z", status: 400 }));
+  const res = await scanActivity({ archiveDir: dir, settings: { messageGuard: true } });
+  assert.deepEqual(res.events.map(e => e.at), [Date.parse("2026-12-16T01:00:00.000Z"), Date.parse("2026-12-16T02:00:00.000Z")]);
+  assert.equal(res.cursor, "2026-12-16/010601-b");
+});
 console.log("SUMMARY " + total + " failed=" + failed);
 if (failed > 0) process.exitCode = 1;
 
