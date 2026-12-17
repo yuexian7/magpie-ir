@@ -1323,11 +1323,11 @@
     return { candidates, ...realModelSelection(r,m) };
   }
   function realModelChip(r,m) {
-    const { manual, automatic, current } = realModelSelection(r,m);
+    const { manual } = realModelSelection(r,m);
     // 框外始终保留供应商身份；真实模型只用于框内勾选和能力/价格比较。
     const shownName = m.name || m.apiId || m.id;
     const shownId = m.apiId || m.id;
-    const title = ["模型名称："+shownName, "模型 ID："+shownId, "自动匹配："+(automatic ? automatic.name+" · "+automatic.id : "暂无匹配"), "当前比较："+(current ? (current.name || current.id)+" · "+current.id : "等待模型库")+"；自动匹配不代表身份认证"].join("\n");
+    const title = ["模型名称："+shownName, "模型 ID："+shownId, "点击选择用于后台比较的真实模型"].join(String.fromCharCode(10));
     return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
@@ -2792,20 +2792,20 @@
     // 前三列都没命中的模型按组内原顺序兜底，不因缺排序指标被丢掉。
     for (let idx = 0; idx < models.length; idx++) if (!used.has(idx)) fallback.push(idx);
     for (const idx of fallback) { order.push(idx); stepAt[idx] = -1; }
-    // 与运行时一致：正在避让/休息的模型排到最后，但不会丢失模型。
+    // 与运行时一致：正在暂停使用/休息的模型排到最后，但不会丢失模型。
     // AVOID/MODEL_AVOID 是中间件进程内状态，页面只有 DATA.avoid 与 resting。
     const avoid = routingData.avoid || {};
     const kept = [], deferred = [];
     for (const idx of order) {
       const pid = models[idx].provider;
       const mm = models[idx].model;
-      const mid = typeof mm === "string" ? mm : (mm?.apiId || mm?.id || models[idx].info?.model || "");
+      const mid = models[idx].entryModel || (typeof mm === "string" ? mm : (mm?.id || mm?.apiId || models[idx].info?.model || ""));
       if ((finite(avoid[pid]) && avoid[pid] > nowMs) || (mid && finite(avoid[pid + "|" + mid]) && avoid[pid + "|" + mid] > nowMs) || models[idx].resting) deferred.push(idx);
       else kept.push(idx);
     }
     const finalOrder = kept.concat(deferred);
     for (const stage of stages) stage.final = finalOrder.filter((idx) => stage.sort.includes(idx));
-    return { ...group, models, rules, stages, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback };
+    return { ...group, models, rules, stages, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback, deferred };
   }
 
   function previewGroupContext(group) {
@@ -2832,7 +2832,8 @@
     const entryModel = model?.entryModel || (typeof model?.model === "string" ? model.model : model?.model?.name);
     const provider = row?.providerName || model?.provider || "未知供应商";
     const account = row?.account || info.account || "";
-    const name = model?.model?.name || entryModel || info.model || info.apiId || "未知模型";
+    // 供应商目录的原名称优先；真实模型匹配仅影响指标，不替换这里的身份。
+    const name = model?.model?.name || model?.model?.apiId || model?.model?.id || entryModel || info.model || info.apiId || "未知模型";
     return { provider, account, name: String(name) };
   }
 
@@ -2853,8 +2854,6 @@
     return '<span class="mono">' + esc(fmtNum(left, cnUnits())) + "</span>" +
       (finite(total) ? ' <span class="dim">/ ' + esc(fmtNum(total, cnUnits())) + "</span>" : "") + (unit ? " " + esc(unit) : "");
   }
-
-  const previewRuleChips = (items) => (items || []).map((it) => '<span class="rp-chip"><i>' + esc(it.label) + "</i>" + esc(it.value) + "</span>").join("");
 
   function previewPerUnitCell(model) {
     const m = model.model, info = model.info || {};
@@ -2926,26 +2925,36 @@
       det.innerHTML = '<div class="empty-card"><span class="t">' + esc(raw.name || raw.id) + ' 里还没有模型</span><span class="d">把模型放进这个路由组后即可预览。</span></div>';
       return;
     }
-    const mkRow = (idx, k) => {
+    const deferred = new Set(preview.deferred || []);
+    const mkRow = (idx, k, final, origin) => {
       const model = preview.models[idx], ability = model.info?.intelligence ?? model.model?.intelligence;
-      return '<tr><td class="rp-i">' + (k + 1) + '</td><td class="rp-p">' + previewModelCell(model) + '</td>' +
+      const position = final ? preview.order.indexOf(idx) + 1 : k + 1;
+      const from = preview.steps[position - 1];
+      const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
+      return '<tr><td class="rp-i">' + position + '</td><td class="rp-p">' + previewModelCell(model) + originLabel + '</td>' +
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
         '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(+ability.toFixed(1)) : '<span class="dim">—</span>') + '</td></tr>';
     };
     const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>模型能力</th></tr>';
-    const tableFor = (indices) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k)).join('') + '</tbody></table>';
-    const stageNames = [['billing', '1 · 计费方式'], ['account', '2 · 账户/模型'], ['filter', '3 · 适用额度'], ['sort', '4 · 排序']];
+    const tableFor = (indices, final = false, origin = false) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k, final, origin)).join('') + '</tbody></table>';
+    const stageNames = [['billing', '1 · 计费方式'], ['account', '2 · 账户/模型'], ['filter', '3 · 适用额度'], ['sort', '4 · 最终排序']];
     const ruleSections = (preview.rules || []).map((rule) => {
       const stage = preview.stages?.[rule.index] || {};
-      const picked = stage.final || rule.selected || [];
-      const phases = stageNames.map(([key, title]) => '<details class="rp-stage"><summary>' + title + ' · ' + (stage[key]?.length || 0) + ' 个模型</summary>' +
-        (stage[key]?.length ? tableFor(stage[key]) : '<p class="rp-note">这一列没有适用模型</p>') + '</details>').join('');
-      const runtime = rule.runtimeRandom ? '<p class="rp-runtime">实际请求随机选择；此处保持组内原顺序供逐模型模拟核对。</p>' : '';
-      return '<section class="rp-rule"><h4>第 ' + (rule.index + 1) + ' 条规则</h4><div class="rp-ruleset">' + previewRuleChips(rule.label) + '</div>' + runtime + phases +
-        (picked.length ? tableFor(picked) : '<p class="rp-note">该规则没有新增模型' + (rule.applicable.length ? '（适用模型已被前序规则选走）' : '（没有适用模型）') + '</p>') + '</section>';
+      const phases = stageNames.map(([key, title]) => {
+        // 暂时暂停使用的模型单列尾段，默认展开的各段直接拼接就是全局最终序。
+        const indices = key === "sort" ? (stage.final || []).filter((idx) => !deferred.has(idx)) : stage[key] || [];
+        const option = rule.label?.find((item) => item.key === key)?.value || rule.step?.[key] || "不限制";
+        const empty = key === "sort" ? ((stage.final || []).length ? "该规则的模型已移至末尾「暂时暂停使用」" : "该规则没有新增模型" + (rule.applicable.length ? "（适用模型已被前序规则选走）" : "（没有适用模型）")) : "这一列没有适用模型";
+        const runtime = key === "sort" && rule.runtimeRandom ? '<p class="rp-runtime">实际请求随机选择；此处保持组内原顺序，暂停使用中的模型延后。</p>' : "";
+        return '<details class="rp-stage" data-rp-stage="' + key + '"' + (key === "sort" ? " open" : "") + '><summary><span class="rp-stage-title">' + title +
+          '</span><span class="rp-stage-option">' + esc(option) + '</span><span class="rp-stage-count">' + indices.length + ' 个模型</span></summary>' + runtime +
+          (indices.length ? tableFor(indices, key === "sort") : '<p class="rp-note">' + empty + '</p>') + '</details>';
+      }).join('');
+      return '<section class="rp-rule"><h4>第 ' + (rule.index + 1) + ' 条规则</h4>' + phases + '</section>';
     }).join('');
-    const fallbackSection = preview.fallback.length ? '<section class="rp-rule rp-fallback"><h4>剩余顺序</h4><p class="rp-runtime">没有被任何规则选中的模型；暂停使用中的模型会延后。</p>' + tableFor(preview.order.filter((idx) => preview.fallback.includes(idx))) + '</section>' : '';
-    const finalSection = '<section class="rp-rule rp-final"><h4>最终顺序 · 逐模型模拟</h4>' + tableFor(preview.order) + '</section>';
+    const fallback = preview.order.filter((idx) => preview.fallback.includes(idx) && !deferred.has(idx));
+    const fallbackSection = fallback.length ? '<section class="rp-rule rp-fallback"><h4>剩余顺序</h4><p class="rp-runtime">没有被任何规则选中的模型。</p>' + tableFor(fallback, true) + '</section>' : '';
+    const deferredSection = preview.deferred.length ? '<section class="rp-rule rp-fallback"><h4>暂时暂停使用</h4><p class="rp-runtime">暂停使用中的模型统一延后，保留原规则的相对顺序；每个模型只在此处列出一次。</p>' + tableFor(preview.deferred, true, true) + '</section>' : '';
     const now = routeDisplay(raw.routing);
     const same = now === s.name;
     const note = same
@@ -2954,8 +2963,8 @@
     det.innerHTML = '<div class="rp-head"><h3>' + esc(raw.name || raw.id) + "</h3>" +
       '<span class="dim">' + esc(now) + " · 会话保持 " + esc(raw.affinity || "自动") + " · 上下文 " + esc(raw.context || "自动") + " · 共 " + preview.order.length + " 个模型</span></div>" +
       note +
-      ruleSections + fallbackSection + finalSection +
-      '<p class="rp-note">每条规则按该规则的排序列出所有尚未被更早规则选中的模型。四列依次缩小可选的模型，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。所有规则都没选中的模型进入「剩余顺序」。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
+      ruleSections + fallbackSection + deferredSection +
+      '<p class="rp-note">依次连接各规则默认展开的子规则 4、「剩余顺序」与「暂时暂停使用」，就是整个路由组的最终顺序。前三条子规则依次缩小候选，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
       '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
       '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p>';
   }
@@ -3130,7 +3139,7 @@
     const saved=state.data?.groupModelSelections||{},id=String(g.id);
     if(Object.prototype.hasOwnProperty.call(saved,id))return saved[id]||[];
     const refs=new Set(groupResolvedView(g).models.map(x=>groupCanonicalRef(x.placed)));
-    return [...new Set((state.data?.rows||[]).flatMap(r=>(r.models||[]).filter(m=>refs.has(r.providerId+"/"+(m.apiId||m.id))).map(m=>m.realModel?.id||m.libraryId)).filter(Boolean))];
+    return [...new Set((state.data?.rows||[]).flatMap(r=>(r.models||[]).filter(m=>refs.has(r.providerId+"/"+(m.id||m.apiId))).map(m=>m.realModel?.id||m.libraryId)).filter(Boolean))];
   }
   const groupMemberFields=new Set(["members","placed","match","off","fast","ultra","pick","review","weights","effortMaps","rules","classifier","classifierMore"]);
   const groupSchema=()=>(state.data?.groupSettingsSchema||[]).filter(x=>!groupMemberFields.has(x.key));
@@ -3152,16 +3161,20 @@
     // 旧宿主没有 previewGroups：至少把点名的成员显示出来，别把整组藏成 0。
     return {models:[...new Set([...(g.members||[]),...(g.placed||[])])].map(ref=>({placed:ref,source:"named",via:null})),staleMembers:[]};
   }
-  // 比较/删除用 canonical provider/apiId；写回仍保留原 raw ref 和 effort 后缀。
+  // 比较/删除用 canonical provider/内部模型 ID，兼容旧 apiId 引用和 effort 后缀。
   function groupCanonicalRef(raw) {
     const s=String(raw||"").trim().replace(/^magpie\//,"");if(s.startsWith("group/"))return s;
     const base=s.replace(/:(?:none|minimal|low|medium|high|xhigh|max)(?:\+(?:none|minimal|low|medium|high|xhigh|max))*$/i,"");
-    for(const r of state.data?.rows||[])for(const m of r.models||[])if(base===r.providerId+"/"+m.id||base===r.providerId+"/"+(m.apiId||m.id))return r.providerId+"/"+(m.apiId||m.id);
+    const rows=state.data?.rows||[];
+    for(const r of rows)for(const m of r.models||[])if(base===r.providerId+"/"+(m.id||m.apiId))return base;
+    const aliases=new Set();
+    for(const r of rows)for(const m of r.models||[])if(base===r.providerId+"/"+m.apiId)aliases.add(r.providerId+"/"+(m.id||m.apiId));
+    if(aliases.size===1)return [...aliases][0];
     return base;
   }
   function groupDraftView(g) {
     const id=String(g.id),selected=groupModelDrafts.get(id)||groupBaseSelection(g),filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
-    const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.apiId||m.id),display:(m.apiId||m.id)+" · "+(r.providerName||r.providerId),m})));
+    const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.id||m.apiId),display:providerModelLabel(m)+" · "+(r.providerName||r.providerId),m})));
     const byRef=new Map();for(const x of models)if(!byRef.has(x.ref))byRef.set(x.ref,x);
     const allowed=m=>!m.off&&!m.disabled&&!(filters.noChat&&m.callLimit==="chat")&&!(filters.imageOnly&&m.magpieSupportsImage!==true);
     const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)).map(x=>x.ref));
@@ -3521,6 +3534,12 @@
     for (const r of fpProviderRows(fpState.providerId)) for (const m of (r.models || [])) if (!models.has(m.id)) models.set(m.id, m);
     return [...models.values()];
   };
+  // 只显示供应商原名称和调用 ID；真实模型映射留在后台或专用选择菜单。
+  function providerModelLabel(m) {
+    const id = String(m?.apiId || m?.id || "");
+    const name = String(m?.name || id);
+    return name && id && name !== id ? name + " · " + id : name || id;
+  }
   async function loadFingerprints() {
     try {
       await inject("fingerprints.js?_=" + Date.now(), "ir-fingerprints");
@@ -3785,7 +3804,7 @@
     const running = job.phase === "running" || fpState.cancelling;
     const records = state.fingerprints || [];
     const providerOptions = fpProviders().map((p) => '<option value="' + esc(p.id) + '"' + (p.id === fpState.providerId ? " selected" : "") + '>' + esc(p.name) + '</option>').join("");
-    const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(m.name || m.id) + '</option>').join("");
+    const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(providerModelLabel(m)) + '</option>').join("");
     const accountField = accounts.length > 1
       ? '<label class="fp-field">账号<select id="fpAccount" title="测试会固定在这个账号上">' + accounts.map((a) => '<option value="' + esc(a.account) + '"' + (a.account === fpState.effectiveAccount ? " selected" : "") + '>' + esc(a.label) + '</option>').join("") + '</select></label>'
       : "";
@@ -3970,13 +3989,13 @@
   });
 
   // ── 上下文压缩：本机保存的模型清单 ───────────────────
-  // 勾选键统一成 provider/model（模型用 apiId），同一个模型多账号只出现一次。
+  // 勾选键用 Magpie 目录的 provider/内部模型 ID，apiId 仅供上游调用；多账号去重。
   // 保存后宿主把它写成插件自己的压缩模型组；页面不再从路由组 compact 规则反推。
   function compressChoices() {
     const map = new Map();
     const infos = state.data?.routingData?.modelInfo || {};
     for (const r of state.data?.rows || []) for (const m of r.models || []) {
-      const ref = r.providerId + "/" + (m.apiId || m.id);
+      const ref = r.providerId + "/" + (m.id || m.apiId);
       let x = map.get(ref);
       if (!x) { x = { ref, r, m, accounts: [], tps: null, left: -1, free: false }; map.set(ref, x); }
       if (r.account && !x.accounts.includes(r.account)) x.accounts.push(r.account);
@@ -4201,7 +4220,7 @@
       const speed = x.tps == null ? "速度 —" : Math.round(x.tps) + " token/s";
       return '<label class="compress-row"><input type="checkbox" data-compress="' + esc(x.ref) + '"' + (compressPicked.has(x.ref) ? " checked" : "") + ' aria-label="把 ' + esc(x.m.name || x.m.id) + ' 用于上下文压缩">' +
         '<span class="compress-ident"><span class="who">' + esc(x.r.providerName || x.r.providerId) + '<span class="dim">' + esc(accountText) + '</span></span>' +
-        '<span class="mono myc">' + esc(x.m.name || x.m.id) + '</span></span>' +
+        '<span class="mono myc">' + esc(providerModelLabel(x.m)) + '</span></span>' +
         '<span class="compress-figures"><span class="dim">剩余 ' + esc(finite(x.r.totalLeft) ? fmtNum(x.r.totalLeft, cnUnits()) + (x.r.unit ? " " + x.r.unit : "") : "—") + '</span>' +
         '<span class="dim">可用量 ' + modelEndurance(x.r, x.m) + '</span>' +
         '<span class="dim num-sp">' + speed + '</span></span></label>';
@@ -4210,7 +4229,7 @@
     // 旧版把模型写进了各路由组；这次保存会撤掉插件写过的那些规则。
     // 用户或第三方写的不动，仍按 magpie 的组级压缩规则优先。
     const compressNote = state.compressSaved && state.compressSaved.group !== true && (state.compressSaved.models.length || compressPicked.size)
-      ? '<p class="setting-note">旧版写入路由组的插件压缩规则，会在这次保存时撤掉；其它路由组自己的压缩规则不会被改动。</p>'
+      ? '<p class="setting-note">压缩组需要同步或修复模型引用。点击保存后会按当前勾选写入正确的模型 ID，并撤掉插件旧压缩规则；其它路由组自己的压缩规则不会被改动。</p>'
       : "";
     // 只去掉同一 session 后续请求中重复附带的图片；识图仍完全由 magpie 负责。
     const imgOn = state.settings.imageDedupe !== false;

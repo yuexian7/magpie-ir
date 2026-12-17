@@ -226,10 +226,10 @@ assert.deepEqual(resolved[1].models.map((m) => m.placed), ["p/m2"], "free: 只�
 assert.deepEqual(resolved[2].models.map((m) => m.placed), ["p/m2", "p/m3"], "re: 按完整 id 匹配");
 assert.deepEqual(resolved[3].models.map((m) => m.placed), ["p/m1"], "没有 match 时 placed 仍兜底");
 
-// 成员写内部 id、目录主键是 apiId 时归一化，不重复。
+// 目录主键是内部 id；旧 apiId 成员与 match 命中同一个模型时归一化，不重复。
 const aliasRows = [{ providerId: "p", models: [{ id: "internal", apiId: "api-model" }] }];
-const aliasGroups = [{ id: "alias", members: ["p/internal:high"], match: ["p/*"] }];
-assert.deepEqual(previewGroups(aliasGroups, aliasRows).flatMap((g) => g.models).map((m) => m.placed), ["p/api-model"],
+const aliasGroups = [{ id: "alias", members: ["p/internal:high", "p/api-model"], match: ["p/*"] }];
+assert.deepEqual(previewGroups(aliasGroups, aliasRows).flatMap((g) => g.models).map((m) => m.placed), ["p/internal"],
   "内部 id 与 match 命中同一个模型时只出现一次");
 
 console.log("route-preview ok");

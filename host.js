@@ -45,6 +45,7 @@ import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
+import { providerCatalog, liveModelRows, normalizeModelRefs } from "./lib/model-refs.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
@@ -77,7 +78,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.4";
+const VERSION = "0.12.5";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -477,10 +478,13 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
     if (p.noModels === true) continue;
     const pid = String(p?.id || "");
     if (!pid || byId.has(pid)) continue;
-    // 旧插件 ID（xxx-plugin）如果对应的新 ID 已经存在于 magpie 的
-    // plugin-providers，说明它是重复条目：新 ID 那一行才是权威（有真实
-    // 账号和完整模型清单）。跳过它，界面上才不会多出一条同名的旧供应商。
-    if (/-plugin$/.test(pid) && byId.has(pid.replace(/-plugin$/, ""))) continue;
+    const catalog = providerCatalog(p, pluginProviders);
+    if (catalog) {
+      const missing = (p.models || []).map(raw => String(typeof raw === "string" ? raw : raw?.id || "")).filter(id => id && !catalog.models?.some(m => m.id === id || m.apiId === id));
+      const pp = { ...catalog, id: pid, name: p.name || catalog.name || pid,
+        models: [...(catalog.models || []), ...missing.map(id => ({ id, name: id, rate: 1 }))] };
+      pluginProviders.push(pp); byId.set(pid, pp); added.push(pid); continue;
+    }
     const models = [];
     for (const raw of p.models || []) {
       const id = String(raw || "");
@@ -535,7 +539,7 @@ function seatInfo(m) {
     intelligence: m.intelligence,
     releasedAt: m.releasedAt ?? null,
     account: m.account,
-    model: m.apiId || m.id,
+    model: m.id || m.apiId,
     id: m.id,
     apiId: m.apiId || m.id,
     ttft: q(m.ttft, 10),
@@ -559,17 +563,17 @@ function buildPools(providersJson, rows) {
     if (!cur || (r.totalLeft || 0) > (cur.totalLeft || 0)) byProvider.set(r.providerId, r);
   }
   const modelInfo = {};
-  // 先放规范键（apiId 优先），再补内部 id 别名，避免别名覆盖另一个模型的规范键。
+  // 先放 Magpie 内部模型键，再补 apiId 旧别名；别名不覆盖另一模型。
   for (const row of rows) for (const m of row.models || []) {
     const info = seatInfo(m);
     if (!info) continue;
-    const model = m.apiId || m.id;
+    const model = m.id || m.apiId;
     modelInfo[row.providerId + "|" + model] = info;
   }
   for (const row of rows) for (const m of row.models || []) {
-    const model = m.apiId || m.id;
-    if (!m.id || m.id === model) continue;
-    const alias = row.providerId + "|" + m.id;
+    const model = m.id || m.apiId;
+    if (!m.apiId || m.apiId === model) continue;
+    const alias = row.providerId + "|" + m.apiId;
     if (!modelInfo[alias]) modelInfo[alias] = seatInfo(m);
   }
 
@@ -585,7 +589,7 @@ function buildPools(providersJson, rows) {
       const mid = i < 0 ? "" : slug.slice(i + 1);
       const row = rowsByProvider.get(pid)?.find((r) => r.models.some((x) => x.id === mid || x.apiId === mid));
       if (!row) continue;
-      const m = row.models.find((x) => x.id === mid || x.apiId === mid);
+      const m = row.models.find((x) => x.id === mid) || row.models.find((x) => x.apiId === mid);
       const info = seatInfo(m);
       if (!info) continue;
       // 同一供应商在组里只留一个（键会撞），取额度大的
@@ -1104,7 +1108,7 @@ async function refresh(options, reason, readOpts = {}) {
     compressSaved: {
       on: typeof st.compressOn === "boolean" ? st.compressOn : (Array.isArray(st.compressModels) && st.compressModels.length > 0),
       models: normalizeCompressRefs(st.compressModels, data.rows),
-      group: publicGroups.some((g) => g.id === st.compressGroup && Array.isArray(g.members) && g.members.length > 0),
+      group: publicGroups.some((g) => g.id === st.compressGroup && g.note === COMPRESS_MARK && Array.isArray(g.members) && g.members.length > 0 && JSON.stringify(g.members) === JSON.stringify(normalizeCompressRefs(st.compressModels, data.rows))),
       // 已经失效的模型（供应商关掉、模型改名）单独报给页面，
       // 页面会明确告诉用户，而不是让它们在组里悄悄留着。
       deadModels: deadCompressRefs(st.compressModels, data.rows),
@@ -1947,60 +1951,20 @@ function deadCompressRefs(values, rows) {
 // 关键：可用清单来自 providers.json 的 providers[].models，也就是用户真正
 // 勾选的模型。plugin-providers.json 只是供应商目录：关掉的、改名前的型号
 // 都还在里面，拿它当清单会把「已经关闭的模型」原样写回压缩组（用户反馈）。
-// 目录只为把 model id 映射到 apiId，两者对不上时退回 id。
 async function liveCompressRows(cfg) {
-  let providers;
-  try { providers = JSON.parse(await readFile(join(cfg, "providers.json"), "utf8")); }
-  catch { return []; }
-  const apiIds = new Map();
   try {
-    let catalog = await readJSONFile(join(cfg, "plugin-providers.json"));
-    if (catalog && !Array.isArray(catalog)) catalog = catalog.providers || [];
-    for (const p of Array.isArray(catalog) ? catalog : []) {
-      const pid = String(p?.id || "");
-      if (!pid) continue;
-      for (const m of p.models || []) {
-        const id = String(m?.id || "");
-        if (!id) continue;
-        apiIds.set(pid + "|" + id, String(m?.apiId || id));
-      }
-    }
-  } catch {}
-  const rows = [];
-  for (const p of providers?.providers || []) {
-    const pid = String(p?.id || "");
-    // 整个供应商关掉时，它列出来的 models 也不算可用。
-    if (!pid || p?.off === true) continue;
-    const models = [];
-    for (const raw of Array.isArray(p.models) ? p.models : []) {
-      const id = String(typeof raw === "string" ? raw : raw?.id || "");
-      if (!id) continue;
-      models.push({ id, apiId: apiIds.get(pid + "|" + id) || id });
-    }
-    if (models.length) rows.push({ providerId: pid, models });
-  }
-  return rows;
+    const config = JSON.parse(await readFile(join(cfg, "providers.json"), "utf8"));
+    const catalog = await readJSONFile(join(cfg, "plugin-providers.json")) || [];
+    return liveModelRows(config, catalog);
+  } catch { return []; }
 }
-// 页面加载时把旧状态（账号键）换成 provider/model；apiId 优先，页面才能勾上。
 function normalizeCompressRefs(values, rows) {
-  const map = new Map();
-  for (const row of Array.isArray(rows) ? rows : []) for (const m of row.models || []) {
-    const ref = row.providerId + "/" + (m.apiId || m.id);
-    map.set(ref, ref);
-    map.set(row.providerId + "/" + m.id, ref);
-  }
-  const out = [], seen = new Set();
-  for (const raw of cleanCompressRefs(values)) {
-    const ref = map.get(raw) || raw;
-    if (seen.has(ref)) continue;
-    seen.add(ref); out.push(ref);
-  }
-  return out;
+  return normalizeModelRefs(cleanCompressRefs(values), rows);
 }
 // 把本次压缩保存的结果落到 groups 上：先清空组里的旧成员，再写入本次勾选的
 // 模型，这样被删掉的模型不会因为新老列表对不上而留在组里。
 function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
-  const old = groups.find((g) => g && g.id === prevGid) || prevGroup;
+  const old = groups.find((g) => g && g.id === prevGid && g.note === COMPRESS_MARK) || (prevGroup?.note === COMPRESS_MARK ? prevGroup : null);
   let gid = prevGid, created = 0, removedGroup = 0;
   if (!on || !models.length) {
     if (old) {
@@ -2051,10 +2015,10 @@ async function manageCompressRule(options, run) {
   try {
     const file = join(options.configDir, "providers.json");
     const on = req.enabled === true;
-    const models = cleanCompressRefs(req.models);
+    const liveRows = await liveCompressRows(options.configDir);
+    const models = normalizeCompressRefs(req.models, liveRows);
     // 把已经失效的引用清掉：供应商关掉或模型改名之后，页面上再也看不到这些
     // 模型，用户没法取消勾选，只能在这里剔除，否则它们会永远留在压缩组里。
-    const liveRows = await liveCompressRows(options.configDir);
     const dead = deadCompressRefs(models, liveRows);
     const keptModels = dead.length ? models.filter((m) => !dead.includes(m)) : models;
     const prevSigs = new Set(Array.isArray(st.compressRules) ? st.compressRules.map(String) : []);
@@ -2082,7 +2046,7 @@ async function manageCompressRule(options, run) {
       return n;
     };
     const findOurGroup = (groups) =>
-      groups.find((g) => g && g.id === String(st.compressGroup || "")) ||
+      groups.find((g) => g && g.id === String(st.compressGroup || "") && g.note === COMPRESS_MARK) ||
       groups.find((g) => g && g.note === COMPRESS_MARK) || null;
     // 写之前重读一次：magpie 自己也会写 providers.json，直接覆盖会把别人的
     // 改动冲掉，压缩组又退回旧成员。在最新内容上重算，再落笔。

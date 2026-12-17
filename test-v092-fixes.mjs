@@ -141,8 +141,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
   const ix = await readUsageIndex(IX, join(cfg, "usage.jsonl"), accountOf);
   const data = collect({ providersJson, pluginProviders, quota, quotaHistory, creditsDaily, settings, ix, typeOverrides: {}, scopes: {}, quotaPicks: {} });
 
-  // 需求 2：界面上不能出现内部插件 ID 后缀。
-  eq("没有 -plugin 结尾的供应商 ID", data.rows.filter((r) => /-plugin$/.test(r.providerId)).length, 0);
+  // 配置 ID 是路由身份，不能因目录存在无后缀 ID 而丢启用供应商。
+  eq("每行保留真实已启用配置 ID", data.rows.every(r=>providersJson.providers.some(p=>p.id===r.providerId&&!p.off&&!p.hidden&&!p.noModels)), true);
   eq("没有 -plugin 结尾的显示名", data.rows.filter((r) => /-plugin$/i.test(String(r.providerName || ""))).length, 0);
 
   // 需求 1：多账号供应商按账号出行。

@@ -58,6 +58,7 @@ const renderDependencies = {
 };
 const render = new Function(...Object.keys(renderDependencies),
   section('  function fpQueueCounts(', '  async function fpStart(') +
+  section('  function providerModelLabel(', '  async function loadFingerprints(') +
   section('  function renderFingerprint()', '  function fpResultCard') + '\nreturn renderFingerprint;')(...Object.values(renderDependencies));
 
 for (const phase of ['error', 'timeout']) {

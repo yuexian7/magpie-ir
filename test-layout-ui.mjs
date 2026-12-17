@@ -43,7 +43,8 @@ assert.ok(css.includes(".rp-table col.rp-i { width: 3%; }"), "序号列宽度必
 assert.ok(app.includes("class=\"rp-ability\">") && app.includes("+ability.toFixed(1)"), "模型能力列只显示数字");
 assert.equal(app.includes("function previewMetric"), false, "预览不再需要规则指标列");
 assert.ok(app.includes("class=\"rp-speed\"> ' + Math.round(model.info.tps) + 'tok/s"), "有速度时在模型名旁标 tok/s");
-assert.ok(app.includes("preview.fallback.length") && app.includes("rp-final"), "必须同时给出剩余顺序与最终顺序");
+assert.ok(app.includes("fallback.length") && app.includes("4 · 最终排序"), "剩余顺序与每规则最终排序必须保留");
+assert.equal(app.includes("rp-final"), false, "不再重复绘制最下面的最终模型列表");
 assert.ok(app.includes("preview.stages?.[rule.index]") && app.includes("rp-stage"), "每条规则要显示逐阶段候选");
 assert.ok(css.includes(".rp-speed") && css.includes(".rp-ability"), "速度与能力列要有样式");
 assert.ok(css.includes(".rp-pn, .rp-acct, .rp-model { display: block; }"), "供应商/账户/模型必须分行，不能粘连");

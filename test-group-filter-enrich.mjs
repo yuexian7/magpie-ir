@@ -47,10 +47,10 @@ assert.equal(magpieCapabilityOf({name:"x",apiKey:"secret"}),null,"非能力字�
 
 // 3. 同一真实模型（同 realModel.id）映射出多个 ref：聊天/图片不同，只加合法 refs。
 const shared=["lib-shared"];
-assert.deepEqual(selectedOriginalRefs(shared,rows,{}).sort(),["p1/chat-a","p1/vis-b","p1/vis-c"],"不过滤时同 realID 的 ref 全部可加");
-assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:true}).sort(),["p1/vis-b","p1/vis-c"],"仅聊天只拦 chat ref");
-assert.deepEqual(selectedOriginalRefs(shared,rows,{imageOnly:true}),["p1/vis-c"],"图片只认 Magpie 能力");
-assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:true,imageOnly:true}),["p1/vis-c"]);
-assert.deepEqual(selectedOriginalRefs(shared,rows,{}).sort(),["p1/chat-a","p1/vis-b","p1/vis-c"],"取消过滤立即恢复，没有持久排除");
-assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:false,imageOnly:false}).sort(),["p1/chat-a","p1/vis-b","p1/vis-c"],"显式 false 等同不过滤");
+assert.deepEqual(selectedOriginalRefs(shared,rows,{}).sort(),["p1/internal-a","p1/internal-b","p1/internal-c"],"不过滤时同 realID 的内部 ref 全部可加");
+assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:true}).sort(),["p1/internal-b","p1/internal-c"],"仅聊天只拦 chat ref");
+assert.deepEqual(selectedOriginalRefs(shared,rows,{imageOnly:true}),["p1/internal-c"],"图片只认 Magpie 能力");
+assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:true,imageOnly:true}),["p1/internal-c"]);
+assert.deepEqual(selectedOriginalRefs(shared,rows,{}).sort(),["p1/internal-a","p1/internal-b","p1/internal-c"],"取消过滤立即恢复，没有持久排除");
+assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:false,imageOnly:false}).sort(),["p1/internal-a","p1/internal-b","p1/internal-c"],"显式 false 等同不过滤");
 console.log("group filter enrich: callLimits + Magpie-only image PASS");

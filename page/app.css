@@ -585,12 +585,13 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .rp-rule { margin-top: 16px; }
 .rp-stage { margin: 6px 0; border-bottom: 1px solid var(--line-2); }
-.rp-stage summary { padding: 6px 0; cursor: pointer; color: var(--muted); }
-.rp-final { border-top: 1px solid var(--line); padding-top: 12px; }
+.rp-stage summary { padding: 8px 0; cursor: pointer; color: var(--muted); }
+.rp-stage-title { color: var(--fg-2); font-weight: 500; }
+.rp-stage-option { margin-inline-start: 10px; color: var(--fg-2); overflow-wrap: anywhere; }
+.rp-stage-count { margin-inline-start: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rp-stage[open] > summary .rp-stage-title { color: var(--fg); }
+.rp-stage > .rp-note { margin: 4px 0 10px; }
 .rp-rule h4 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--fg); }
-.rp-ruleset { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 6px; }
-.rp-chip { display: inline-flex; align-items: baseline; gap: 4px; max-width: 100%; padding: 2px 6px; border-radius: 4px; background: var(--card-2); color: var(--fg-2); font-size: 12px; line-height: 1.6; }
-.rp-chip i { color: var(--muted); font-style: normal; }
 .rp-runtime { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .rp-fallback h4 { color: var(--muted); }
 /* 默认窗口（未最大化）也要完整放下十一列；只压缩留白，不隐藏列。

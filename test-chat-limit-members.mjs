@@ -22,15 +22,15 @@ const groups = [
 ];
 const before = JSON.stringify({ rows, groups, limits });
 const result = buildChatOnlyByGroup(groups, rows, limits);
-assert.deepEqual(result.select, ["p|chat", "q|chat"]);
-assert.deepEqual(result.direct, ["p|chat"]);
-assert.deepEqual(result.inner, ["p|chat"]);
-assert.deepEqual(result.outer, ["p|chat"]);
-assert.deepEqual(result.free, ["p|chat"]);
+assert.deepEqual(result.select, ["p|internal", "q|chat"]);
+assert.deepEqual(result.direct, ["p|internal"]);
+assert.deepEqual(result.inner, ["p|internal"]);
+assert.deepEqual(result.outer, ["p|internal"]);
+assert.deepEqual(result.free, ["p|internal"]);
 assert.deepEqual(result.off, ["q|chat"]);
 assert.deepEqual(result.manual, ["q|chat"]);
 for (const id of ["placed-only", "hidden", "disabled", "hidden-child", "bad"]) assert.equal(result[id], undefined, id);
-assert.deepEqual(buildChatOnlyByGroup(groups, rows, limits, "ir"), { select: ["p|chat", "q|chat"], free: ["p|chat"] });
+assert.deepEqual(buildChatOnlyByGroup(groups, rows, limits, "ir"), { select: ["p|internal", "q|chat"], free: ["p|internal"] });
 assert.deepEqual(buildChatOnlyByGroup(groups, [], limits), {});
 assert.deepEqual(buildChatOnlyByGroup(null, null, null), {});
 assert.equal(JSON.stringify({ rows, groups, limits }), before);
@@ -39,5 +39,5 @@ const chain = Array.from({ length: 12 }, (_, i) => ({ id: "g" + i, members: i ==
 assert.equal(buildChatOnlyByGroup(chain, rows, limits).g0, undefined, "bounded nesting");
 const special = buildChatOnlyByGroup([{ id: "__proto__", match: ["p/*"] }], rows, limits);
 assert.equal(Object.getPrototypeOf(special), Object.prototype);
-assert.deepEqual(special.__proto__, ["p|chat"]);
+assert.deepEqual(special.__proto__, ["p|internal"]);
 console.log("chat-limit member configuration regression passed; not an execution-order test");

@@ -26,8 +26,8 @@ assert.ok(begin >= 0 && end > begin, "找不到压缩模型清单函数");
 const helpers = new Function("state", app.slice(begin, end) + "\nreturn { compressChoices, compressDirty, compressSummaryText };\n");
 
 const state = {
-  compressModels: ["p/m1-api"],
-  compressSaved: { on: true, models: ["p/m1-api"], group: true },
+  compressModels: ["p/m1"],
+  compressSaved: { on: true, models: ["p/m1"], group: true },
   settings: { compressOn: true },
   data: {
     rows: [
@@ -41,19 +41,19 @@ const state = {
 const h = helpers(state);
 const choices = h.compressChoices();
 assert.equal(choices.length, 2, "同一模型多账号只列一次");
-const m1 = choices.find((x) => x.ref === "p/m1-api");
+const m1 = choices.find((x) => x.ref === "p/m1");
 assert.deepEqual(m1.accounts, ["a", "b"]);
 assert.equal(m1.tps, 42);
 assert.equal(m1.r.account, "b", "展示额度更宽的代表行");
 assert.equal(h.compressDirty(), false);
-state.compressModels = ["p/m1-api", "q/m2"];
+state.compressModels = ["p/m1", "q/m2"];
 assert.equal(h.compressDirty(), true);
 assert.ok(h.compressSummaryText().includes("未保存"));
 assert.ok(h.compressSummaryText().includes("按可用量从多到少尝试"));
-state.compressModels = ["p/m1-api"];
+state.compressModels = ["p/m1"];
 state.settings.compressOn = false;
 assert.equal(h.compressDirty(), true, "开关变化也是未保存");
-state.compressSaved = { on: false, models: ["p/m1-api"], group: false };
+state.compressSaved = { on: false, models: ["p/m1"], group: false };
 assert.equal(h.compressDirty(), false, "关闭时不需要插件组");
 
 // ---------- 2. 勾选只改草稿；保存按钮才写宿主 ----------

@@ -40,41 +40,41 @@ const resolved = previewGroups(groups, rows);
 const byId = new Map(resolved.map((g) => [g.id, g]));
 const count = (id) => byId.get(id).models.map((m) => m.placed);
 assert.equal(byId.has("hidden"), false, "隐藏组不出现在 previewGroups");
-assert.deepEqual(count("select"), ["p1/flash", "p1/chat", "p1/vision", "p1/free-model", "p2/gpt-5"], "match:* 解析全部目录模型；placed 里的过期条目不算成员");
+assert.deepEqual(count("select"), ["p1/flash-id", "p1/chat-id", "p1/vision-id", "p1/free-id", "p2/gpt-id"], "match:* 解析全部目录模型；placed 里的过期条目不算成员");
 assert.deepEqual(byId.get("select").models.map((m) => m.source), ["named", "match", "match", "match", "match"], "点名的在前，匹配的按目录顺序在后");
 assert.equal(byId.get("select").models[0].covered, true, "点名模型也被 * 覆盖：页面不能靠删 members 去停用它");
-assert.deepEqual(count("easy"), ["p1/flash", "p1/free-model"], "glob 匹配");
-assert.deepEqual(count("regex"), ["p1/free-model", "p2/gpt-5"], "re: 与 free: 规则（matched 按目录顺序）");
+assert.deepEqual(count("easy"), ["p1/flash-id", "p1/free-id"], "glob 匹配");
+assert.deepEqual(count("regex"), ["p1/free-id", "p2/gpt-id"], "re: 与 free: 规则（matched 按目录顺序）");
 assert.equal(count("vision").length, 5, "同名组 match:* 全部模型");
-assert.deepEqual(count("outer"), ["p1/flash", "p2/gpt-5"], "嵌套组成员展开，placed 决定外层顺序");
+assert.deepEqual(count("outer"), ["p1/flash-id", "p2/gpt-id"], "嵌套组成员展开，placed 决定外层顺序");
 assert.deepEqual(byId.get("outer").models.map((m) => m.source), ["named", "group"], "嵌套组展开的模型来源是 group");
 assert.equal(byId.get("outer").models[0].via, null);
 assert.equal(byId.get("outer").models[1].via, "内层组", "记住从哪个子组进来");
-assert.deepEqual(count("legacy"), ["p1/flash", "p2/gpt-5"], "旧数据只用 placed 表达成员仍能解析");
+assert.deepEqual(count("legacy"), ["p1/flash-id", "p2/gpt-id"], "旧数据只用 placed 表达成员仍能解析");
 // 内部 id 与 apiId 指向同一个模型时只出现一次。
 const aliasGroups = [{ id: "a", members: ["p1/flash-id"], match: ["p1/flash"] }];
-assert.deepEqual(previewGroups(aliasGroups, rows)[0].models.map((m) => m.placed), ["p1/flash"], "别名归一化不重复");
+assert.deepEqual(previewGroups(aliasGroups, rows)[0].models.map((m) => m.placed), ["p1/flash-id"], "别名归一化不重复");
 // 嵌套循环引用不会无限展开。
 const cyc = [{ id: "x", members: ["group/y"] }, { id: "y", members: ["group/x", "p1/flash"] }];
 assert.deepEqual(previewGroups(cyc, rows).map((g) => g.models.length), [1, 1], "循环引用被当前递归栈截断");
 // 失效点名成员单独报告，不当 0，也不自动删。
 const staleGroup = [{ id: "s", name: "有失效成员", members: ["gone/removed", "p1/flash"], match: [] }];
 const staleView = previewGroups(staleGroup, rows)[0];
-assert.deepEqual(staleView.models.map((m) => m.placed), ["p1/flash"]);
+assert.deepEqual(staleView.models.map((m) => m.placed), ["p1/flash-id"]);
 assert.deepEqual(staleView.staleMembers, ["gone/removed"], "失效成员单独报告");
 // 严格模式（聊天工具组）不把 placed 当成员，off 生效。
 const catalog = [
-  { placed: "p1/flash", provider: "p1", model: "flash", aliases: ["flash", "flash-id"], free: false },
-  { placed: "p1/chat", provider: "p1", model: "chat", aliases: ["chat", "chat-id"], free: false },
-  { placed: "p1/vision", provider: "p1", model: "vision", aliases: ["vision", "vision-id"], free: false },
-  { placed: "p1/free-model", provider: "p1", model: "free-model", aliases: ["free-model", "free-id"], free: true },
-  { placed: "p2/gpt-5", provider: "p2", model: "gpt-5", aliases: ["gpt-5", "gpt-id"], free: false },
+  { placed: "p1/flash-id", provider: "p1", model: "flash-id", aliases: ["flash-id", "flash"], free: false },
+  { placed: "p1/chat-id", provider: "p1", model: "chat-id", aliases: ["chat-id", "chat"], free: false },
+  { placed: "p1/vision-id", provider: "p1", model: "vision-id", aliases: ["vision-id", "vision"], free: false },
+  { placed: "p1/free-id", provider: "p1", model: "free-id", aliases: ["free-id", "free-model"], free: true },
+  { placed: "p2/gpt-id", provider: "p2", model: "gpt-id", aliases: ["gpt-id", "gpt-5"], free: false },
 ];
 const strictMap = new Map(groups.map((g) => [g.id, g]));
 assert.deepEqual(flattenGroup("legacy", strictMap, null, new Set(), catalog, { strict: true }), [], "严格模式 placed 不成成员");
 const offGroup = { id: "off", members: ["p1/flash", "p1/chat"], off: ["p1/flash"], routing: "order" };
-assert.deepEqual(flattenGroup("off", new Map([["off", offGroup]]), null, new Set(), catalog, { strict: true }).map((e) => e.placed), ["p1/chat"], "off 成员在严格模式被排除");
-assert.deepEqual(buildChatOnlyByGroup([offGroup], rows, { "p1|chat": { limit: "chat" } }), { off: ["p1|chat"] }, "聊天工具组名单仍按严格成员");
+assert.deepEqual(flattenGroup("off", new Map([["off", offGroup]]), null, new Set(), catalog, { strict: true }).map((e) => e.placed), ["p1/chat-id"], "off 成员在严格模式被排除");
+assert.deepEqual(buildChatOnlyByGroup([offGroup], rows, { "p1|chat": { limit: "chat" } }), { off: ["p1|chat-id"] }, "聊天工具组名单仍按严格成员");
 
 // ── 2. 页面：统一真实模型选择，所有原始供应商引用随同一勾选变化。
 const app = readFileSync("page/app.js", "utf8");
@@ -84,23 +84,24 @@ assert.equal(block.includes("groupKeptRefs"), false, "不再维护单独原生�
 const groupModelDrafts = new Map(), groupFilterDrafts = new Map();
 const pageState = { data: { rows, currentGroups: [], previewGroups: resolved, groupModelSelections: {}, groupModelFilters: {} }, schemes: [] };
 const ctx = { state: pageState, groupModelDrafts, groupFilterDrafts, console };
-vm.runInNewContext(baseBlock + block + ";this.draft=groupDraftView;this.canonical=groupCanonicalRef;", ctx);
+const labelBlock = app.slice(app.indexOf("  function providerModelLabel("), app.indexOf("  async function loadFingerprints("));
+vm.runInNewContext(labelBlock + baseBlock + block + ";this.draft=groupDraftView;this.canonical=groupCanonicalRef;", ctx);
 const draft = (g) => ctx.draft(g);
 const viewById = new Map(groups.filter((g) => !g.hidden).map((g) => [g.id, draft(g)]));
 assert.equal(viewById.get("select").refs.length, 5, "首次由宿主解析结果反推全部真实模型");
 assert.equal(viewById.get("easy").refs.length, 2, "match 组反推真实模型不再是 0");
 assert.equal(viewById.get("outer").refs.length, 2, "嵌套组反推统一选择");
 assert.ok(viewById.get("select").chips.every(c=>c.source==="picked"), "不再区分原生与新增的单独删除来源");
-assert.equal(ctx.canonical("p1/flash-id:high"), "p1/flash", "旧内部 ID / effort 引用仍可解析");
+assert.equal(ctx.canonical("p1/flash:high"), "p1/flash-id", "旧 API ID / effort 引用仍可解析成内部 ID");
 
 // 过滤作用于全部统一选择，不让原生/match 成员绕过限制。
 groupFilterDrafts.set("vision", {noChat:true});
-assert.deepEqual([...draft(groups.find(g=>g.id==="vision")).refs], ["p1/flash","p1/vision","p1/free-model","p2/gpt-5"]);
+assert.deepEqual([...draft(groups.find(g=>g.id==="vision")).refs], ["p1/flash-id","p1/vision-id","p1/free-id","p2/gpt-id"]);
 rows[0].models.find(m=>m.id==="vision-id").magpieSupportsImage=true;
 rows[1].models[0].magpieSupportsImage=true;
 groupModelDrafts.set("IR-new",["lib-chat","lib-vision","lib-gpt","lib-free"]);
 groupFilterDrafts.set("IR-new",{noChat:true,imageOnly:true});
-assert.deepEqual([...draft({id:"IR-new",members:[]}).refs],["p1/vision","p2/gpt-5"],"只接受 magpie 图片能力，不借模型库输入能力");
+assert.deepEqual([...draft({id:"IR-new",members:[]}).refs],["p1/vision-id","p2/gpt-id"],"只接受 magpie 图片能力，不借模型库输入能力");
 groupFilterDrafts.set("IR-new",{});
 assert.equal(draft({id:"IR-new",members:[]}).refs.length,4,"取消过滤立即恢复选择，不使用旧 excluded");
 groupModelDrafts.set("select",[]);
@@ -118,7 +119,7 @@ assert.deepEqual(filtered.config.groups[0].placed, []);
 for(const key of ["match","off","fast","ultra"]) assert.deepEqual(filtered.config.groups[0][key],[], key+"不能重新加回未选模型");
 assert.deepEqual(filtered.config.groups[1],reconcileBase.groups[1],"非 IR 组完整不改");
 const picked = reconcileSelectedModels(reconcileBase, { "IR-g": ["lib-gpt","lib-vision","lib-chat"] }, rows, {}, { "IR-g": { noChat: true } }, ["IR-g"]);
-assert.deepEqual(picked.config.groups[0].members,["p1/vision","p2/gpt-5"],"真实模型统一映射原始 refs，聊天过滤生效");
+assert.deepEqual(picked.config.groups[0].members,["p1/vision-id","p2/gpt-id"],"真实模型统一映射原始 refs，聊天过滤生效");
 assert.deepEqual(picked.config.groups[0].placed,picked.config.groups[0].members);
 assert.deepEqual(picked.ownership["IR-g"],picked.config.groups[0].members,"所有权统一记录实际引用");
 assert.deepEqual(picked.config.groups[0].rules,reconcileBase.groups[0].rules,"无关规则覆盖保留");

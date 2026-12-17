@@ -72,9 +72,9 @@ const emptyAccount = [{ providerId: "p", account: "", models: [{ id: "empty" }] 
 enrichGroupFilterRows(emptyAccount, { callLimits: { "p||@account": { limit: "chat" } } });
 assert.equal(emptyAccount[0].models[0].callLimit, "chat");
 const groups = [{ id: "g", match: ["p/*"] }];
-assert.deepEqual(buildChatOnlyByGroup(groups, rows.filter(r => r.account === "a"), limits), { g: ["p|api-future"] }, "resolved empty callLimit wins over legacy chat in group membership");
+assert.deepEqual(buildChatOnlyByGroup(groups, rows.filter(r => r.account === "a"), limits), { g: ["p|future"] }, "resolved empty callLimit wins over legacy chat in group membership");
 assert.deepEqual(buildChatOnlyByGroup(groups, generalRows.filter(r => r.account === "a"), limits), {}, "account none cannot be revived by shared keys");
-assert.deepEqual(buildChatOnlyByGroup(groups, [{ providerId: "p", models: [model("existing")] }], limits), { g: ["p|api-existing"] }, "un-enriched legacy snapshots remain compatible");
+assert.deepEqual(buildChatOnlyByGroup(groups, [{ providerId: "p", models: [model("existing")] }], limits), { g: ["p|existing"] }, "un-enriched legacy snapshots remain compatible");
 const mixed=[{providerId:"p",account:"a",models:[{id:"m",callLimit:""}]},{providerId:"p",account:"b",models:[{id:"m",callLimit:"chat"}]}];
 assert.deepEqual(buildChatOnlyByGroup(groups,mixed,{}),{});assert.deepEqual(buildChatOnlyByGroup(groups,mixed.slice().reverse(),{}),{},"混合账号顺序不影响组名单");
 mixed[0].models[0].callLimit="chat";assert.deepEqual(buildChatOnlyByGroup(groups,mixed,{}),{g:["p|m"]},"所有账号chat才整体置后");
