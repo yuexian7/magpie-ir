@@ -78,7 +78,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.5";
+const VERSION = "0.12.6";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1519,7 +1519,7 @@ async function manageGroupEdit(options, run) {
   if (token <= (num(st.lastGroupEdit) || 0)) return;
   if (groupEditBusy) return;
   groupEditBusy = true;
-  await updateJob("groupsEdit", { phase: "saving", token, error: "" });
+  await updateJob("groupsEdit", { phase: "saving", token, error: "", createdGroup: null });
   try {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
@@ -1626,7 +1626,9 @@ async function manageGroupEdit(options, run) {
     st.lastGroupEdit = token;
     await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders; });
     clearFileCache();
-    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "" });
+    // Publish the saved group itself: a short-lived host may stop before data.js refreshes.
+    const createdGroup=req.create===true?before.groups.find(g=>g.id===requestedIds[0]):null;
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup });
     await run("manual", { forceSave: true });
   } catch (err) {
     st.lastGroupEdit = token;

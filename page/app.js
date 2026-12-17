@@ -2169,15 +2169,26 @@
       }
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
-        toast("已更新 " + (ge.count || 0) + " 个路由组", "good");
+        const created=ge.createdGroup;
+        if(created && isManagedGroup(created)){
+          state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]).filter(g=>g.id!==created.id),created]};
+          state.groupView="plans";
+        }
+        toast(created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
+        if (state.tab === "groups") renderGroups();
         for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
         await pullData();
+        // An unread older data hash must not erase a group whose write is already confirmed.
+        if(created && isManagedGroup(created) && !(state.data?.currentGroups||[]).some(g=>g.id===created.id)){
+          state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]),created]};
+        }
         state.batchEdit = {};
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
       }
-      if (ge && ge.phase === "error" && !seenNotice(get)) {
-        toast(ge.error || "批量修改失败", "bad");
+      if (ge && ["error","timeout"].includes(ge.phase) && !seenNotice(get)) {
+        toast(ge.error || "路由组操作失败", "bad");
+        if (state.tab === "groups") renderGroups();
       }
       // 指纹测试：跑的时候更新进度，结束就读回历史记录。
       const f = state.jobs?.fingerprint, ft = "f" + (f?.token || 0) + (f?.phase || "");
@@ -2245,7 +2256,7 @@
       }
     }
     const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
-    const active = ["running", "downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ge?.phase === "saving" || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
+    const active = ["running", "downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ["saving","running"].includes(ge?.phase) || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
     if (active) jobPollTimer = setTimeout(pollJobs, 2000);
   }
@@ -3270,7 +3281,9 @@
     $("#groupTitle").textContent=current?"批量编辑 IR 路由组":"IR 路由组";
     $("#toggleGroups").textContent=current?"返回路由组":"批量编辑";
     $("#addGroupPlan").hidden=false;
-    $("#addGroupPlan").textContent="新建路由组";
+    const creating=state.options.irGroupEdit?.create===true && pendingJobs.has("groupsEdit");
+    $("#addGroupPlan").disabled=creating;
+    $("#addGroupPlan").textContent=creating?"正在新建…":"新建路由组";
     if(current){
       renderCurrentGroups(box);
       return;
@@ -3422,10 +3435,12 @@
     await flushSave(false);await loadJobs();clearTimeout(jobPollTimer);pollJobs();
   }
   $("#addGroupPlan").addEventListener("click",async()=>{
+    if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return;}
     const token=Date.now();state.options={...state.options,irGroupEdit:{token,create:true,ids:[],patch:{}}};
     markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
-    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("新建失败，请重试","bad");return;}
-    state.groupView="plans";renderGroups();pollJobs();
+    state.groupView="plans";renderGroups();toast("正在新建路由组…");
+    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");renderGroups();toast("新建失败，请重试","bad");return;}
+    void pollJobs();
   });
   $("#toggleGroups").addEventListener("click",()=>{state.groupView=state.groupView==="current"?"plans":"current";renderGroups();});
   // 当前路由组：勾选、批量设置与应用
