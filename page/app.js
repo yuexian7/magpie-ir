@@ -592,11 +592,20 @@
     state[name] = next;
   }
 
+  function applyConfirmedGroupDeletes(){
+    const job=state.jobs?.groupsEdit;
+    if(job?.phase!=="done"||!state.data)return;
+    const ids=(job.deletedIds||[]).filter(id=>typeof id==="string"&&id.startsWith("IR-"));
+    if(!ids.length)return;
+    state.data={...state.data,currentGroups:(state.data.currentGroups||[]).filter(g=>!ids.includes(g.id)),previewGroups:(state.data.previewGroups||[]).filter(g=>!ids.includes(g.id))};
+    for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"]){state.data[key]={...(state.data[key]||{})};for(const id of ids)delete state.data[key][id];}
+  }
   // 把新数据并进来。本地脏编辑优先，干净条目由宿主快照 authoritative 覆盖。
   function applyData() {
     const d = window.__IR_DATA__;
     if (!d || !Array.isArray(d.rows)) return false;
     state.data = d;
+    applyConfirmedGroupDeletes();
     if (d.logFile) state.logFile = d.logFile;
     // 离线预览用：一次性展开所有账号，方便逐行核对渲染。
     if (window.__IR_OPEN_ALL__) for (const r of d.rows) state.open.add(r.key);
@@ -2052,6 +2061,7 @@
         merged[kind] = { ...(h || {}), phase: kind === "bridge" ? "testing" : "running", token: p.token, local: true };
       }
       state.jobs = merged;
+      applyConfirmedGroupDeletes();
     } catch {}
     return state.jobs;
   }
@@ -2170,14 +2180,25 @@
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
         const created=ge.createdGroup;
+        const deleted=(ge.deletedIds||[]).filter(isIRGroupId);
+        const removeDeleted=()=>{
+          if(!deleted.length)return;
+          state.data={...state.data,currentGroups:(state.data?.currentGroups||[]).filter(g=>!deleted.includes(g.id)),previewGroups:(state.data?.previewGroups||[]).filter(g=>!deleted.includes(g.id))};
+          for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"]){
+            state.data[key]={...(state.data[key]||{})};for(const id of deleted)delete state.data[key][id];
+          }
+          for(const id of deleted){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
+        };
+        removeDeleted();
         if(created && isManagedGroup(created)){
           state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]).filter(g=>g.id!==created.id),created]};
           state.groupView="plans";
         }
-        toast(created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
+        toast(deleted.length?"已删除 "+deleted.length+" 个路由组":created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
         if (state.tab === "groups") renderGroups();
         for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
         await pullData();
+        removeDeleted();
         // An unread older data hash must not erase a group whose write is already confirmed.
         if(created && isManagedGroup(created) && !(state.data?.currentGroups||[]).some(g=>g.id===created.id)){
           state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]),created]};
@@ -3201,7 +3222,7 @@
     const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
       const chips=v.chips.map(c=>'<span class="group-chip" title="在添加模型中取消勾选真实模型，会移除全部供应商对应引用">'+esc(v.byRef.get(c.ref)?.display||c.ref)+'</span>').join("");
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="ID 锁定，不可修改">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到，尚无真实模型映射；保存统一选择后将清理遗留引用，不能单独删除":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="ID 锁定，不可修改">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到，尚无真实模型映射；保存统一选择后将清理遗留引用，不能单独删除":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel"><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">还没有可见的 IR- 路由组</div>';
   }
   function groupModelReleasedAt(model) {
@@ -3258,6 +3279,7 @@
     };done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,done);menu.append(head,list);draw();input.focus();
   }
   async function saveGroupPatch(id,patch,selections,filters,providers) {
+    if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return false;}
     const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
     if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("保存失败，请重试","bad");return false;}pollJobs();return true;
   }
@@ -3269,6 +3291,7 @@
     const ctl=e.target.closest("[data-group-filter]");if(!ctl)return;const id=ctl.dataset.groupId;groupFilterDrafts.set(id,{...(groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{}),[ctl.dataset.groupFilter]:ctl.checked});renderGroups();
   });
   $("#groupPlans").addEventListener("click",async e=>{
+    const remove=e.target.closest("[data-group-delete]");if(remove){await deleteRouteGroups([remove.dataset.groupDelete]);return;}
     const choice=e.target.closest("[data-group-choice]");if(choice){const id=choice.dataset.groupId,k=choice.dataset.groupChoice,spec=groupSchema().find(x=>x.key===k),g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=JSON.parse(choice.dataset.value),old=groupSettingValue(g,k)||[];const next=spec.type==="multi"?(old.includes(value)?old.filter(x=>x!==value):old.concat(value)):value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:next});if(k==="sinkMode")groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),sink:value==="sink",noSink:value===""});renderGroups();return;}
     const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const old=groupSettingDrafts.get(id)?.disabled??g.disabled;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),disabled:!old});renderGroups();return;}
     const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
@@ -3282,7 +3305,7 @@
     $("#toggleGroups").textContent=current?"返回路由组":"批量编辑";
     $("#addGroupPlan").hidden=false;
     const creating=state.options.irGroupEdit?.create===true && pendingJobs.has("groupsEdit");
-    $("#addGroupPlan").disabled=creating;
+    $("#addGroupPlan").disabled=pendingJobs.has("groupsEdit");
     $("#addGroupPlan").textContent=creating?"正在新建…":"新建路由组";
     if(current){
       renderCurrentGroups(box);
@@ -3360,6 +3383,7 @@
       '<div class="batch-bar' + (state.groupSelected.size ? " on" : "") + '">' +
         '<div class="batch-head"><span class="count">已选 ' + state.groupSelected.size + ' 个</span><span class="spacer"></span>' +
           '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
+          '<button class="btn danger-text" type="button" data-batch-delete'+(state.groupSelected.size?"":" disabled")+'>删除所选</button>' +
           '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button></div>' +
         '<div class="batch-grid">'+groupSchema().filter(s=>s.type!=="readonly").map(s=>{
           const key=s.key,choices=key==="routing"?(s.choices||[]).concat(state.schemes.filter(x=>x.enabled!==false).map(x=>({value:schemeRoutingId(x.slug),label:x.name}))):s.choices||[];
@@ -3402,6 +3426,7 @@
     return patch;
   }
   async function applyBatchEdit() {
+    if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return;}
     const ids = Array.from(state.groupSelected);
     if(ids.some(id=>!isIRGroupId(id))){toast("只能批量编辑 IR- 路由组","bad");return;}
     if (!ids.length) { toast("请先勾选路由组"); return; }
@@ -3411,16 +3436,29 @@
     if (!Object.keys(patch).length) { toast("还没有选择要修改的设置项"); return; }
     const names = Object.keys(patch).map((k) => BATCH_FIELD_NAMES[k] || k).join("、");
     const ok = await confirmAction({ title: "批量修改路由组", body: "把所选 " + ids.length + " 个路由组的" + names + "写入 magpie？写入前会自动备份 providers.json。", confirmLabel: "应用", focus: "cancel" });
-    if (!ok) return;
+    if (!ok || pendingJobs.has("groupsEdit")) return;
     const token = Date.now();
     state.options = { ...state.options, irGroupEdit: { token, ids, patch } };
+    markPending("groupsEdit",token);
     state.jobs = { ...state.jobs, groupsEdit: { phase: "saving", token, error: "" } };
     toast("正在把" + names + "写入 magpie 的路由组…");
-    await flushSave(false);
+    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("批量修改请求保存失败，请重试","bad");return;}
     clearTimeout(jobPollTimer);
     pollJobs();
   }
   let groupPreviewTimer=0;
+  async function deleteRouteGroups(ids){
+    if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return;}
+    const groups=ids.map(id=>(state.data?.currentGroups||[]).find(g=>g.id===id&&isManagedGroup(g)));
+    if(!ids.length||groups.some(g=>!g)){toast("只能删除当前可见的 IR- 路由组","bad");return;}
+    const ok=await confirmAction({title:"删除路由组",body:"确定从 magpie 删除「"+groups.map(g=>g.name||g.id).join("、")+"」？这不是停用或删除草稿；未保存的修改也会丢弃。供应商和模型不会删除。写入前会备份配置；其它路由组仍引用它时会拒绝删除。",confirmLabel:"删除路由组",focus:"cancel"});
+    if(!ok||pendingJobs.has("groupsEdit"))return;
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,delete:true,ids,patch:{}}};
+    markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+    renderGroups();toast("正在删除路由组…");
+    if(!await flushSave(false)){pendingJobs.delete("groupsEdit");renderGroups();toast("删除请求保存失败，请重试","bad");return;}
+    void pollJobs();
+  }
   function savePlanDraft(){
     for (const p of state.groupPlans) state.dirtyPlans.add(p.id);
     touchConfig();
@@ -3471,6 +3509,7 @@
   $("#groupPlans").addEventListener("click",(e)=>{
     const level=e.target.closest("[data-batch-level]");if(level){const values=new Set(state.batchEdit.levels||[]);values.has(level.dataset.batchLevel)?values.delete(level.dataset.batchLevel):values.add(level.dataset.batchLevel);state.batchEdit.levels=[...values];renderGroups();return;}
     if(e.target.closest("[data-batch-apply]")){applyBatchEdit();return;}
+    if(e.target.closest("[data-batch-delete]")){void deleteRouteGroups([...state.groupSelected]);return;}
     if(e.target.closest("[data-batch-clear]")){state.groupSelected=new Set();renderGroups();}
   });
   $("#groupPlans").addEventListener("click",async(e)=>{
@@ -4628,6 +4667,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     }
     await loadJobs();
     // 先给旧结果「销账」，第一次 pollJobs 只负责显示，不再补弹旧提示。
+    if(state.tab==="groups")renderGroups();
     primeSeenNotices();
     pollJobs();
     // 页面要离开时，把没落盘的配置写完

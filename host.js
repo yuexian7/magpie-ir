@@ -39,7 +39,7 @@ import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockAct
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections } from "./lib/group-models.mjs";
-import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup } from "./lib/group-policy.mjs";
+import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -78,7 +78,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.6";
+const VERSION = "0.12.7";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1519,7 +1519,7 @@ async function manageGroupEdit(options, run) {
   if (token <= (num(st.lastGroupEdit) || 0)) return;
   if (groupEditBusy) return;
   groupEditBusy = true;
-  await updateJob("groupsEdit", { phase: "saving", token, error: "", createdGroup: null });
+  await updateJob("groupsEdit", { phase: "saving", token, error: "", createdGroup: null, deletedIds: [] });
   try {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
@@ -1536,7 +1536,11 @@ async function manageGroupEdit(options, run) {
     const ids = new Set(requestedIds);
     if (!ids.size) throw new Error("没有选中路由组");
     if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 IR- 路由组已隐藏或删除");
-    let changed = 0;
+    if(req.delete===true){
+      if(req.create||Object.keys(patch).length||req.selections||req.filters||req.providers)throw new Error("删除路由组不接受其它设置或成员操作");
+      before=deleteIRGroups(before,[...ids]);
+    }
+    let changed = req.delete===true?ids.size:0;
     for (const g of before.groups || []) {
       if (!isIRGroupId(g.id) || g.hidden === true || !ids.has(String(g.id))) continue;
       for (const field of GROUP_EDIT_FIELDS) {
@@ -1624,12 +1628,15 @@ async function manageGroupEdit(options, run) {
     await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
-    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders; });
+    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders;
+      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"])for(const id of ids)if(s[key])delete s[key][id];
+    });
     clearFileCache();
     // Publish the saved group itself: a short-lived host may stop before data.js refreshes.
     const createdGroup=req.create===true?before.groups.find(g=>g.id===requestedIds[0]):null;
-    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup });
-    await run("manual", { forceSave: true });
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[] });
+    try {await run("manual", { forceSave: true });}
+    catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {
     st.lastGroupEdit = token;
     await mutateState((s) => { s.lastGroupEdit = token; });
