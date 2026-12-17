@@ -48,6 +48,7 @@ for (const key of Object.keys(S)) {
 eq("single entry", S["t-free"](pool, [{ key: "pa" }]), [0]);
 eq("empty", S["t-free"](pool, []), []);
 eq("unknown pool", S["t-total"](pool, [{ key: "zz" }, { key: "pa" }]).slice().sort((a, b) => a - b), [0, 1]);
+eq("peek pool uses the same data", S["t-free"]("\x00peek\x00" + pool, entries), [0, 1]);
 eq("key suffix", S["t-free"](pool, [{ key: "pa#k1" }, { key: "pb#k2" }]), [0, 1]);
 
 // 没有指标时跳过当前排序，落到下一条顺序规则。

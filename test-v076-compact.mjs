@@ -5,7 +5,7 @@
 //   * 保存只维护插件自己的压缩组，撤掉 0.7.5 写过的旧规则，不碰用户规则。
 import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isCompaction, compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
@@ -124,7 +124,7 @@ const after = providers();
 const group = after.groups.find((g) => g.id === "ir-compress");
 assert.deepEqual(group.members, ["p/m", "p/m2"]);
 assert.deepEqual(group.placed, ["p/m", "p/m2"]);
-assert.equal(group.routing, "magpie-intelligent-routing/IRCompact");
+assert.equal(group.routing, basename(WORK) + "/IRCompact", "压缩组用实际插件目录前缀");
 assert.equal(group.note, "IR 插件：上下文压缩模型（自动维护）");
 assert.equal((group.rules || []).length, 0);
 assert.equal(after.groups.find((g) => g.id === "g-old").rules.length, 0, "撤掉 0.7.5 写的旧规则");

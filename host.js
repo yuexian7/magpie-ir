@@ -24,7 +24,7 @@
 //   「每次宿主 boot 都会执行这段吗？」会的话，放到 token 触发或懒加载之后。
 import { readFile, writeFile, rename, unlink, stat, readdir, mkdir, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
@@ -44,10 +44,14 @@ import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroup
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
+import { routingPrefixFromName } from "./lib/routing-id.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
+// magpie 注册中间件策略时用插件目录名做前缀（npm/git 安装是包名，文件夹安装
+// 是文件夹名）；IR 页面、桥接和压缩组都必须用同一个前缀，不能写死 IR/。
+const ROUTING_PREFIX = routingPrefixFromName(basename(DIR));
 const PAGE = join(DIR, "page");
 const DATA_JS = join(PAGE, "data.js");
 const VERSION_JS = join(PAGE, "data-version.js");
@@ -73,7 +77,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.3";
+const VERSION = "0.12.4";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1002,7 +1006,7 @@ async function refresh(options, reason, readOpts = {}) {
     const aliases = [];
     for (const g of visibleGroups) {
       const raw = String(g?.routing || "").trim();
-      const slug = raw.startsWith("IR/") ? raw.slice(3) : raw;
+      const slug = raw.startsWith(ROUTING_PREFIX + "/") ? raw.slice(ROUTING_PREFIX.length + 1) : raw.startsWith("IR/") ? raw.slice(3) : raw;
       // endurance 是改名前的键：旧路由组仍写着它，补一个隐藏别名即可。
       // 旧组里可能写着 IR/smart 或 IR/endurance；两者都补成不可枚举别名：
       // 运行时查得到，路由方式选择器不会多出一个 IR/Smart。
@@ -1062,6 +1066,8 @@ async function refresh(options, reason, readOpts = {}) {
 
   const payload = {
     v: VERSION,
+    // page/app.js 用它拼路由方式键；不要写死 "IR/"，正式安装实际是包名前缀。
+    routingPrefix: ROUTING_PREFIX,
     at: data.generatedAt,
     units: data.units,
     archiveOn: data.archiveOn,
@@ -2010,7 +2016,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
     while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
     let name = "IR 压缩模型", k = 2;
     while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
-    group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: "magpie-intelligent-routing/IRCompact", affinity: "turn", rules: [] };
+    group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: ROUTING_PREFIX + "/IRCompact", affinity: "turn", rules: [] };
     groups.push(group);
     created = 1;
   }
@@ -2021,7 +2027,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
   group.members = [];
   group.placed = [];
   group.match = [];
-  group.routing = "magpie-intelligent-routing/IRCompact";
+  group.routing = ROUTING_PREFIX + "/IRCompact";
   group.affinity = group.affinity || "turn";
   if (!Array.isArray(group.rules)) group.rules = [];
   group.rules = group.rules.filter((r) => !(r && r.compact === true));

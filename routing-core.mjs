@@ -100,6 +100,9 @@ export function make(DATA) {
   var avoidTable = (DATA && DATA.avoid) || {};
 
   function infoOf(pool, seat) {
+    // magpie 的组预览用 "\x00peek\x00" + 池名干跑策略（internal/routes/peek.go）。
+    // 页面预览自己建池，不会带这个前缀；但兼容它，策略即使被干跑也按同一份池算。
+    pool = String(pool || "").replace(/^\x00peek\x00/, "");
     var raw = seat && seat.key;
     var key = stripKey(raw);
     var bag = has(pools, pool) ? pools[pool] : null;

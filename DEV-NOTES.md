@@ -12,6 +12,18 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-17：路由组页顺序与插件路由键前缀（0.12.4）
+
+用户问：
+
+> 我发现magpie新版本中，在路由组页每个路由方式都会显示路由顺序，这个路由顺序就是实际的路由顺序吗？是的话那IR创建的路由方案所路由的顺序也得按这个吧？也就是每次刷新数据后这个路由顺序可能都会有变化对吧？如果要改的话就修改，改完发布到GitHub
+
+- 核实 magpie 0.1.6637 源码：路由组页的预览走 `POST groups/plan` 干跑。自带路由方式（Smart/order/rotate/usage/pace 等）用 `routes.Peek` 按当前额度、用量和轮次算，不移动轮流/权重等状态，所以显示的是「此刻下一次真实请求会尝试的顺序」；额度和用量变了，下次刷新就会变。
+- 插件路由方式（包括 IR 的 Smart/cheap/top/IRCompact）在干跑时被明确跳过：`routing.go` 的 `if ok && dry { st, ok = builtinStrategy(...) }` 只保留 builtin。`group_plan.go` 对插件方案把 `Depends` 标成 `plugin`，行按组成员的列出顺序返回；页面提示「插件每个请求自己排序」。因此 magpie 路由组页上看到的顺序不是 IR 的实际顺序。
+- 顺带查出真实 bug：magpie 注册 JS 策略的键是 `plugin.ShortName(包名)/策略名`。本机实测 `magpie plugin` 显示 IR 提供的是 `magpie-intelligent-routing/{Smart,cheap,top,IRCompact}`；文件夹安装才是 `IR/<slug>`。IR 页面、桥接恢复和压缩组却有多处写死 `IR/` 或 `magpie-intelligent-routing/`，换安装方式就会让方案不被 magpie 提供、静默退回「按顺序」，桥接也会按错误的 3 个字符切 slug。
+- 修改：新增 `lib/routing-id.mjs` 统一前缀规范；宿主按插件目录名算出真实前缀并写进 `data.js` 的 `routingPrefix`；页面路由显示/选中/批量选项、方案默认值、桥接恢复、压缩组统一使用它，同时认旧 `IR/` 和 npm 包名前缀。`routing-core.mjs` 兼容 magpie 预览的 `\x00peek\x00` 池名前缀。预览页明确写出「magpie 对插件方案只显示列出顺序，不是实际顺序；实际顺序由本页按最新数据临时算」。
+- 验证：新增路由键前缀测试，扩展桥接恢复（真实包名、旧 IR/、文件夹安装）与 peek 干跑顺序测试；路由、预览、布局 UI、IR 组、批量设置、宿主、刷新、持久化及相邻版本回归均通过。未覆盖本机安装副本，未写用户 providers.json。
+
 ## 2026-12-17：续航估算账号级三选项继承（0.12.3）
 
 用户要求：

@@ -2911,7 +2911,8 @@
     const raw = groups.find((x) => x.id === previewState.group);
     if (!raw) {
       det.innerHTML = '<div class="rp-instruction"><h3>选择一个路由组</h3><p>点击左侧的路由组，按当前方案、额度选择和手动覆盖计算完整模型顺序。</p>' +
-        '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p></div>';
+        '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
+        '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p></div>';
       return;
     }
     // 顺序只在点开某个组时才临时计算；先用转圈把这一帧交还给页面，避免大组
@@ -2955,7 +2956,8 @@
       note +
       ruleSections + fallbackSection + finalSection +
       '<p class="rp-note">每条规则按该规则的排序列出所有尚未被更早规则选中的模型。四列依次缩小可选的模型，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。所有规则都没选中的模型进入「剩余顺序」。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
-      '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>';
+      '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
+      '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p>';
   }
 
   function openRoutePreview(scheme) {
@@ -3059,30 +3061,58 @@
       selectedGroupIds:p.selectedGroupIds||null, config:p.config||{} }));
   }
   // magpie 的路由方式 ID 只能是 ASCII（strategyName 校验 ^[A-Za-z0-9][A-Za-z0-9._-]*$），
-  // 而且它显示的是 "<插件>/<键>"、不读策略自己的名字。所以方案名直接就是键：
-  // 内置那个叫 Smart，magpie 里看到的是 IR/Smart；用户新建的方案名也要符合同一条规则。
+  // 而且它显示的是 "<插件前缀>/<键>"、不读策略自己的名字。前缀由 magpie 按
+  // 插件来源决定：npm/git 安装是包名 magpie-intelligent-routing，文件夹安装是
+  // 文件夹名（开发目录里是 IR）。宿主在 data.routingPrefix 里把真实前缀交给页面。
+  function pluginRoutingPrefix() {
+    const raw = String(state.data?.routingPrefix || "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+    return raw || "IR";
+  }
+  function schemeRoutingId(slug) {
+    const s = String(slug || "").trim();
+    return s ? pluginRoutingPrefix() + "/" + s : "";
+  }
+  function schemeSlugOf(id) {
+    const raw = String(id == null ? "" : id).trim();
+    if (!raw) return "";
+    for (const head of [...new Set([pluginRoutingPrefix(), "IR", "magpie-intelligent-routing"])]) {
+      const part = head + "/";
+      if (raw.startsWith(part)) return raw.slice(part.length);
+    }
+    if (!raw.includes("/") && state.schemes.some((s) => String(s.slug) === raw)) return raw;
+    return "";
+  }
   function routeDisplay(id) {
     const raw = String(id == null ? "" : id);
     if (!raw) return "按顺序";
-    const slugOfRaw = raw.startsWith("IR/") ? raw.slice(3) : raw;
-    // 旧版本的内置方案键（endurance，以及短暂存在过的小写 smart）；
-    // 宿主仍为它们供着别名，显示上直接当成 Smart。
-    if (slugOfRaw.toLowerCase() === "smart" || slugOfRaw === "endurance") return "Smart";
-    const hit = state.schemes.find((x) => String(x.slug).toLowerCase() === slugOfRaw.toLowerCase());
-    if (hit && hit.name) return hit.name;
-    // 方案被删掉或键对不上：说实话，别拿别的名字糊过去。
-    if (raw.startsWith("IR/")) return "未识别的方案（" + slugOfRaw + "）";
+    const slug = schemeSlugOf(raw);
+    if (slug) {
+      // 旧版本的内置方案键（endurance，以及短暂存在过的小写 smart）；
+      // 宿主仍为它们供着别名，显示上直接当成 Smart。
+      if (slug.toLowerCase() === "smart" || slug === "endurance") return "Smart";
+      const hit = state.schemes.find((x) => String(x.slug).toLowerCase() === slug.toLowerCase());
+      if (hit && hit.name) return hit.name;
+      // 方案被删掉或键对不上：说实话，别拿别的名字糊过去。
+      return "未识别的方案（" + slug + "）";
+    }
+    if (/^(endurance|smart)$/i.test(raw)) return "Smart";
     const builtin = { order: "按顺序", rotate: "轮询", usage: "用量", pace: "周期续航", weight: "权重", free: "免费优先" };
     return builtin[raw] || raw;
   }
-  // magpie 可能把路由方式存成裸 slug（例如 "endurance"）。下拉框的选项键是
-  // "IR/<slug>"，这里统一折算，否则明明在用这个方案却选不中任何一项。
+  // magpie 可能把路由方式存成裸 slug（例如 "endurance"），旧页面也可能留下
+  // "IR/<slug>"。下拉框的选项键统一是当前真实前缀 + "/<slug>"，这里折算，
+  // 否则明明在用这个方案却选不中任何一项。
   function routeValue(raw) {
     const v = String(raw == null ? "" : raw);
-    // 旧键统一折成新键：下拉里只有 "IR/Smart"，旧组也能正确选中并写回新值。
-    if (/^(IR\/)?(endurance|smart)$/i.test(v)) return "IR/Smart";
-    if (!v || v.startsWith("IR/")) return v;
-    if (state.schemes.some((s) => s.slug === v)) return "IR/" + v;
+    const slug = schemeSlugOf(v);
+    if (slug) {
+      const hit = state.schemes.find((s) => String(s.slug).toLowerCase() === slug.toLowerCase());
+      if (hit) return schemeRoutingId(hit.slug);
+      if (slug.toLowerCase() === "smart" || slug === "endurance") return schemeRoutingId("Smart");
+      return schemeRoutingId(slug);
+    }
+    if (/^(endurance|smart)$/i.test(v)) return schemeRoutingId("Smart");
+    if (state.schemes.some((s) => s.slug === v)) return schemeRoutingId(v);
     return v;
   }
 
@@ -3108,8 +3138,8 @@
   function groupSettingField(g,k) {
     const spec=groupSchema().find(x=>x.key===k);if(!spec)return "";
     const value=groupSettingValue(g,k),attr=' data-group-field="'+esc(k)+'" data-group-id="'+esc(g.id)+'"';let ctl;
-    let choices=spec.choices||[];if(k==="routing")choices=choices.concat(state.schemes.filter(s=>s.enabled!==false).map(s=>({value:"magpie-intelligent-routing/"+s.slug,label:s.name})));
-    if(spec.type==="segments"||spec.type==="multi")ctl='<div class="native-segments">'+choices.map(c=>{const on=spec.type==="multi"?(value||[]).includes(c.value):String(value??"")===String(c.value);return '<button type="button" class="btn native-pill'+(on?" on":"")+'" data-group-choice="'+esc(k)+'" data-group-id="'+esc(g.id)+'" data-value="'+esc(JSON.stringify(c.value))+'" aria-pressed="'+on+'">'+esc(c.label)+'</button>';}).join("")+'</div>';
+    let choices=spec.choices||[];if(k==="routing")choices=choices.concat(state.schemes.filter(s=>s.enabled!==false).map(s=>({value:schemeRoutingId(s.slug),label:s.name})));
+    if(spec.type==="segments"||spec.type==="multi")ctl='<div class="native-segments">'+choices.map(c=>{const on=spec.type==="multi"?(value||[]).includes(c.value):(k==="routing"?routeValue(value)===String(c.value):String(value??"")===String(c.value));return '<button type="button" class="btn native-pill'+(on?" on":"")+'" data-group-choice="'+esc(k)+'" data-group-id="'+esc(g.id)+'" data-value="'+esc(JSON.stringify(c.value))+'" aria-pressed="'+on+'">'+esc(c.label)+'</button>';}).join("")+'</div>';
     else ctl='<input'+attr+' type="'+(spec.type==="number"?"number":"text")+'" value="'+esc(value??"")+'"'+(spec.type==="readonly"?" readonly":"")+'>';
     return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+'</div></div>';
   }
@@ -3235,7 +3265,7 @@
     renderExistingGroups(box); return;
     box.innerHTML=state.groupPlans.map((p)=>{
       const open=state.openPlans.has(p.id), config=p.config||{};
-      const routingOptions=[["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+      const routingOptions=[["order","按顺序"],["rotate","轮询"],["usage","用量"],["pace","周期续航"],["free","免费优先"]].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>[schemeRoutingId(s.slug),s.name]));
       const groups=(p.groups||[]).map((g)=>'<span class="group-chip">'+esc(g.name)+'<b>'+esc(g.count||0)+'</b></span>').join("");
       return '<section class="card plan-card" data-plan="'+esc(p.id)+'">'+
         '<div class="card-head"><span class="drag-handle plan-drag" draggable="true" title="拖动调整整个方案的顺序"><svg viewBox="0 0 12 20"><g fill="currentColor" stroke="none"><circle cx="3" cy="5" r="1.2"/><circle cx="9" cy="5" r="1.2"/><circle cx="3" cy="10" r="1.2"/><circle cx="9" cy="10" r="1.2"/><circle cx="3" cy="15" r="1.2"/><circle cx="9" cy="15" r="1.2"/></g></svg></span>'+
@@ -3264,7 +3294,7 @@
     ["smart","智能（magpie 默认）"],["order","按顺序"],["rotate","轮询"],["usage","用量优先"],
     ["pace","周期续航"],["weight","按权重"],["free","免费优先"],["fast","最快优先"],
     ["cheap","最便宜优先"],["drain","先用快过期的"],
-  ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>["IR/"+s.slug,s.name]));
+  ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>[schemeRoutingId(s.slug),s.name]));
   const BATCH_FIELD_NAMES = {
     routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏",
     match:"匹配规则", levels:"推理档位", note:"说明", family:"家族", effort:"推理强度",
@@ -3306,7 +3336,7 @@
           '<button class="btn primary" type="button" data-batch-apply'+(state.groupSelected.size?"":" disabled")+'>应用到所选</button>' +
           '<button class="btn" type="button" data-batch-clear'+(state.groupSelected.size?"":" disabled")+'>取消选择</button></div>' +
         '<div class="batch-grid">'+groupSchema().filter(s=>s.type!=="readonly").map(s=>{
-          const key=s.key,choices=key==="routing"?(s.choices||[]).concat(state.schemes.filter(x=>x.enabled!==false).map(x=>({value:"magpie-intelligent-routing/"+x.slug,label:x.name}))):s.choices||[];
+          const key=s.key,choices=key==="routing"?(s.choices||[]).concat(state.schemes.filter(x=>x.enabled!==false).map(x=>({value:schemeRoutingId(x.slug),label:x.name}))):s.choices||[];
           if(s.type==="multi")return '<label class="batch-field">'+esc(s.label)+'<div class="native-segments">'+choices.map(c=>'<button type="button" class="btn native-pill'+((b[key]||[]).includes(c.value)?" on":"")+'" data-batch-level="'+esc(c.value)+'">'+esc(c.label)+'</button>').join("")+'</div></label>';
           return '<label class="batch-field">'+esc(s.label)+(choices.length?select(key,b[key],choices.map(c=>[c.value,c.label]),"不修改"):'<input data-batch="'+esc(key)+'" type="'+(s.type==="number"?"number":"text")+'" value="'+esc(b[key]??"")+'" placeholder="不修改">')+'</label>';
         }).join("")+'</div>' +

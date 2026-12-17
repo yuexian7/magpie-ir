@@ -8,11 +8,11 @@ const root = await mkdtemp(join(tmpdir(), "ir-readonly-recovery-"));
 const configDir = join(root,"cfg"), pluginDir = join(root,"plugin");
 await mkdir(configDir); await mkdir(join(pluginDir,"page"),{recursive:true});
 const cfg = join(configDir,"providers.json"), snap = join(pluginDir,"page","data.js");
-const group = {id:"g",name:"Static",members:["p/bad","q/good","p/other"],placed:[],routing:"IR/s",affinity:"off"};
+const group = {id:"g",name:"Static",members:["p/bad","q/good","p/other"],placed:[],routing:"magpie-intelligent-routing/s",affinity:"off"};
 const document = {providers:[{id:"p",chat:"https://example.invalid/v1",models:["bad","other"]},{id:"q",chat:"https://example.invalid/v1",models:["good"]}],groups:[group]};
 const rows = [{providerId:"p",models:[{id:"bad"},{id:"other"}]},{providerId:"q",models:[{id:"good"}]}];
 const metric = (model,intelligence) => ({model,apiId:model,type:"paid",intelligence});
-const data = {rows,currentGroups:[structuredClone(group)],previewGroups:previewGroups([group],rows),routingData:{modelInfo:{"p|bad":metric("bad",99),"p|other":metric("other",30),"q|good":metric("good",50)},schemes:[{slug:"s",enabled:true,steps:[{billing:"any",account:"any",filter:"any",sort:"smartest"}]}]}};
+const data = {rows,currentGroups:[structuredClone(group)],previewGroups:previewGroups([group],rows),routingPrefix:"magpie-intelligent-routing",routingData:{modelInfo:{"p|bad":metric("bad",99),"p|other":metric("other",30),"q|good":metric("good",50)},schemes:[{slug:"s",enabled:true,steps:[{billing:"any",account:"any",filter:"any",sort:"smartest"}]}]}};
 const args = {configDir,pluginDir,askedModel:"group/g",provider:"p",model:"bad",requestId:"a".repeat(32),until:Date.now()+120000,visibleModels:["p/bad","p/other","q/good","group/g"],requestShape:{path:"/v1/chat/completions",basicChat:true,hasExplicitPin:false,hasRoutingOverrides:false,callerBinding:"b".repeat(64)}};
 async function files(doc = document, payload = data) {await writeFile(cfg,JSON.stringify(doc)); await writeFile(snap,"window.__IR_DATA__ = "+JSON.stringify(payload)+";\n");}
 async function run(patch = {}, doc = document, payload = data) {await files(doc,payload); return prepareRecovery({...args,...patch});}
@@ -25,6 +25,14 @@ assert.equal(result.applied,true,result.reason); assert.deepEqual(result.ordered
 assert.deepEqual(await prepareRecovery(args),result); checks+=2;
 assert.deepEqual([await readFile(cfg,"utf8"),await readFile(snap,"utf8")],before);
 assert.deepEqual(await readdir(configDir),["providers.json"]); assert.deepEqual(await readdir(pluginDir),["page"]);
+// 旧页面写过的 IR/<slug> 仍能恢复；当前真实前缀是包名。
+const legacyGroup={...group,routing:"IR/s"};
+const legacyDoc={...document,groups:[legacyGroup]},legacyData={...data,currentGroups:[legacyGroup],previewGroups:previewGroups([legacyGroup],rows)};
+assert.deepEqual((await run({},legacyDoc,legacyData)).ordered,result.ordered); checks++;
+// 文件夹安装时前缀是文件夹名；同一条路由键仍解析到同一个方案。
+const folderGroup={...group,routing:"IR/s"};
+const folderDoc={...document,groups:[folderGroup]},folderData={...data,routingPrefix:"IR",currentGroups:[folderGroup],previewGroups:previewGroups([folderGroup],rows)};
+assert.deepEqual((await run({},folderDoc,folderData)).ordered,result.ordered); checks++;
 for(const patch of [{askedModel:"p/bad"},{askedModel:"group/auto-g"},{requestId:""},{model:"missing"},{until:0},{until:Date.now()+700000},{visibleModels:[]},{visibleModels:["group/g","p/bad"]},{visibleModels:args.visibleModels.concat("p/bad")},{visibleModels:[{id:"p/bad"}]},{requestShape:null}]) await refuses(patch);
 for(const patch of [{path:"/v1/responses"},{path:"/v1/messages"},{basicChat:false},{hasExplicitPin:true},{hasRoutingOverrides:true},{callerBinding:""},{unknown:false}]) await refuses({requestShape:{...args.requestShape,...patch}});
 const changedGroup = patch => ({...document,groups:[{...group,...patch}]});
