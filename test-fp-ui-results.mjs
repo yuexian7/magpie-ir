@@ -52,4 +52,17 @@ ui.window.IRFingerprintPage.renderDialogue(box,{token:99,dialogue:[{round:1,samp
 ctx.state.data.modelLibraryEntries.push({id:'other/something-sol',name:'Other Sol'},{id:'other/something-astra',name:'Other Astra'});assert.equal(ctx.fpCandidateEntries(combined).length,2,'不得通过任意后缀纳入其他型号');
 ctx.state.data.rows=[{providerId:'p',account:'a',models:[{id:'alias',apiId:'api-a',realModel:entries[0]}]},{providerId:'p',account:'b',models:[{id:'alias',apiId:'api-b',realModel:entries[1]}]}];ctx.state.actualModels={};
 assert.equal(ctx.fpActualKey('p','b','alias'),'p||api-b');assert.equal(ctx.fpActualOf('p','b','alias').id,entries[1].id);
+const dialogueJob={token:101,modelId:'old-model',dialogue:[{round:1,sample:1,state:'done'}]};
+ctx.window=ui.window;ctx.document={getElementById:()=>box};
+const renderHeading=()=>vm.runInNewContext('{ const models = state.data.rows.find(r=>r.account===fpState.effectiveAccount).models; const job = dialogueJob; ' + block('    const selectedModel = models.find', '  function fpResultCard(').trimEnd().slice(0, -1) + ' }',ctx);
+ctx.dialogueJob=dialogueJob;ctx.fpState={providerId:'p',modelId:'alias',effectiveAccount:'b'};
+renderHeading();assert.equal(box.children[0].textContent,entries[1].name,'标题使用当前选择账号的实际模型，不是历史任务模型');
+ctx.fpState.effectiveAccount='a';renderHeading();assert.equal(box.children[0].textContent,entries[0].name,'切换账号同步标题');
+ctx.state.actualModels={'p||api-a':{id:'manual-id',name:'Manual Model'}};renderHeading();assert.equal(box.children[0].textContent,'Manual Model','手动设置优先于自动匹配');
+ctx.state.actualModels={'p||api-a':{id:'manual-id'}};renderHeading();assert.equal(box.children[0].textContent,'manual-id','实际模型没有名称时使用 ID');
+ctx.state.actualModels={};ctx.state.data.rows[0].models[0]={id:'alias',apiId:'api-a',name:'Provider Alias'};renderHeading();assert.equal(box.children[0].textContent,'Provider Alias','未设置时使用所选模型名称');
+ctx.state.data.rows[0].models[0].name='';renderHeading();assert.equal(box.children[0].textContent,'alias');
+ctx.fpState.providerId='other';ctx.state.data.rows=[{providerId:'other',account:'a',models:[{id:'new',realModel:entries[2]}]}];ctx.fpState.modelId='new';renderHeading();assert.equal(box.children[0].textContent,entries[2].name,'切换供应商和模型同步标题');
+ui.window.IRFingerprintPage.renderDialogue(box,dialogueJob);assert.equal(box.children[0].textContent,'测试对话','缺少模型时保留通用标题');
+ui.window.IRFingerprintPage.renderDialogue(box,{dialogue:[]},'Hidden');assert.equal(box.children.length,0,'无对话不显示标题');
 console.log('PASS fingerprint percentage, candidate choice, repeat confirmations, account-specific/automatic identity, precise membership, fail-closed modal and dialogue state');

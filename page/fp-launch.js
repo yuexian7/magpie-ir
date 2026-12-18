@@ -26,14 +26,14 @@
       const job = window.__IR_FP_PROGRESS__;
       return token > cancelledThrough && job?.token === token ? job : null;
     },
-    renderDialogue(box, job) {
+    renderDialogue(box, job, actualModelName) {
       if (!box) return;
       if (dialogueToken !== job?.token) { expanded.clear(); dialogueToken = job?.token; }
       box.replaceChildren();
       const rows = Array.isArray(job?.dialogue) ? job.dialogue.slice(0, 9) : [];
       if (!rows.length) return;
       const heading = document.createElement('h3');
-      heading.textContent = '独立聊天网页测试对话'; box.append(heading);
+      heading.textContent = actualModelName || '测试对话'; box.append(heading);
       for (const item of rows) {
         const row = document.createElement('details');
         const key = String(item.round) + ":" + String(item.sample);

@@ -3935,7 +3935,10 @@
       (openRecord ? fpResultCard(openRecord)
         : '<div class="empty-card"><span class="t">还没有测试结果</span><span class="d">选定模型后点「开始测试」，完成后这里会列出与参考数据最相似的前 10 个模型。测试前不会改动 magpie 的任何配置。</span></div>') +
       (records.length ? fpHistoryCard(records) : "");
-    window.IRFingerprintPage?.renderDialogue(document.getElementById("fpDialogue"), job);
+    const selectedModel = models.find((m) => m.id === fpState.modelId);
+    const actualModel = fpActualOf(fpState.providerId, fpState.effectiveAccount, fpState.modelId);
+    const dialogueModelName = actualModel?.name || actualModel?.id || selectedModel?.name || selectedModel?.id;
+    window.IRFingerprintPage?.renderDialogue(document.getElementById("fpDialogue"), job, dialogueModelName);
   }
   function fpResultCard(record) {
     const results = Array.isArray(record.results) ? record.results : [];

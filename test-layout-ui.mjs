@@ -131,7 +131,7 @@ console.log("bridge visible-only jobs polling, expiry and lifecycle ok");
 assert.ok(html.indexOf('src="fp-launch.js"') > 0 && html.indexOf('src="fp-launch.js"') < html.indexOf('src="app.js"'), "fp-launch.js 必须在 app.js 之前");
 assert.ok(app.includes("window.IRFingerprintPage.launch({") && app.includes("setOptions: async (request)"), "确认后通过官方options发起测试");
 assert.ok(app.includes("window.IRFingerprintPage.progress(fpToken") && app.includes('inject(src, "ir-fp-progress")'), "轮询同token静态进度");
-assert.ok(app.includes('id="fpDialogue"') && app.includes('renderDialogue(document.getElementById("fpDialogue"), job)'), "内嵌题答容器委托安全渲染");
+assert.ok(app.includes('id="fpDialogue"') && app.includes('renderDialogue(document.getElementById("fpDialogue"), job, dialogueModelName)'), "内嵌题答容器委托安全渲染并传递当前实际模型");
 assert.ok(app.includes("window.IRFingerprintPage?.cancel();") && app.includes("irFingerprintCancel:"), "取消保留官方options意图");
 assert.equal(app.includes('inject(src, "ir-fp-service")'), false, "不再导航到独立页面服务");
 

@@ -55,6 +55,7 @@ const renderDependencies = {
   fpAccounts: () => [{ account: 'a', label: 'a' }], fpProviders: () => [{ id: 'p', name: 'P' }],
   fpBankLabel: () => '', fpBankCount: () => '', esc: s => String(s).replace(/</g, '&lt;'),
   fmtTime: () => '', fpResultCard: () => '', fpHistoryCard: () => '',
+  fpActualOf: () => null,
 };
 const render = new Function(...Object.keys(renderDependencies),
   section('  function fpQueueCounts(', '  async function fpStart(') +
