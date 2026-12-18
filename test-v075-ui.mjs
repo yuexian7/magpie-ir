@@ -104,7 +104,7 @@ assert.equal(/location[.]assign|fetch[(]|WebSocket/.test(transport), false, "静
 assert.ok(host.includes("PROVIDERS_POLL_MS"));
 assert.ok(host.includes("providerWatch"));
 assert.ok(host.includes("providerSigOf(cfg)"));
-assert.ok(host.includes("p.off === true || p.hidden === true"));
+assert.ok(host.includes("isProviderEnabled(p, providersJson, pluginProviders)"));
 assert.ok(host.includes("if (p.noModels === true) continue;"));
 assert.ok(endurance.includes("if (pj.noModels === true) continue;"));
 assert.ok(app.includes("这里只计算已启用供应商的已启用 LLM 模型"));

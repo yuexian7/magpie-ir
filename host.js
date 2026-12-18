@@ -46,7 +46,7 @@ import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
-import { providerCatalog, liveModelRows, normalizeModelRefs } from "./lib/model-refs.mjs";
+import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 
@@ -79,7 +79,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.12.8";
+const VERSION = "0.12.9";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -473,7 +473,7 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
   const index = createModelIndex(modelLibrary);
   const added = [];
   for (const p of providersJson?.providers || []) {
-    if (p.off === true || p.hidden === true) continue;
+    if (!isProviderEnabled(p, providersJson, pluginProviders)) continue;
     // 纯用量供应商（noModels）没有任何可路由模型；不必为它合成元数据，
     // 更不能让它进入路由池或任何列表。
     if (p.noModels === true) continue;
@@ -734,7 +734,7 @@ async function quotaSigOf(cfg) {
 }
 
 // 供应商目录指纹：providers.json 管启用供应商/模型，plugin-providers.json
-// 管账户与模型元数据；两者任一变化都必须让 boot 重算，不能等 15 分钟。
+// 管账户与模型元数据，plugins.json 管插件启用注册；任一变化都必须重算。
 async function providerSigOf(cfg) {
   if (!cfg) return "";
   const parts = [];
@@ -743,6 +743,12 @@ async function providerSigOf(cfg) {
       const s = await stat(join(cfg, name));
       parts.push(name + ":" + s.size + ":" + Math.round(s.mtimeMs));
     } catch { parts.push(name + ":-"); }
+  }
+  // Refresh tokens/options do not change provider identity, only enabled specs do.
+  const plugins = await readJSONFile(join(cfg, "plugins.json"));
+  if (Array.isArray(plugins?.plugins)) {
+    const on = [...new Set(plugins.plugins.filter(p => p.off !== true).map(p => p.spec))].sort();
+    parts.push("plugins:" + createHash("sha1").update(JSON.stringify(on)).digest("hex"));
   }
   return parts.join("|");
 }
@@ -874,7 +880,7 @@ async function refresh(options, reason, readOpts = {}) {
 
   const settings = (await readJSONFile(join(cfg, "settings.json"))) || {};
   const providersJson = (await readJSONFile(join(cfg, "providers.json"))) || { providers: [], groups: [] };
-  const pluginProviders = (await readJSONFile(join(cfg, "plugin-providers.json"))) || [];
+  const pluginProviders = registeredProviderCatalog((await readJSONFile(join(cfg, "plugin-providers.json"))) || [], await readJSONFile(join(cfg, "plugins.json")));
   const quota = (await readJSONFile(join(cfg, "quotas.json"))) || {};
   const quotaHistory = (await readJSONFile(join(cfg, "quota-history.json"))) || {};
   const creditsDaily = (await readJSONFile(join(cfg, "credits-daily.json"))) || {};
@@ -1210,9 +1216,11 @@ async function refresh(options, reason, readOpts = {}) {
 
   // 记下读取前看到的目录/额度指纹：下次 boot 只要它们没变就继续跳过。
   try {
-    st.quotaSig = quotaSig;
-    st.providerSig = providerSig;
-    await mutateState((s) => { s.quotaSig = quotaSig; s.providerSig = providerSig; });
+    if (routingSaved) {
+      st.quotaSig = quotaSig;
+      st.providerSig = providerSig;
+      await mutateState((s) => { s.quotaSig = quotaSig; s.providerSig = providerSig; });
+    }
   } catch {}
 
   log.info("refresh", {
@@ -2342,27 +2350,17 @@ export default function IntelligentRoutingPlugin(input, options) {
 
   // 供应商目录新鲜度：providers.json 是「已启用供应商 + 已启用模型」的唯一
   // 来源。以前只在配置/quota 变化时重读，用户在 magpie 里停用供应商或模型后，
-  // 页面还会继续显示旧行（以及它的额度与续航）。这里每 8 秒只 stat 两个文件，
-  // 内容真的变了才重算；没有变化时零解析、零写入。
-  let lastProviderSig = null;
+  // 页面还会继续显示旧行（以及它的额度与续航）��每 8 秒检查目录和插件启用名单，
+  // 注册开关或目录真的变了才重算；没有变化时不写入。
   const providerWatch = setInterval(async () => {
     if (disposed || busy) return;
     try {
       const sig = await providerSigOf(cfg);
       if (!sig) return;
-      // 首拍也要和持久化签名比较：宿主重启期间供应商被停用时，不能只把
-      // 当前签名记下来然后永远不刷新。
-      if (lastProviderSig == null) {
-        lastProviderSig = sig;
-        const st = await loadState();
-        if (st.providerSig && st.providerSig !== sig) {
-          log.info("providers changed while booting", { sig });
-          await run("config", { forceSave: true });
-        }
-        return;
-      }
-      if (sig === lastProviderSig) return;
-      lastProviderSig = sig;
+      // Only a successfully committed refresh owns the signature. Failed
+      // collection/writes must retry on the next tick, including the first one.
+      const st = await loadState();
+      if (sig === st.providerSig) return;
       log.info("providers changed", { sig });
       await run("config", { forceSave: true });
     } catch (err) { log.warn("provider watch failed", { msg: err?.message }); }

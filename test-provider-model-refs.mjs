@@ -10,6 +10,8 @@ import { collect } from "./lib/endurance.mjs";
 const config={providers:[{id:"qoder-cn-plugin",models:["internal"]},{id:"qoder-cn",off:true,noModels:true,models:["internal"]},{id:"hidden",hidden:true,models:["x"]}],groups:[]};
 const catalog=[{id:"qoder-cn",name:"Qoder CN",accounts:[{accountId:"account"}],models:[{id:"internal",apiId:"transport/path",name:"Original",rate:1}]}];
 assert.equal(providerCatalog(config.providers[0],catalog).name,"Qoder CN");
+assert.deepEqual(liveModelRows(config,catalog),[],"modern catalog must not resurrect an unregistered legacy ID");
+catalog.push({...catalog[0],id:"qoder-cn-plugin"}); // independently registered legacy plugin
 const rows=liveModelRows(config,catalog);
 assert.deepEqual(rows,[{providerId:"qoder-cn-plugin",models:[{id:"internal",apiId:"transport/path"}]}]);
 assert.equal(modelRef(rows[0],rows[0].models[0]),"qoder-cn-plugin/internal");
