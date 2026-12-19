@@ -181,6 +181,20 @@
   const RESERVED_KEYS = ["Smart", "smart", "endurance"];
   const COLS4 = ["billing", "account", "filter", "sort"];
   const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
+  const ABILITY_SOURCE_LABELS = { abilityIndex: "总能力指数", intelligenceScore: "智力综合", productivityScore: "应用综合", coding: "编程", reasoning: "推理", agentic: "智能体能力", knowledge: "知识", safety: "安全", multimodal: "多模态", software: "代码工程", visual: "视觉", agentWorkflow: "智能体工作流", dataAnalysis: "数据分析", deepResearch: "深度研究", contentCreation: "内容创作" };
+  function schemeAbilitySource(s) {
+    return typeof s?.abilitySource === "string" && Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, s.abilitySource) ? s.abilitySource : "abilityIndex";
+  }
+  function schemeAbilityValue(info, source) {
+    const value = source === "abilityIndex" ? info?.intelligence : info?.abilityScores?.[source];
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+  function abilitySourceControl(s) {
+    const selected = schemeAbilitySource(s);
+    return '<label class="scheme-ability"><span>能力比较来源</span><select data-act="ability-source" aria-label="能力比较来源">' +
+      Object.entries(ABILITY_SOURCE_LABELS).map(([key, name]) => '<option value="' + key + '"' + (key === selected ? ' selected' : '') + '>' + esc(name) + '</option>').join('') +
+      '</select></label>';
+  }
   const BUILTIN_STEPS = [
     ["free", "any", "any", "smartest"],
     ["freePlan", "any", "expiring24h", "soonest"],
@@ -266,6 +280,7 @@
         name: builtin ? "Smart" : String((s && s.name) || "new" + (i + 1)).trim().slice(0, 40) || "new" + (i + 1),
         builtin,
         enabled: !(s && s.enabled === false),
+        abilitySource: schemeAbilitySource(s),
         slug,
         steps: steps.length ? steps : (builtin ? BUILTIN_STEPS.map((x) => ({ ...x })) : [{ ...COL_DEFAULTS }]),
       };
@@ -1351,6 +1366,10 @@
       const automatic=entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]))||null;
       const entry=(manual?.id?entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id):null)||automatic;
       m.actual=manual||null;m.realModel=entry;m.libraryId=entry?.id||null;
+      // 所有维度取实际匹配条目；手动评分仅覆盖总能力，不覆写维度。
+      m.abilityScores={abilityIndex:finite(entry?.abilityIndex)?entry.abilityIndex:null,intelligenceScore:finite(entry?.intelligenceScore)?entry.intelligenceScore:null,productivityScore:finite(entry?.productivityScore)?entry.productivityScore:null};
+      for(const key of ["coding","reasoning","agentic","knowledge","safety","multimodal"]){const v=entry?.dimensions?.intellect?.[key];m.abilityScores[key]=finite(v)?v:null;}
+      for(const key of ["software","visual","agentWorkflow","dataAnalysis","deepResearch","contentCreation"]){const v=entry?.dimensions?.production?.[key];m.abilityScores[key]=finite(v)?v:null;}
       // Mirror modelMetrics: automatic matching keeps provider cost priority; manual comparison uses library prices.
       const providerCost=manual?.id?null:m.cost;
       const providerRead=finite(providerCost?.cache?.read)&&providerCost.cache.read>0?providerCost.cache.read:null;
@@ -2443,6 +2462,7 @@
           '<button class="disclosure" type="button" data-act="collapse" aria-expanded="' + open + '"><svg class="caret" viewBox="0 0 16 16"><path d="m6 3.5 5 4.5-5 4.5"/></svg></button>' +
           (s.builtin ? '<span class="scheme-name">' + esc(s.name) + ' <span class="builtin-label">内置</span></span>' : '<input class="nm" data-act="rename" value="' + esc(s.name) + '" maxlength="40" aria-label="方案名称">') +
           (unsaved ? '<span class="unsaved">未保存</span>' : "") +
+          abilitySourceControl(s) +
           '<span class="spacer"></span>' +
           (s.builtin ? "" : '<button class="switch' + (s.enabled !== false ? " on" : "") + '" type="button" data-act="toggle" title="启用方案" aria-label="启用方案"></button>') +
           '<button class="btn" type="button" data-act="preview" title="看清楚这个方案在 magpie 现有路由组里会怎么排">预览路由顺序</button>' +
@@ -2583,6 +2603,10 @@
   // 纯函数：group 由调用方附上 routingData / rows / overrides / nowMs / ruleColumns。
   // 不读写 DOM，不调用宿主，也不修改任何输入。
   function computeGroupPreview(group, scheme) {
+    // 每次预览独立取来源，不改共享 intelligence，不影响额度页或其它方案。
+    const sources = ["abilityIndex","intelligenceScore","productivityScore","coding","reasoning","agentic","knowledge","safety","multimodal","software","visual","agentWorkflow","dataAnalysis","deepResearch","contentCreation"];
+    const abilitySource = sources.includes(scheme?.abilitySource) ? scheme.abilitySource : "abilityIndex";
+    const abilityOf = (info) => { const v = abilitySource === "abilityIndex" ? info?.intelligence : info?.abilityScores?.[abilitySource]; return finite(v) ? v : null; };
     const routingData = group.routingData || {};
     const classification = group.classification || routingData.classification;
     const rows = Array.isArray(group.rows) ? group.rows : [];
@@ -2667,6 +2691,7 @@
           inputPrice: model.inputPrice ?? info.inputPrice,
           outputPrice: model.outputPrice ?? info.outputPrice,
           intelligence: model.intelligence,
+          abilityScores: model.abilityScores ?? info.abilityScores,
           ttft: model.ttft ?? info.ttft,
           tps: model.tps ?? info.tps,
           releasedAt: model.releasedAt ?? info.releasedAt,
@@ -2706,7 +2731,7 @@
       return window.IRClassification.priceTier(info, classification);
     };
     const abilityTierOf = (info) => {
-      return window.IRClassification.abilityTier(info, classification);
+      return window.IRClassification.abilityTier({ intelligence: abilityOf(info) }, classification);
     };
     const MODEL_FILTER_TIER = {
       Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
@@ -2733,7 +2758,7 @@
       if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
       if (rule === "pricey") return finite(info.price) ? -info.price : info.type === "free" ? 0 : null;
       if (rule === "cheap") return info.type === "free" ? 0 : finite(info.price) ? info.price : null;
-      if (rule === "smartest") return finite(info.intelligence) ? -info.intelligence : null;
+      if (rule === "smartest") { const ability = abilityOf(info); return ability != null ? -ability : null; }
       if (rule === "speed") return finite(info.ttft) && info.ttft > 0 ? info.ttft : null;
       if (rule === "durable") return finite(info.perUnit) && info.perUnit > 0 ? -info.perUnit : null;
       return null;
@@ -2971,7 +2996,7 @@
     }
     const deferred = new Set(preview.deferred || []);
     const mkRow = (idx, k, final, origin) => {
-      const model = preview.models[idx], ability = model.info?.intelligence ?? model.model?.intelligence;
+      const model = preview.models[idx], ability = schemeAbilityValue(model.info, schemeAbilitySource(s));
       const position = final ? preview.order.indexOf(idx) + 1 : k + 1;
       const from = preview.steps[position - 1];
       const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
@@ -2979,7 +3004,7 @@
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
         '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(+ability.toFixed(1)) : '<span class="dim">—</span>') + '</td></tr>';
     };
-    const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>模型能力</th></tr>';
+    const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>' + esc(ABILITY_SOURCE_LABELS[schemeAbilitySource(s)]) + '</th></tr>';
     const tableFor = (indices, final = false, origin = false) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k, final, origin)).join('') + '</tbody></table>';
     const stageNames = [['billing', '1 · 计费方式'], ['account', '2 · 账户/模型'], ['filter', '3 · 适用额度'], ['sort', '4 · 最终排序']];
     const ruleSections = (preview.rules || []).map((rule) => {
@@ -3084,6 +3109,16 @@
     }
     save.disabled = errors.length > 0;
   });
+  function changeSchemeAbilitySource(e) {
+    const input = e.target.closest('select[data-act="ability-source"]');
+    if (!input) return;
+    const card = input.closest('[data-card]'), s = card && schemeOf(card.dataset.card);
+    if (!s) return;
+    s.abilitySource = schemeAbilitySource({ abilitySource: input.value });
+    markScheme(s); renderRules();
+    if (previewState.scheme?.id === s.id) { previewState.scheme = s; renderRoutePreviewBody(); }
+  }
+  $("#cards").addEventListener("change", changeSchemeAbilitySource);
   let dragScheme = "", dragIndex = -1;
   $("#cards").addEventListener("dragstart", (e) => {
     const step = e.target.closest("[data-step]"), card = e.target.closest("[data-card]");
@@ -3101,7 +3136,7 @@
   $("#cards").addEventListener("dragend", () => { dragIndex = -1; dragScheme = ""; renderRules(); });
   $("#addScheme").addEventListener("click", () => {
     const name = nextSchemeName();
-    const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, slug: name, steps: [newStep()] };
+    const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, abilitySource: "abilityIndex", slug: name, steps: [newStep()] };
     state.schemes.push(s); state.unsavedSchemes.add(s.id); state.openSchemes.add(s.id); touchConfig(); renderRules();
     toast("已新建方案「" + s.name + "」");
   });

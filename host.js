@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
 import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/schemes.mjs";
 import { normalizeClassification } from "./lib/classification.mjs";
+import { ABILITY_SOURCES } from "./lib/ability-sources.mjs";
 import { enrichClassificationRows } from "./lib/classification-models.mjs";
 import { dueForProbe, probeOnce } from "./lib/probe.mjs";
 import { makeLogger, readOps } from "./lib/log.mjs";
@@ -79,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -273,7 +274,7 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 内置方案以前叫 endurance；magpie 里已保存的路由组还写着它，
     // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
     aliases: aliases || [],
-    schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, steps: s.steps })),
+    schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, abilitySource: s.abilitySource, steps: s.steps })),
     // 压缩接管：目标路由组、原路由组的 compact 规则（这些组优先），
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
@@ -538,6 +539,7 @@ function seatInfo(m) {
     inputPrice: m.inputPrice,
     outputPrice: m.outputPrice,
     intelligence: m.intelligence,
+    abilityScores: m.abilityScores,
     releasedAt: m.releasedAt ?? null,
     account: m.account,
     model: m.id || m.apiId,
@@ -1106,6 +1108,7 @@ async function refresh(options, reason, readOpts = {}) {
     sub: SUB,
     typeNames: TYPE_NAMES,
     ruleColumns: RULE_COLUMNS,
+    abilitySources: ABILITY_SOURCES,
     typeOverrides,
     scopes,
     quotaPicks,

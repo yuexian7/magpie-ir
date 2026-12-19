@@ -61,7 +61,7 @@ const exited = (child, ms = 15000) => new Promise((resolve, reject) => {
 try {
   await mkdir(join(root, "lib"), {recursive: true});
   await mkdir(join(root, "page"), {recursive: true});
-  for (const name of ["model-library.mjs", "library-job.mjs", "library-worker.mjs"]) await copyFile(join("lib", name), join(root, "lib", name));
+  for (const name of ["model-library.mjs", "ability-sources.mjs", "library-job.mjs", "library-worker.mjs"]) await copyFile(join("lib", name), join(root, "lib", name));
   const cache = join(root, ".ir-model-library.json");
   const oldText = JSON.stringify({v: 1, updatedAt: "2026-12-13T16:07:48.517Z", dataDate: "2026-12-13", fetchedAt: 1000, count: 1, models: [{id: "old-model", name: "Old", prices: {usd: {}, cny: {}}, dimensions: {intellect: {}, production: {}}}]});
   await writeFile(cache, oldText, "utf8");

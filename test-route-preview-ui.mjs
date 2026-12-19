@@ -13,7 +13,8 @@ const labelSource = app.slice(app.indexOf("  function previewModelLabel("), app.
 const label = new Function(labelSource + ";return previewModelLabel;")();
 assert.equal(label({ model: {name:"供应商原名称", realModel:{name:"真实匹配名"}, actual:{name:"人工匹配名"}}, entryModel:"original-id" }).name, "供应商原名称");
 assert.equal(label({ model: {id:"internal", apiId:"upstream"}, entryModel:"entry" }).name, "upstream");
-const renderSource = app.slice(app.indexOf("  function renderRoutePreviewBody("), app.indexOf("  function openRoutePreview("));
+const abilitySource = app.slice(app.indexOf("  const ABILITY_SOURCE_LABELS ="), app.indexOf("  const BUILTIN_STEPS ="));
+const renderSource = abilitySource + app.slice(app.indexOf("  function renderRoutePreviewBody("), app.indexOf("  function openRoutePreview("));
 const now = Date.now(), H = 3600000;
 const step = (billing="any", account="any", filter="any", sort="order") => ({billing, account, filter, sort});
 function fixture(infos, steps, avoid={}, resting=[]) {

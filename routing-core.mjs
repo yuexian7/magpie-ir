@@ -1,6 +1,7 @@
 // magpie 中间件策略核心。moejs 只支持保守 ES6：不使用展开、可选链、Map/Set。
 // DATA 由 host.js 生成；本文件不做 IO，单次决策只遍历当前候选模型。
 import { priceTier as classifyPrice, abilityTier as classifyAbility } from "./lib/classification.mjs";
+import { abilityValue, normalizeAbilitySource } from "./lib/ability-sources.mjs";
 var HOUR = 3600000;
 var DAY = 86400000;
 
@@ -141,7 +142,7 @@ export function make(DATA) {
     var span = rule === "expiring24h" ? DAY : rule === "expiring3d" ? 3 * DAY : rule === "expiring7d" ? 7 * DAY : 0;
     return span > 0 && info.expireAt - Date.now() <= span;
   }
-  function metric(rule, seat, x) {
+  function metric(rule, seat, x, abilitySource) {
     if (!x) return null;
     if (rule === "soonest") return hasExpiry(x) ? x.expireAt : null;
     if (rule === "expiringEnduranceMost") return hasExpiry(x) && finite(x.expireTokens) && x.expireTokens > 0 ? -x.expireTokens : null;
@@ -156,7 +157,10 @@ export function make(DATA) {
     if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
     if (rule === "pricey") return finite(x.price) ? -x.price : x.type === "free" ? 0 : null;
     if (rule === "cheap") return x.type === "free" ? 0 : finite(x.price) ? x.price : null;
-    if (rule === "smartest") return finite(x.intelligence) ? -x.intelligence : null;
+    if (rule === "smartest") {
+      var ability = abilityValue(x, abilitySource);
+      return ability == null ? null : -ability;
+    }
     if (rule === "speed") return finite(x.ttft) && x.ttft > 0 ? x.ttft : null;
     if (rule === "durable") return finite(x.perUnit) && x.perUnit > 0 ? -x.perUnit : null;
     return null;
@@ -173,18 +177,19 @@ export function make(DATA) {
   function priceTier(x) {
     return classifyPrice(x, DATA && DATA.classification);
   }
-  function abilityTier(x) {
-    return classifyAbility(x, DATA && DATA.classification);
+  function abilityTier(x, abilitySource) {
+    // 只投影本次方案的能力值，不改共享模型的 intelligence。
+    return classifyAbility({ intelligence: abilityValue(x, abilitySource) }, DATA && DATA.classification);
   }
   var MODEL_FILTER_TIER = {
     Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
     Strong: ["ability", "strong"], MidAbility: ["ability", "mid"], Weak: ["ability", "weak"],
   };
-  function modelFilterPass(rule, x) {
+  function modelFilterPass(rule, x, abilitySource) {
     var m = /^(keep|drop)([A-Za-z]+)$/.exec(String(rule || ""));
     if (!m || !has(MODEL_FILTER_TIER, m[2])) return true;
     var spec = MODEL_FILTER_TIER[m[2]];
-    var tier = spec[0] === "price" ? priceTier(x) : abilityTier(x);
+    var tier = spec[0] === "price" ? priceTier(x) : abilityTier(x, abilitySource);
     // 价格/能力缺数据时不能靠“不属于这一档”漏进“去掉某档”的规则；
     // 只有各账户代表筛选有明确的倍率/发布日期兜底。
     if (tier == null) return false;
@@ -224,12 +229,12 @@ export function make(DATA) {
     }
     return candidates.length ? stablePick(candidates, seats, infos, account) : stablePick(indices, seats, infos, account);
   }
-  function accountFilter(rule, cand, seats, infos) {
+  function accountFilter(rule, cand, seats, infos, abilitySource) {
     if (rule === "any") return cand;
     // 新词汇：按模型筛选，直接保留/剔除候选。
     if (!/^account/.test(rule)) {
       var kept = [], i2;
-      for (i2 = 0; i2 < cand.length; i2++) if (modelFilterPass(rule, infos[cand[i2]])) kept.push(cand[i2]);
+      for (i2 = 0; i2 < cand.length; i2++) if (modelFilterPass(rule, infos[cand[i2]], abilitySource)) kept.push(cand[i2]);
       return kept;
     }
     // account* 三个键按账户去重：每个账户只保留一个代表——accountPriciest 取
@@ -240,10 +245,10 @@ export function make(DATA) {
     var sort = rule === "accountSmartest" ? "smartest" : rule === "accountPriciest" ? "pricey" : "cheap";
     for (i = 0; i < cand.length; i++) {
       idx = cand[i]; x = infos[idx]; key = accountOf(seats[idx], x);
-      if (!has(byAccount, key)) { byAccount[key] = { idx: idx, value: metric(sort, seats[idx], x), members: [idx] }; order.push(key); continue; }
+      if (!has(byAccount, key)) { byAccount[key] = { idx: idx, value: metric(sort, seats[idx], x, abilitySource), members: [idx] }; order.push(key); continue; }
       var cur = byAccount[key];
       cur.members.push(idx);
-      v = metric(sort, seats[idx], x);
+      v = metric(sort, seats[idx], x, abilitySource);
       // 有可靠指标的优先；指标相同保留路由组原顺序。
       if (v != null && (cur.value == null || v < cur.value)) { cur.idx = idx; cur.value = v; }
     }
@@ -256,12 +261,12 @@ export function make(DATA) {
   }
   // 预览规则需要展示全部候选：已知指标升序，缺指标的原候选顺序垫底。
   // 不在这里淘汰缺指标模型；它们仍会进入规则候选和最终完整排列。
-  function sortedCandidates(rule, cand, seats, infos) {
+  function sortedCandidates(rule, cand, seats, infos, abilitySource) {
     if (rule === "order" || rule === "random") return cand.slice();
     var tieMetrics = rule === "pricey" || rule === "cheap" || rule === "smartest" || rule === "speed" || rule === "durable";
     var known = [], missing = [], i, idx, v;
     for (i = 0; i < cand.length; i++) {
-      idx = cand[i]; v = metric(rule, seats[idx], infos[idx]);
+      idx = cand[i]; v = metric(rule, seats[idx], infos[idx], abilitySource);
       if (v == null || !isFinite(v)) missing.push(idx);
       else known.push({ idx: idx, value: v, pos: i });
     }
@@ -291,6 +296,7 @@ export function make(DATA) {
   // 排进这条优先级，指标相同保持路由组原顺序，缺指标的按原顺序垫底。
   // 仍未被任何规则选中的模型才进入后面的优先级，最后统一兜底。
   function order(scheme, pool, seats, why, preview, ruleReports, stageReports) {
+    var abilitySource = normalizeAbilitySource(scheme && scheme.abilitySource);
     var n = seats.length, all = [], infos = [], used = [], unknown = [], out = [], i, j;
     for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i])); used.push(false); }
     if (!n) return [];
@@ -304,16 +310,16 @@ export function make(DATA) {
         if (!used[i]) input.push(i);
         if (matchBilling(billing, infos[i])) { billed.push(i); if (!used[i]) available.push(i); }
       }
-      var represented = accountFilter(account, available, seats, infos);
+      var represented = accountFilter(account, available, seats, infos, abilitySource);
       for (i = 0; i < represented.length; i++) if (matchFilter(filter, infos[represented[i]])) cand.push(represented[i]);
       var allShown = [];
       if (preview) {
-        matching = accountFilter(account, billed, seats, infos);
+        matching = accountFilter(account, billed, seats, infos, abilitySource);
         var applicable = [];
         for (i = 0; i < matching.length; i++) if (matchFilter(filter, infos[matching[i]])) applicable.push(matching[i]);
-        allShown = sortedCandidates(sort, applicable, seats, infos);
+        allShown = sortedCandidates(sort, applicable, seats, infos, abilitySource);
       }
-      var shown = sortedCandidates(sort, cand, seats, infos);
+      var shown = sortedCandidates(sort, cand, seats, infos, abilitySource);
       // 随机只在真实运行时打乱；预览保持稳定，便于和规则逐条对照。
       // 交换下标用独立变量 r，不能复用外层规则序号 j，否则会打乱后续规则。
       if (sort === "random" && !preview) {
