@@ -5,7 +5,7 @@ import {isIRGroupId} from "./lib/group-policy.mjs";
 import {renameIRGroup} from "./lib/group-id.mjs";
 const host=readFileSync("host.js","utf8"),MARK="IR 插件：上下文压缩模型（自动维护）";
 const ctx={COMPRESS_MARK:MARK,ROUTING_PREFIX:"plugin",isIRGroupId};vm.runInNewContext(host.slice(host.indexOf("function applyCompressGroup("),host.indexOf("async function manageCompressRule("))+";this.apply=applyCompressGroup",ctx);
-const groups=[];const result=ctx.apply(groups,"",null,true,["p/m"]);assert.equal(result.gid,"IR-compress");assert.equal(groups[0].context,272000);
+const groups=[];const result=ctx.apply(groups,"",null,true,["p/m"]);assert.equal(result.gid,"IR-compress");assert.equal(groups[0].context,0);assert.equal(groups[0].affinity,"off");assert.deepEqual(Array.from(groups[0].levels),["low"]);
 const old={groups:[{id:"ir-compress",note:MARK,members:["p/m"]},{id:"IR-group",members:["magpie/group/ir-compress"]}],groupOrder:["ir-compress","IR-group"]};
 const migrated=renameIRGroup(old,"ir-compress","IR-compress",true);assert.equal(migrated.groups[0].id,"IR-compress");assert.equal(migrated.groups[1].members[0],"magpie/group/IR-compress");assert.equal(migrated.groupOrder[0],"IR-compress");
 assert.throws(()=>renameIRGroup({groups:[{id:"ir-compress",note:MARK},{id:"foreign",members:["group/ir-compress"]}]},"ir-compress","IR-compress",true),/非 IR/);

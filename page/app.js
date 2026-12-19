@@ -3232,7 +3232,7 @@
   const isIRGroupId=id=>typeof id==="string"&&id.startsWith("IR-");
   // 压缩组由「压缩模型设置」维护，不在路由组页出现，避免两条写入口互相覆盖。
   const COMPRESS_NOTE="IR 插件：上下文压缩模型（自动维护）";
-  const isManagedGroup=g=>isIRGroupId(g?.id)&&g?.hidden!==true;
+  const isManagedGroup=g=>isIRGroupId(g?.id)&&g?.hidden!==true&&g?.note!=="IR 插件：上下文压缩模型（自动维护）";
   function groupBaseSelection(g) {
     const saved=state.data?.groupModelSelections||{},id=String(g.id);
     if(Object.prototype.hasOwnProperty.call(saved,id))return saved[id]||[];
@@ -3359,7 +3359,7 @@
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
     const rememberFilters=()=>{groupFilterDrafts.set(id,{...savedFilters,filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});updateGroupSave(id);};
     const syncSelectAll=()=>{const visible=visibleEntries(),count=visible.filter(m=>picked.has(m.id)).length;allCheck.disabled=visible.length===0;allCheck.checked=visible.length>0&&count===visible.length;allCheck.indeterminate=count>0&&count<visible.length;};
-    const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
+    const draw=(keepViewport=false)=>{const scrollTop=list.scrollTop||0,menuTop=menu.style?.top,menuLeft=menu.style?.left;list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
       // 渲染、计数与批量选择共用过滤结果；隐藏选择保留但不参与当前操作。
       for(const g of groupProviderBuckets(entries)){
         const section=document.createElement("section"),heading=document.createElement("div"),check=document.createElement("input"),toggle=document.createElement("button"),autoLabel=document.createElement("label"),auto=document.createElement("input");
@@ -3367,12 +3367,13 @@
         const providerModels=g.models,count=providerModels.filter(m=>picked.has(m.id)).length;
         check.type="checkbox";check.checked=count===providerModels.length&&count>0;check.indeterminate=count>0&&count<providerModels.length;check.setAttribute("aria-label","全选或取消 "+g.name+" 的所有模型");
         check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModelsOf(g.id));remember();draw();});
-        toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw();});
+        toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw(true);});
         auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModelsOf(g.id));remember();draw();});
         autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
         if(expanded.has(g.id)||q)for(const m of g.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);section.append(row);}
         list.append(section);
       }if(!list.children.length)list.textContent=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";syncSelectAll();positionMenu(anchor,menu);
+      if(keepViewport){list.scrollTop=scrollTop;if(menu.style&&menuTop!=null){menu.style.top=menuTop;menu.style.left=menuLeft;}}
     };
     filterCheck.addEventListener("change",()=>{if(filterCheck.checked)monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
     monthsInput.addEventListener("input",()=>{rememberFilters();draw();});

@@ -30,7 +30,7 @@ function fixture(state = {}, groups = []) {
   };
   return box;
 }
-const group = effort => ({ id: "IR-compress", name: "IR 压缩模型", note: MARK, hidden: false, disabled: false, context: 272000, members: ["p/m"], placed: ["p/m"], match: [], routing: "plugin/IRCompact", affinity: "turn", rules: [], ...(effort === undefined ? {} : { effort }) });
+const group = effort => ({ id: "IR-compress", name: "IR 压缩模型", note: MARK, hidden: false, disabled: false, context: 0, members: ["p/m"], placed: ["p/m"], match: [], routing: "plugin/IRCompact", affinity: "off", rules: [], effort: "", ...(effort === undefined ? {} : { levels: [effort] }) });
 const state = effort => ({ compressOn: true, compressGroup: "IR-compress", compressModels: ["p/m"], ...(effort === undefined ? {} : { compressEffort: effort }) });
 
 const legacy = fixture(state(), [group()]);
@@ -38,7 +38,7 @@ assert.equal(legacy.saved().effort, "low", "old state reads low");
 assert.equal(legacy.saved().group, false, "old group without native effort requires save");
 await legacy.save(1);
 assert.equal(legacy.state.compressEffort, "low");
-assert.equal(JSON.parse(legacy.text).groups[0].effort, "low");
+assert.equal(JSON.parse(legacy.text).groups[0].levels[0], "low");
 assert.equal(legacy.saved().group, true);
 assert.equal(legacy.runs, 1);
 
@@ -49,9 +49,14 @@ for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max"
   assert.deepEqual(Array.from(box.job.models), ["p/m"], "receipt reports actual saved models");
   assert.equal(box.job.effort, effort);
   assert.equal(box.state.compressEffort, effort);
-  assert.equal(JSON.parse(box.text).groups[0].effort, effort, "native field stores selected level");
+  assert.equal(JSON.parse(box.text).groups[0].levels[0], effort, "native custom levels stores selected level");
   assert.equal(box.saved().effort, effort);
   assert.equal(box.saved().group, true);
+  const native = JSON.parse(box.text).groups[0];
+  assert.equal(native.context, 0);
+  assert.equal(native.affinity, "off");
+  assert.equal(native.effort, "");
+  assert.deepEqual(native.levels, [effort]);
 }
 const drift = fixture(state("low"), [group("high")]);
 assert.equal(drift.saved().group, false, "group drift is detected");
@@ -99,5 +104,11 @@ assert.equal(disabled.state.compressEffort, "medium", "disabled setting retains 
 assert.equal(JSON.parse(disabled.text).groups.length, 0);
 assert.equal(disabled.saved().effort, "medium");
 const corrupt = fixture(state("bogus"));
+const customized = group("low");Object.assign(customized,{context:272000,affinity:"strict",effort:"auto",levels:["low","high"],output:500,compact:100,accounts:["p/a"],speed:"priority",unlists:true,rules:[{target:"p/m"}]});
+const migrated = fixture(state("low"), [customized]);
+assert.equal(migrated.saved().group,false);await migrated.save(1,"high");
+const native = JSON.parse(migrated.text).groups[0];
+assert.equal(native.context,0);assert.equal(native.affinity,"off");assert.deepEqual(native.levels,["high"]);assert.equal(native.effort,"");assert.deepEqual(native.rules,[]);
+for(const key of ["output","compact","accounts","speed","unlists"])assert.equal(Object.hasOwn(native,key),false,"其它设置恢复原生默认："+key);
 assert.equal(corrupt.saved().effort, "low", "corrupt old state falls back safely");
 console.log("compression effort host: legacy low, native effort levels, group/state drift, validation, write failure/retry and disable PASS");

@@ -825,7 +825,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-picker-head .model-search {flex:1;min-width:0;margin:0;}
 .group-picker-filter,.group-picker-selectall {display:flex;align-items:center;gap:5px;flex:none;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap;}
 .group-picker-months {width:52px;padding:5px 4px;border:1px solid var(--line-2);border-radius:5px;color:var(--fg);background:var(--card);font:inherit;text-align:center;}
-.group-picker-list {overflow:auto;min-height:0;padding:0 8px 8px;}.picker-done {font-size:12px;padding:6px 10px;flex:none;}
+.group-picker-list {overflow:auto;overflow-anchor:none;min-height:0;padding:0 8px 8px;}.picker-done {font-size:12px;padding:6px 10px;flex:none;}
 @media(max-width:700px){.native-setting{grid-template-columns:1fr;gap:6px;}.native-settings-panel > summary .dim{display:none;}}
 .classification-row { flex-wrap:wrap; gap:8px; }
 .classification-row .lbl { flex:1 1 130px; }

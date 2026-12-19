@@ -82,7 +82,7 @@ assert.ok(lib.includes("advanceProviderSelections"));
 class Element {
   constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.className="";this.classList={add:()=>{}};this.value="";}
   append(...items){this.children.push(...items);}
-  replaceChildren(...items){this.children=[...items];}
+   replaceChildren(...items){this.children=[...items];this.scrollTop=0;}
   addEventListener(event,fn){this.handlers[event]=fn;}
   setAttribute(key,value){this[key]=value;}
   focus(){}
@@ -102,6 +102,12 @@ assert.deepEqual([...drafts.get("IR-g")].sort(),["pub-a/new"],"供应商全选�
 assert.equal(providerRow().children[1].textContent,"▸ Pub A · 1/1","供应商计数只含过滤后模型");
 providerRow().children[1].handlers.click();
 assert.equal(list.children[0].children.length,2,"点击供应商只展开过滤后模型");
+list.scrollTop=180;menu.style={top:"90px",left:"20px"};
+list.children[1].children[0].children[1].handlers.click();
+assert.equal(list.scrollTop,180,"展开另一个供应商保留滚动位置");
+assert.equal(menu.style.top,"90px","展开时菜单不突然重新定位");
+assert.equal(list.children[0].children.length,2,"前面供应商仍展开");
+assert.equal(list.children[1].children.length,2,"新的供应商正常展开");
 const one=list.children[0].children[1].children[0];one.checked=false;one.handlers.change();
 assert.equal(providerRow().children[0].checked,false,"单模型取消更新供应商未选状态");
 const autoInput=providerRow().children[2].children[0];autoInput.checked=true;autoInput.handlers.change();

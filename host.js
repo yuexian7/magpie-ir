@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.17.2";
+const VERSION = "0.17.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1006,7 +1006,7 @@ async function refresh(options, reason, readOpts = {}) {
     id: g.id, name: g.name, hidden: g.hidden === true, match: g.match || [], placed: g.placed || [],
     abilitySource: groupAbilitySources["group/" + g.id] || "abilityIndex",
     members: g.members || [],
-    routing: g.routing ?? "", affinity: g.affinity ?? "", context: g.context || 272000,
+    routing: g.routing ?? "", affinity: g.affinity ?? "", context: g.context ?? 0,
     levels: g.levels || [], unlists: g.unlists === true,
     modelCount: countByGroup.get(String(g.id)) || 0,
     // 批量编辑要能看到并改回 magpie 路由组的其它设置；keys/accounts 是凭据，不公开。
@@ -1146,7 +1146,7 @@ async function refresh(options, reason, readOpts = {}) {
       on: typeof st.compressOn === "boolean" ? st.compressOn : (Array.isArray(st.compressModels) && st.compressModels.length > 0),
       models: normalizeCompressRefs(st.compressModels, data.rows),
       effort: normalizeCompressEffort(st.compressEffort),
-      group: publicGroups.some((g) => g.id === st.compressGroup && g.note === COMPRESS_MARK && Array.isArray(g.members) && g.members.length > 0 && JSON.stringify(g.members) === JSON.stringify(normalizeCompressRefs(st.compressModels, data.rows)) && g.effort === normalizeCompressEffort(st.compressEffort)),
+      group: publicGroups.some((g) => g.id === st.compressGroup && g.note === COMPRESS_MARK && Array.isArray(g.members) && g.members.length > 0 && JSON.stringify(g.members) === JSON.stringify(normalizeCompressRefs(st.compressModels, data.rows)) && g.context === 0 && g.affinity === "off" && (g.effort || "") === "" && JSON.stringify(g.levels) === JSON.stringify([normalizeCompressEffort(st.compressEffort)])),
       // 已经失效的模型（供应商关掉、模型改名）单独报给页面，
       // 页面会明确告诉用户，而不是让它们在组里悄悄留着。
       deadModels: deadCompressRefs(st.compressModels, data.rows),
@@ -2088,16 +2088,19 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "lo
   group.disabled = false;
   group.note = COMPRESS_MARK;
   if(!isIRGroupId(group.id)){let candidate="IR-compress",n=0;while(groups.some(g=>g!==group&&g.id===candidate))candidate="IR-compress-"+(++n);group.id=candidate;}
-  if(!group.context)group.context=272000;
+  // 专用组只保留身份；其它原生选项省略，让 Magpie 使用默认值。
+  for (const key of Object.keys(group)) if (!["id", "name", "note", "hidden", "disabled", "context", "members", "placed", "match", "routing", "effort", "levels", "affinity", "rules"].includes(key)) delete group[key];
+  group.context = 0; // Magpie：最大模型的
   // 先清空旧成员，再填入本次的模型。
   group.members = [];
   group.placed = [];
   group.match = [];
   group.routing = ROUTING_PREFIX + "/IRCompact";
-  group.effort = effort;
-  group.affinity = group.affinity || "turn";
+  group.effort = ""; // 推理强度按 agent；档位由自定义 levels 限定
+  group.levels = [effort];
+  group.affinity = "off";
   if (!Array.isArray(group.rules)) group.rules = [];
-  group.rules = group.rules.filter((r) => !(r && r.compact === true));
+  group.rules = []; // 专用压缩组不携带额外原生规则
   group.members = models.slice();
   group.placed = models.slice();
   gid = group.id;
