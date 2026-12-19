@@ -640,6 +640,8 @@
     }
 
     // options.get 是页面能拿到的最新真值；没读到 options 时才用 data.js 补。
+    const compressHadDraft = state.compressLoaded && (compressDirty() || !!state.compressSaving);
+    const compressDraftOn = state.settings.compressOn === true;
     const initial = !state.loaded;
     if (initial && !state.optsLoaded) {
       reconcileOverrideMap("typeOverrides", d.typeOverrides, true);
@@ -680,14 +682,16 @@
         on: d.compressSaved.on === true,
         models: Array.isArray(d.compressSaved.models) ? d.compressSaved.models.map(String) : [],
         group: d.compressSaved.group === true,
+        effort: normalizeCompressEffort(d.compressSaved.effort),
       };
       state.compressSaved = saved;
-      if (!state.compressLoaded) {
+      if (!state.compressLoaded || !compressHadDraft) {
         state.compressModels = saved.models.slice();
+        state.compressEffort = saved.effort;
         state.settings = { ...state.settings, compressOn: saved.on };
         state.compressLoaded = true;
-      } else if (!compressDirty()) {
-        state.settings = { ...state.settings, compressOn: saved.on };
+      } else {
+        state.settings = { ...state.settings, compressOn: compressDraftOn };
       }
     }
     return true;
@@ -2301,10 +2305,9 @@
       if (cp && cp.phase === "done" && !seenNotice(cpt)) {
         const saving = state.compressSaving;
         if (saving && saving.token === cp.token) {
-          const cur = Array.isArray(state.compressModels) ? state.compressModels : [];
-          const same = (state.settings.compressOn === true) === saving.on &&
-            cur.length === saving.models.length && cur.every((x) => saving.models.includes(x));
-          if (same) state.compressSaved = { on: cp.on === true, models: saving.models.slice(), group: cp.on === true && (cp.count || 0) > 0 };
+          // 成功快照记录这次提交，随后修改的草稿仍显示未保存。
+          const savedModels = Array.isArray(cp.models) ? cp.models.map(String) : saving.models.filter(ref => !(cp.dropped || []).includes(ref));
+          state.compressSaved = { on: cp.on === true, models: savedModels, effort: normalizeCompressEffort(cp.effort ?? saving.effort), group: cp.on === true && (cp.count || 0) > 0 };
           state.compressSaving = null;
         }
         toast(cp.on ? "压缩模型已保存（" + (cp.count || 0) + " 个）" : "已关闭压缩模型", "good");
@@ -2316,6 +2319,7 @@
         if (state.tab === "settings") renderSettings();
       }
       if (cp && cp.phase === "timeout" && !seenNotice(cpt)) {
+        state.compressSaving = null;
         toast(cp.error || "插件后台没有回应这次操作", "bad");
         if (state.tab === "settings") renderSettings();
       }
@@ -3339,28 +3343,26 @@
     filterLabel.className="group-picker-filter";filterCheck.type="checkbox";filterCheck.checked=true;filterCheck.setAttribute("aria-label","过滤指定月数前发布的模型");
     monthsInput.type="number";monthsInput.min="1";monthsInput.max="100";monthsInput.step="1";monthsInput.value="6";monthsInput.className="group-picker-months";monthsInput.setAttribute("aria-label","过滤多少个月前的模型");
     filterLabel.append(filterCheck,document.createTextNode("过滤"),monthsInput,document.createTextNode("个月前的模型"));
-    allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选所有模型并启用自动添加新发布模型");allLabel.append(allCheck,document.createTextNode("全选"));
+    allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选当前过滤结果并启用相关供应商自动添加");allLabel.append(allCheck,document.createTextNode("全选"));
     const currentGroup=state.data?.currentGroups?.find(g=>String(g.id)===id&&isManagedGroup(g));if(!currentGroup){closeMenu();return;}
     const picked=new Set(groupModelDrafts.get(id)||groupBaseSelection(currentGroup)),expanded=new Set();
     let subscriptions=JSON.parse(JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}));
     const allEntries=state.data?.modelLibraryEntries||[];
     const providerKeyOf=m=>m.providerId||m.providerName||"unknown";
     const providerModelsOf=provider=>allEntries.filter(m=>providerKeyOf(m)===provider);
-    const allProviders=()=>[...new Set(allEntries.map(providerKeyOf))];
     const visibleEntries=()=>groupPickerModels(allEntries,input.value.trim(),Date.now(),{filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
-    const syncSelectAll=()=>{const visible=visibleEntries(),providers=allProviders();const allPicked=visible.length>0&&visible.every(m=>picked.has(m.id));const allAuto=providers.length>0&&providers.every(p=>subscriptions[p]?.enabled===true);allCheck.checked=allPicked&&allAuto;allCheck.indeterminate=!allCheck.checked&&(picked.size>0||Object.values(subscriptions).some(s=>s?.enabled===true));};
+    const syncSelectAll=()=>{const visible=visibleEntries(),count=visible.filter(m=>picked.has(m.id)).length;allCheck.disabled=visible.length===0;allCheck.checked=visible.length>0&&count===visible.length;allCheck.indeterminate=count>0&&count<visible.length;};
     const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
-      // 过滤开启时，只有已选中的旧模型需要继续显示以便取消；自动添加开关不再把历史模型塞回列表。
-      for(const m of allEntries)if(picked.has(m.id)&&!entries.some(x=>x.id===m.id))entries.push(m);
+      // 渲染、计数与批量选择共用过滤结果；隐藏选择保留但不参与当前操作。
       for(const g of groupProviderBuckets(entries)){
         const section=document.createElement("section"),heading=document.createElement("div"),check=document.createElement("input"),toggle=document.createElement("button"),autoLabel=document.createElement("label"),auto=document.createElement("input");
         section.className="group-provider-section";heading.className="group-provider-row";
-        const providerModels=providerModelsOf(g.id),count=providerModels.filter(m=>picked.has(m.id)).length;
+        const providerModels=g.models,count=providerModels.filter(m=>picked.has(m.id)).length;
         check.type="checkbox";check.checked=count===providerModels.length&&count>0;check.indeterminate=count>0&&count<providerModels.length;check.setAttribute("aria-label","全选或取消 "+g.name+" 的所有模型");
-        check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModels);remember();draw();});
+        check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModelsOf(g.id));remember();draw();});
         toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw();});
-        auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModels);remember();draw();});
+        auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModelsOf(g.id));remember();draw();});
         autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
         if(expanded.has(g.id)||q)for(const m of g.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);section.append(row);}
         list.append(section);
@@ -3369,7 +3371,7 @@
     filterCheck.addEventListener("change",draw);
     monthsInput.addEventListener("input",draw);
     monthsInput.addEventListener("change",()=>{monthsInput.value=String(groupPickerMonths(monthsInput.value));draw();});
-    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(allCheck.checked){picked.clear();for(const m of targets)picked.add(m.id);for(const provider of new Set([...allProviders(),...Object.keys(subscriptions)]))subscriptions=groupProviderToggle(subscriptions,provider,true,providerModelsOf(provider));}else{picked.clear();for(const provider of new Set([...allProviders(),...Object.keys(subscriptions)]))subscriptions=groupProviderToggle(subscriptions,provider,false,providerModelsOf(provider));}remember();draw();});
+    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;for(const m of targets){if(on)picked.add(m.id);else picked.delete(m.id);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));remember();draw();});
     done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,filterLabel,allLabel,done);menu.append(head,list);draw();input.focus();
   }
   async function saveGroupPatch(id,patch,selections,filters,providers,nextId) {
@@ -4169,12 +4171,15 @@
   function compressSavedModels() {
     return Array.isArray(state.compressSaved?.models) ? state.compressSaved.models : [];
   }
+  function normalizeCompressEffort(value) {
+    return ["none","minimal","low","medium","high","xhigh","max"].includes(value) ? value : "low";
+  }
   function compressDirty() {
     const saved = state.compressSaved || { on: false, models: [], group: false };
     const cur = Array.isArray(state.compressModels) ? state.compressModels : [];
     const on = state.settings.compressOn === true;
     const same = cur.length === compressSavedModels().length && cur.every((x) => compressSavedModels().includes(x));
-    return on !== (saved.on === true) || !same || (on && cur.length > 0 && saved.group !== true);
+    return on !== (saved.on === true) || !same || normalizeCompressEffort(state.compressEffort) !== normalizeCompressEffort(saved.effort) || (on && cur.length > 0 && saved.group !== true);
   }
   // 操作行只显示数量；具体顺序固定说明，不把模型名挤成一长串。
   function compressSummaryText() {
@@ -4478,6 +4483,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
 '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按可用量从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
+      '<div class="set-row"><div class="lbl"><b>思考档位</b><span>压缩模型的推理强度，默认 low；点击保存生效</span></div><select data-compress-effort aria-label="上下文压缩模型思考档位">'+REASONING_LEVELS.map(level=>'<option value="'+level+'"'+(normalizeCompressEffort(state.compressEffort)===level?" selected":"")+'>'+level+'</option>').join("")+'</select></div>'+
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
       '<p class="setting-note">勾选清单保存在本机，重新打开页面会读回来；有改动才出现「保存」。保存只维护插件自己的压缩模型组，不会给其它路由组写压缩规则。这里只计算已启用供应商的已启用 LLM 模型。</p></div></section>'+
       '<section class="set-group image-group"><div class="set-group-head"><h2>图片预处理</h2></div><div class="set-subsection"><div class="set-subhead"><h3>图片重复请求</h3><button class="switch'+(imgOn?" on":"")+'" type="button" role="switch" aria-checked="'+(imgOn?"true":"false")+'" data-set="imageDedupe" aria-label="图片重复请求"></button></div>'+
@@ -4574,8 +4580,10 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       touchConfig();renderSettings();toast("已添加关键词「"+value+"」");return;
     }
     if(e.target.closest("[data-compress-apply]")){
+      if(pendingJobs.has("compress") || state.compressSaving){toast("压缩模型正在保存，请稍候");return;}
       const picked=Array.isArray(state.compressModels)?state.compressModels.slice():[];
       const on=state.settings.compressOn===true;
+      const effort=normalizeCompressEffort(state.compressEffort);
       if(on&&!picked.length){toast("先勾选至少一个压缩模型");return;}
       // 路由组里的成员顺序就是同一供应商内的尝试顺序；保存时按当前续航
       // 从多到少排好，跨供应商部分再由 IRCompact 按额度排序。
@@ -4593,11 +4601,12 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       });
       if(!ok)return;
       const token=Date.now();
-      state.compressSaving={token,on,models:models.slice()};
-      state.options={...state.options,irCompressRule:{token,enabled:on,models}};
+      if(pendingJobs.has("compress") || state.compressSaving)return;
+      state.compressSaving={token,on,models:models.slice(),effort};
+      state.options={...state.options,irCompressRule:{token,enabled:on,models,effort}};
       markPending("compress", token);
       state.jobs={...state.jobs,compress:{phase:"running",token}};
-      await flushSave(false);
+      if(!await flushSave(false)){pendingJobs.delete("compress");state.compressSaving=null;state.jobs.compress={phase:"error",token,error:"保存请求未写入，请重试"};toast("压缩模型保存失败，请重试","bad");renderSettings();return;}
       toast(on?"正在保存压缩模型…":"正在关闭压缩模型…");
       clearTimeout(jobPollTimer);pollJobs();renderSettings();return;
     }
@@ -4643,6 +4652,8 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
   });
   $("#settings").addEventListener("change",(e)=>{
     if (e.target.closest("[data-classification]")) { classificationInput(e); return; }
+    const effort=e.target.closest("[data-compress-effort]");
+    if(effort){state.compressEffort=normalizeCompressEffort(effort.value);effort.value=state.compressEffort;updateCompressSummary();return;}
     const pick=e.target.closest("[data-compress]");
     if(pick){
       // 只改本地草稿和计数：这里不重画设置页（否则长列表会被拉回顶部），

@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.17.0";
+const VERSION = "0.17.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1145,7 +1145,8 @@ async function refresh(options, reason, readOpts = {}) {
     compressSaved: {
       on: typeof st.compressOn === "boolean" ? st.compressOn : (Array.isArray(st.compressModels) && st.compressModels.length > 0),
       models: normalizeCompressRefs(st.compressModels, data.rows),
-      group: publicGroups.some((g) => g.id === st.compressGroup && g.note === COMPRESS_MARK && Array.isArray(g.members) && g.members.length > 0 && JSON.stringify(g.members) === JSON.stringify(normalizeCompressRefs(st.compressModels, data.rows))),
+      effort: normalizeCompressEffort(st.compressEffort),
+      group: publicGroups.some((g) => g.id === st.compressGroup && g.note === COMPRESS_MARK && Array.isArray(g.members) && g.members.length > 0 && JSON.stringify(g.members) === JSON.stringify(normalizeCompressRefs(st.compressModels, data.rows)) && g.effort === normalizeCompressEffort(st.compressEffort)),
       // 已经失效的模型（供应商关掉、模型改名）单独报给页面，
       // 页面会明确告诉用户，而不是让它们在组里悄悄留着。
       deadModels: deadCompressRefs(st.compressModels, data.rows),
@@ -1988,6 +1989,13 @@ async function manageFpBank(options, run) {
 // 时把压缩请求改到该组；组级 compact 规则仍由 magpie 自己优先处理。
 let compressBusy = false;
 const COMPRESS_MARK = "IR 插件：上下文压缩模型（自动维护）";
+// 使用 magpie 原生组级 effort，而不是只保存一个页面展示用的档位。
+function normalizeCompressEffort(value, strict = false) {
+  if (value === undefined) return "low";
+  if (["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value)) return value;
+  if (strict) throw new Error("压缩模型思考档位无效");
+  return "low";
+}
 function compressSig(gid, rule) {
   return String(gid) + "|" + String(rule.use || "") + "|" + (Array.isArray(rule.more) ? rule.more.join(",") : "");
 }
@@ -2047,7 +2055,7 @@ function normalizeCompressRefs(values, rows) {
 }
 // 把本次压缩保存的结果落到 groups 上：先清空组里的旧成员，再写入本次勾选的
 // 模型，这样被删掉的模型不会因为新老列表对不上而留在组里。
-function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
+function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "low") {
   const old = groups.find((g) => g && g.id === prevGid && g.note === COMPRESS_MARK) || (prevGroup?.note === COMPRESS_MARK ? prevGroup : null);
   let gid = prevGid, created = 0, removedGroup = 0;
   if (!on || !models.length) {
@@ -2078,6 +2086,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models) {
   group.placed = [];
   group.match = [];
   group.routing = ROUTING_PREFIX + "/IRCompact";
+  group.effort = effort;
   group.affinity = group.affinity || "turn";
   if (!Array.isArray(group.rules)) group.rules = [];
   group.rules = group.rules.filter((r) => !(r && r.compact === true));
@@ -2101,6 +2110,7 @@ async function manageCompressRule(options, run) {
   try {
     const file = join(options.configDir, "providers.json");
     const on = req.enabled === true;
+    const effort = normalizeCompressEffort(req.effort, true);
     const liveRows = await liveCompressRows(options.configDir);
     const models = normalizeCompressRefs(req.models, liveRows);
     // 把已经失效的引用清掉：供应商关掉或模型改名之后，页面上再也看不到这些
@@ -2147,7 +2157,7 @@ async function manageCompressRule(options, run) {
       let candidate="IR-compress",n=0;while(fresh.groups.some(g=>g!==freshGroup&&g.id===candidate))candidate="IR-compress-"+(++n);
       Object.assign(fresh,renameIRGroup(fresh,previousCompressId,candidate,true));
     }
-    const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), findOurGroup(fresh.groups), on, keptModels);
+    const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), findOurGroup(fresh.groups), on, keptModels, effort);
     if(Array.isArray(fresh.groupOrder)&&previousCompressId&&result.gid)fresh.groupOrder=fresh.groupOrder.map(id=>id===previousCompressId?result.gid:id);
     const nextText = JSON.stringify(fresh, null, 2) + "\n";
     const changed = nextText !== freshBefore;
@@ -2156,7 +2166,7 @@ async function manageCompressRule(options, run) {
     const nextOn = on && keptModels.length > 0;
     const nextGid = nextOn ? result.gid : "";
     const stateChanged = st.compressOn !== nextOn || String(st.compressGroup || "") !== nextGid ||
-      JSON.stringify(cleanCompressRefs(st.compressModels)) !== JSON.stringify(keptModels);
+      JSON.stringify(cleanCompressRefs(st.compressModels)) !== JSON.stringify(keptModels) || st.compressEffort !== effort;
     // 先把新成员写进 providers.json，写成功之后才推进状态和保存 token。
     // 顺序反过来的话，状态会先说「已经保存好」，而文件其实还没写进去；
     // 中途失败时宿主重启就会跳过这一轮，被删掉的模型继续留在组里。
@@ -2169,6 +2179,7 @@ async function manageCompressRule(options, run) {
     await mutateState((s) => {
       s.compressOn = on;
       s.compressModels = keptModels;
+      s.compressEffort = effort;
       s.compressGroup = on && keptModels.length ? result.gid : "";
       s.compressRules = [];
       // 保存 token 要等 providers.json 真的写成功之后再记：页面保存会触发
@@ -2177,7 +2188,7 @@ async function manageCompressRule(options, run) {
       if ((num(s.lastCompressToken) || 0) < token) s.lastCompressToken = token;
     });
     if (changed || stateChanged) await run("manual", { forceSave: true });
-    await updateJob("compress", { phase: "done", token, added: result.created, removed: removedRules + result.removedGroup, count: keptModels.length, on: on && keptModels.length > 0, error: "", dropped: dead });
+    await updateJob("compress", { phase: "done", token, added: result.created, removed: removedRules + result.removedGroup, count: keptModels.length, models: keptModels.slice(), effort, on: on && keptModels.length > 0, error: "", dropped: dead });
   } catch (err) {
     await updateJob("compress", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
   } finally { compressBusy = false; }
