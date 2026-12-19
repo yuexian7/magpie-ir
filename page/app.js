@@ -2243,6 +2243,7 @@
         removeDeleted();
         if(created && isManagedGroup(created)){
           state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]).filter(g=>g.id!==created.id),created]};
+          if(ge.createdModelFilters)state.data.groupModelFilters={...(state.data.groupModelFilters||{}),[created.id]:ge.createdModelFilters};
           state.groupView="plans";
         }
         toast(deleted.length?"已删除 "+deleted.length+" 个路由组":created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
@@ -2255,6 +2256,7 @@
         if(created && isManagedGroup(created) && !(state.data?.currentGroups||[]).some(g=>g.id===created.id)){
           state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]),created]};
         }
+        if(created && ge.createdModelFilters && !state.data?.groupModelFilters?.[created.id])state.data={...state.data,groupModelFilters:{...(state.data?.groupModelFilters||{}),[created.id]:ge.createdModelFilters}};
         state.batchEdit = {};
         state.groupSelected = new Set();
         if (state.tab === "groups") renderGroups();
@@ -3275,7 +3277,8 @@
     const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.id||m.apiId),display:providerModelLabel(m)+" · "+(r.providerName||r.providerId),m})));
     const byRef=new Map();for(const x of models)if(!byRef.has(x.ref))byRef.set(x.ref,x);
     const allowed=m=>!m.off&&!m.disabled&&!(filters.noChat&&m.callLimit==="chat")&&!(filters.imageOnly&&m.magpieSupportsImage!==true);
-    const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)).map(x=>x.ref));
+    const ageAllowed=filters.filter===true?new Set(groupPickerModels(state.data?.modelLibraryEntries||[],"",Date.now(),{filter:true,months:filters.months}).map(m=>m.id)):null;
+    const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)&&(filters.filter!==true||ageAllowed.has(x.m.realModel?.id||x.m.libraryId))).map(x=>x.ref));
     const chips=[...picked].map(ref=>({ref,source:"picked"}));
     const resolved=groupResolvedView(g),stale=[...resolved.staleMembers,...resolved.models.filter(x=>!byRef.get(groupCanonicalRef(x.placed))?.m?.realModel?.id&&!byRef.get(groupCanonicalRef(x.placed))?.m?.libraryId)];
     return {id,selected,filters,models,byRef,refs:[...picked],chips,picked,stale};
@@ -3298,7 +3301,8 @@
     const date=Date.parse(String(model?.releaseDate||model?.publishedAt||""));
     return Number.isFinite(date)?date:null;
   }
-  // 添加模型默认只看最近 6 个月；勾选“过滤N个月前的模型”控制是否启用，
+  // 仅新建路由组初始化最近 6 个月；面板读取本组保存的过滤开关与月份。
+  // 勾选“过滤N个月前的模型”控制是否启用，
   // N 是 1–100 的整数输入。搜索只在当前过滤范围内查找，取消过滤后才看全部模型。
   function groupPickerMonths(value) {
     if(String(value??"").trim()==="")return 6;
@@ -3335,13 +3339,14 @@
   function groupSelectProvider(picked,providerModels,on) {const next=new Set(picked);for(const m of providerModels){if(on)next.add(m.id);else next.delete(m.id);}return next;}
   function groupProviderToggle(subscriptions,provider,enabled,providerModels) {return {...subscriptions,[provider]:{enabled,known:providerModels.map(m=>m.id)}};}
   function openGroupModelPicker(anchor,id) {
+    const savedFilters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
     openMenu(anchor,[]);const menu=$("#menu");menu.classList.add("group-model-picker");
     const input=document.createElement("input"),list=document.createElement("div"),head=document.createElement("div"),done=document.createElement("button");
     const filterLabel=document.createElement("label"),filterCheck=document.createElement("input"),monthsInput=document.createElement("input");
     const allLabel=document.createElement("label"),allCheck=document.createElement("input");
     head.className="group-picker-head";list.className="group-picker-list";input.type="search";input.className="model-search";input.placeholder="输入供应商、模型名";
-    filterLabel.className="group-picker-filter";filterCheck.type="checkbox";filterCheck.checked=true;filterCheck.setAttribute("aria-label","过滤指定月数前发布的模型");
-    monthsInput.type="number";monthsInput.min="1";monthsInput.max="100";monthsInput.step="1";monthsInput.value="6";monthsInput.className="group-picker-months";monthsInput.setAttribute("aria-label","过滤多少个月前的模型");
+    filterLabel.className="group-picker-filter";filterCheck.type="checkbox";filterCheck.checked=savedFilters.filter===true;filterCheck.setAttribute("aria-label","过滤指定月数前发布的模型");
+    monthsInput.type="number";monthsInput.min="1";monthsInput.max="100";monthsInput.step="1";monthsInput.value=savedFilters.months==null?"":String(groupPickerMonths(savedFilters.months));monthsInput.className="group-picker-months";monthsInput.setAttribute("aria-label","过滤多少个月前的模型");
     filterLabel.append(filterCheck,document.createTextNode("过滤"),monthsInput,document.createTextNode("个月前的模型"));
     allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选当前过滤结果并启用相关供应商自动添加");allLabel.append(allCheck,document.createTextNode("全选"));
     const currentGroup=state.data?.currentGroups?.find(g=>String(g.id)===id&&isManagedGroup(g));if(!currentGroup){closeMenu();return;}
@@ -3352,6 +3357,7 @@
     const providerModelsOf=provider=>allEntries.filter(m=>providerKeyOf(m)===provider);
     const visibleEntries=()=>groupPickerModels(allEntries,input.value.trim(),Date.now(),{filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
+    const rememberFilters=()=>{groupFilterDrafts.set(id,{...savedFilters,filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});updateGroupSave(id);};
     const syncSelectAll=()=>{const visible=visibleEntries(),count=visible.filter(m=>picked.has(m.id)).length;allCheck.disabled=visible.length===0;allCheck.checked=visible.length>0&&count===visible.length;allCheck.indeterminate=count>0&&count<visible.length;};
     const draw=()=>{list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
       // 渲染、计数与批量选择共用过滤结果；隐藏选择保留但不参与当前操作。
@@ -3368,9 +3374,9 @@
         list.append(section);
       }if(!list.children.length)list.textContent=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";syncSelectAll();positionMenu(anchor,menu);
     };
-    filterCheck.addEventListener("change",draw);
-    monthsInput.addEventListener("input",draw);
-    monthsInput.addEventListener("change",()=>{monthsInput.value=String(groupPickerMonths(monthsInput.value));draw();});
+    filterCheck.addEventListener("change",()=>{if(filterCheck.checked)monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
+    monthsInput.addEventListener("input",()=>{rememberFilters();draw();});
+    monthsInput.addEventListener("change",()=>{monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
     allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;for(const m of targets){if(on)picked.add(m.id);else picked.delete(m.id);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));remember();draw();});
     done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,filterLabel,allLabel,done);menu.append(head,list);draw();input.focus();
   }
@@ -4002,6 +4008,7 @@
       : ["error", "timeout"].includes(job.phase) ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + ' <span>不会自动重试。</span><button class="btn" id="fpRetry" type="button">重试测试</button></div>' : "";
     const latest = records[0] || null;
     const openRecord = fpState.open == null ? latest : records.find((r) => r.at === fpState.open) || null;
+    const selectedActual = fpActualOf(fpState.providerId, fpState.effectiveAccount, fpState.modelId);
     box.innerHTML =
       '<section class="fp-card">' +
         '<div class="fp-head"><h2>模型指纹</h2>' +
@@ -4016,7 +4023,9 @@
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
           (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
-        '</div>' + progress + '<div id="fpDialogue" aria-live="polite"></div>' +
+        '</div>' +
+        (selectedActual ? '<p class="fp-pin">当前实际模型设置为：<b>' + esc(selectedActual.name || selectedActual.id) + '</b></p>' : "") +
+        progress + '<div id="fpDialogue" aria-live="polite"></div>' +
       '</section>' +
       (openRecord ? fpResultCard(openRecord)
         : '<div class="empty-card"><span class="t">还没有测试结果</span><span class="d">选定模型后点「开始测试」，完成后这里会列出与参考数据最相似的前 10 个模型。测试前不会改动 magpie 的任何配置。</span></div>') +

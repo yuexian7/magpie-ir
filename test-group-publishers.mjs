@@ -87,10 +87,10 @@ class Element {
   setAttribute(key,value){this[key]=value;}
   focus(){}
 }
-const menu=new Element("menu"),drafts=new Map(),providerDrafts=new Map();let saveUpdates=0;
+const menu=new Element("menu"),drafts=new Map(),providerDrafts=new Map(),filterDrafts=new Map();let saveUpdates=0;
 const recent=new Date().toISOString();
 const domEntries=[{id:"pub-a/old",name:"Old",providerId:"pub-a",providerName:"Pub A",releaseDate:"2000-01-01"},{id:"pub-a/new",name:"New",providerId:"pub-a",providerName:"Pub A",releaseDate:recent},{id:"pub-b/x",name:"Other",providerId:"pub-b",providerName:"Pub B",releaseDate:recent}];
-const dom={isIRGroupId:id=>id.startsWith("IR-"),isManagedGroup:g=>!!(g&&g.id&&g.id.startsWith("IR-")),groupBaseSelection:()=>[],document:{createElement:tag=>new Element(tag),createTextNode:text=>({text})},$:()=>menu,openMenu:()=>menu.replaceChildren(),positionMenu:()=>{},closeMenu:()=>{},renderGroups:()=>{},updateGroupSave:()=>saveUpdates++,state:{data:{modelLibraryEntries:domEntries,currentGroups:[{id:"IR-g"}]}},groupModelDrafts:drafts,groupProviderDrafts:providerDrafts,newestModelFirst:()=>0};
+const dom={isIRGroupId:id=>id.startsWith("IR-"),isManagedGroup:g=>!!(g&&g.id&&g.id.startsWith("IR-")),groupBaseSelection:()=>[],document:{createElement:tag=>new Element(tag),createTextNode:text=>({text})},$:()=>menu,openMenu:()=>menu.replaceChildren(),positionMenu:()=>{},closeMenu:()=>{},renderGroups:()=>{},updateGroupSave:()=>saveUpdates++,state:{data:{modelLibraryEntries:domEntries,currentGroups:[{id:"IR-g"}],groupModelFilters:{"IR-g":{filter:true,months:6},"IR-g2":{filter:true,months:6}}}},groupModelDrafts:drafts,groupProviderDrafts:providerDrafts,groupFilterDrafts:filterDrafts,newestModelFirst:()=>0};
 vm.runInNewContext(block("  function groupModelReleasedAt(","  function updateGroupSave(")+block("  function groupSelectProvider(","  async function saveGroupPatch(")+";this.open=openGroupModelPicker;",dom);
 dom.open({},"IR-g");
 const list=menu.children[1];
@@ -169,6 +169,26 @@ assert.equal(allCheck.indeterminate,false,"仅隐藏模型选中不产生半选"
 filterCheck.checked=false;filterCheck.handlers.change();
 assert.equal(menu.children[1].children[0].children[0].children[0].indeterminate,true,"恢复全库后供应商半选正确");
 assert.equal(allCheck.indeterminate,true,"恢复全库后全选半选正确");
+// Closing/reopening keeps drafts; a page reload restores only saved configuration.
+const months2=head2.children[1].children[2];months2.value="18";months2.handlers.change();
+dom.open({},"IR-g2");
+assert.equal(menu.children[0].children[1].children[2].value,"18","重开保留月份草稿");
+assert.equal(menu.children[0].children[1].children[0].checked,false,"重开保留过滤开关草稿");
+dom.state.data.groupModelFilters["IR-g2"]=JSON.parse(JSON.stringify(filterDrafts.get("IR-g2")));
+dom.state.data.groupModelSelections={"IR-g2":[...drafts.get("IR-g2")]};
+dom.groupBaseSelection=g=>dom.state.data.groupModelSelections?.[g.id]||[];
+dom.state.data.groupModelProviders={"IR-g2":JSON.parse(JSON.stringify(providerDrafts.get("IR-g2")))};
+drafts.clear();providerDrafts.clear();filterDrafts.clear();dom.open({},"IR-g2");
+assert.equal(menu.children[0].children[1].children[2].value,"18","页面重载读取保存月份而不是6");
+assert.equal(menu.children[0].children[1].children[0].checked,false);
+assert.equal(menu.children[1].children[0].children[0].children[0].indeterminate,true,"重载保留模型半选");
+assert.equal(menu.children[1].children[0].children[0].children[2].children[0].checked,false,"重载保留关闭自动添加");
+dom.state.data.currentGroups.push({id:"IR-legacy"});dom.open({},"IR-legacy");
+assert.equal(menu.children[0].children[1].children[0].checked,false,"旧组不重复套用新建默认");
+assert.equal(menu.children[0].children[1].children[2].value,"","旧组缺少月份时不显示创建默认6");
+const legacyFilter=menu.children[0].children[1].children[0];legacyFilter.checked=true;legacyFilter.handlers.change();
+assert.equal(menu.children[0].children[1].children[2].value,"6","旧组用户主动开启空月份时归一输入值");
+assert.equal(filterDrafts.get("IR-legacy").months,6);
 // Execute host sync with in-memory files to verify persisted state/config and no-op refresh.
 let stored={groupModelSelections:{"IR-g":["pub-a/old"]},groupModelProviders:{"IR-g":{"pub-a":{enabled:true,known:["pub-a/old"]}}},groupModelOwnership:{"IR-g":[]},groupModelFilters:{"IR-g":{noChat:true}}};
 let configText=JSON.stringify({groups:[{id:"IR-g",members:["native/keep"],placed:["native/keep"]}]});

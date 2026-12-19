@@ -12,7 +12,11 @@ await ctx.manage({configDir:"fixture",irGroupEdit:{token:1,create:true,ids:[],pa
 assert.equal(job.phase,"done");assert.equal(job.createdGroup.id,"IR-new3");
 assert.deepEqual(JSON.parse(text).providers,original.providers);assert.deepEqual(JSON.parse(text).groups[0],original.groups[0]);
 assert.equal(saved.lastGroupEdit,1);assert.equal(refreshes,1);
+assert.deepEqual(JSON.parse(JSON.stringify(saved.groupModelFilters["IR-new3"])),{noChat:false,imageOnly:false,filter:true,months:6},"仅新建初始化月份默认");
+assert.deepEqual([...saved.groupModelSelections["IR-new3"]],[]);
+saved.groupModelFilters["IR-new3"]={filter:false,months:18};
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:1,create:true,ids:[],patch:{}}},run);assert.equal(refreshes,1,"same token cannot duplicate a group");
+assert.equal(saved.groupModelFilters["IR-new3"].months,18,"重复请求不覆盖保存月份");
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:2,create:true,ids:["foreign"],patch:{}}},run);assert.equal(job.phase,"error");assert.equal(job.createdGroup,null);assert.equal(JSON.parse(text).groups.length,3);
 // Exact production click handler: visible feedback precedes options.set; double click is rejected.
 let handler,release,flushes=0,renders=0,polls=0;const notices=[],pendingJobs=new Map();

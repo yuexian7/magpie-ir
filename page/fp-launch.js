@@ -33,7 +33,7 @@
       const rows = Array.isArray(job?.dialogue) ? job.dialogue.slice(0, 9) : [];
       if (!rows.length) return;
       const heading = document.createElement('h3');
-      heading.textContent = actualModelName || '测试对话'; box.append(heading);
+      heading.textContent = actualModelName ? '当前实际模型设置为：' + actualModelName : '测试对话'; box.append(heading);
       for (const item of rows) {
         const row = document.createElement('details');
         const key = String(item.round) + ":" + String(item.sample);

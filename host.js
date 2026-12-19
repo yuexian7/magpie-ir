@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.17.1";
+const VERSION = "0.17.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1677,9 +1677,11 @@ async function manageGroupEdit(options, run) {
       for(const id of ids){
         const raw=req.filters&&typeof req.filters==="object"&&!Array.isArray(req.filters)?req.filters[id]:null;
         if(!raw||typeof raw!=="object"||Array.isArray(raw))continue;
-        savedFilters[id]={noChat:raw.noChat===true,imageOnly:raw.imageOnly===true};
+        const months=Number(raw.months);
+        savedFilters[id]={noChat:raw.noChat===true,imageOnly:raw.imageOnly===true,filter:raw.filter===true,...(raw.months!=null&&Number.isFinite(months)&&months>0?{months:Math.min(100,Math.max(1,Math.trunc(months)))}:{})};
       }
-      const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids]);
+      const entries=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
+      const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries);
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }
     if(renameTo){
@@ -1695,6 +1697,12 @@ async function manageGroupEdit(options, run) {
     st.lastGroupEdit = token;
     let publishedAbilitySource = "abilityIndex";
     await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders;
+      if(req.create===true){
+        const id=requestedIds[0];
+        s.groupModelSelections={...(s.groupModelSelections||{}),[id]:[]};
+        s.groupModelProviders={...(s.groupModelProviders||{}),[id]:{}};
+        s.groupModelFilters={...(s.groupModelFilters||{}),[id]:{noChat:false,imageOnly:false,filter:true,months:6}};
+      }
       if(hasAbilitySource){s.groupAbilitySources={...(s.groupAbilitySources||{})};for(const id of ids)s.groupAbilitySources[id]=abilitySource;}
       if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
       if(renameTo && renameFrom!==renameTo && s.groupAbilitySources && Object.hasOwn(s.groupAbilitySources,renameFrom)){s.groupAbilitySources[renameTo]=s.groupAbilitySources[renameFrom];delete s.groupAbilitySources[renameFrom];}
@@ -1710,7 +1718,7 @@ async function manageGroupEdit(options, run) {
     // The source is a virtual view for the immediate UI update, not a native group field.
     const publishGroup=id=>{const group=before.groups.find(g=>g.id===id);return group?{...group,abilitySource:publishedAbilitySource}:null;};
     const createdGroup=req.create===true?publishGroup(requestedIds[0]):null;
-    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:publishGroup(renameTo)}:null });
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, createdModelFilters:createdGroup?{noChat:false,imageOnly:false,filter:true,months:6}:null, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:publishGroup(renameTo)}:null });
     try {await run("manual", { forceSave: true });}
     catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {
