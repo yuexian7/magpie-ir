@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+const app=readFileSync('page/app.js','utf8'), css=readFileSync('page/app.css','utf8');
+const section=(a,b)=>{const i=app.indexOf(a),j=app.indexOf(b,i);assert.ok(i>=0&&j>i);return app.slice(i,j);};
+const state={perUnitDefaults:{}};
+const ctx={state,finite:x=>typeof x==='number'&&Number.isFinite(x),esc:String,fmtTok:String,cnUnits:()=>false,UNESTIMABLE_ENDURANCE:'未知',perMix:m=>m.perUnitMix??m.perUnit};
+vm.runInNewContext(section('  const usablePerUnit =','  const hasQuotaData =')+section('  function fixedPerUnit(', '  function modelEndurance(')+section('  function basePerUnit(', '  function perColumn(')+section('  function perUnitChooser(', '  function provRow(')+';this.perCell=perCell;this.perUnitControl=perUnitControl;',ctx);
+const row={key:'p|a',unit:'额度',models:[]};
+const m=(source,extras={})=>({type:'plan',rate:2,perUnit:100,perUnitSource:source,...extras});
+for(const source of ['measured','shared']){const model=m(source);row.models=[model];const out=ctx.perCell(row,model);assert.ok(out.includes('≈ 100'));assert.ok(!out.includes('manual-star')&&!out.includes('（近似）'));}
+for(const source of ['measured','shared']){const model=m('cached',{perUnitCachedSource:source});row.models=[model];const out=ctx.perCell(row,model);assert.ok(!out.includes('manual-star')&&!out.includes('（近似）'));}
+for(const source of ['inferred','cached']){const model=m(source,{perUnitCachedSource:'inferred',perUnitFrom:{id:'old-model',rate:1}});row.models=[model];const out=ctx.perCell(row,model);assert.ok(out.includes('<sup class="manual-star"'));assert.ok(out.includes('old-model'));assert.ok(!out.includes('（近似）'));}
+state.perUnitDefaults[row.key]=200;
+for(const source of ['manual','approx']){const model=m(source);row.models=[model];const out=ctx.perCell(row,model);assert.ok(out.includes('≈ 100'));assert.ok(out.includes('（近似）'));assert.ok(!out.includes('manual-star'));}
+for(const peer of ['measured','inferred']) for(const source of ['manual','approx']){const model=m(source,{rate:0,perUnit:200});row.models=[m(peer),model];const out=ctx.perCell(row,model);assert.ok(out.includes('≈ 200')&&out.includes('（近似）'));}
+row.models=[m('measured'),m('manual')];assert.ok(ctx.perUnitControl(row).includes('（近似）'));row.models=[m('measured'),m('inferred')];assert.equal(ctx.perUnitControl(row),'');
+delete state.perUnitDefaults[row.key];row.models=[m('measured'),m('approx')];assert.ok(ctx.perUnitControl(row).includes('请选择近似值'));const manual=m('manual',{perUnit:200});row.models=[m('measured'),manual];assert.ok(ctx.perCell(row,manual).includes('（近似）'));
+const unknown=m('approx');row.models=[unknown];assert.equal(ctx.perCell(row,unknown),'未知');
+row.unit='token';const fixed=ctx.perCell(row,m('inferred'));assert.ok(!fixed.includes('manual-star')&&!fixed.includes('（近似）'));
+assert.ok(css.includes('sup.manual-star { align-self: flex-start'));
+assert.ok(app.includes(' token（近似）</span></button>'));
+console.log('Endurance source markers: measured/shared/cache, inferred superscript, manual approximation PASS');

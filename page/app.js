@@ -1009,13 +1009,13 @@
   function perUnitControl(r) {
     const models = (r.models || []).filter((m) => m.type !== "free");
     if (!models.length) return "";
-    // 有样本估算数据就完全不用近似值：选择框收起，旧的 manual 也不生效。
-    // 没有样本时，即使用户已选过近似值也保留选择框，显示所选值并可点击修改。
-    if (rowHasSample(r)) return "";
+    // 所有模型都有自身/倍率样本或固定算法时才收起选择框。
+    // 混合行的缺口仍可选择或修改近似值，不覆盖其它模型的样本。
+    if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
       return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约合 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
-        "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token</span></button>';
+        "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token（近似）</span></button>';
     }
     return perUnitChooser(r, "请选择近似值");
   }
@@ -1170,12 +1170,12 @@
       "统一换算只用于横向比较，可用量仍按实际换算率计算。";
   }
   function manualSourceTitle(source) {
-    if (source === "manual") return "手动指定的近似数值，带 * 标识";
+    if (source === "manual") return "手动指定的近似数值，标注（近似）";
     if (source === "approx") return "样本不足时后台按默认近似档（3 万 token / 额度）计算；页面上仍是「请选择近似值」";
-    if (source === "cached") return "沿用上一次刷新保存的样本估算值，带 * 标识";
+    if (source === "cached") return "沿用上一次刷新保存的本模型样本估算值";
     if (source === "special") return "供应商或额度单位已经明确的固定换算方式";
-    if (source === "shared") return "多个模型共用一份额度，按成本加权占比分摊，带 * 标识";
-    if (source === "inferred") return "按同行模型的倍率换算，不是实测值，带 * 标识";
+    if (source === "shared") return "根据本模型消耗数据与每日额度账本估算";
+    if (source === "inferred") return "按同供应商其它模型的历史样本与倍率换算，带 * 标识";
     return "根据请求与额度样本实测";
   }
   // 模型这一格：固定算法 → 样本（含沿用的估算）→ 手选近似值 × 倍率 → 未知。
@@ -1183,18 +1183,23 @@
   function perCell(r, m) {
     if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
     const fixed = fixedPerUnit(r, m) != null;
-    const chosen = rowHasSample(r) ? NaN : Number(state.perUnitDefaults[r.key]);
+    const chosen = Number(state.perUnitDefaults[r.key]);
     const hasChoice = finite(chosen) && chosen > 0;
-    if (!fixed && !samplePerUnit(m) && !hasChoice) return UNESTIMABLE_ENDURANCE;
+    if (!fixed && !samplePerUnit(m) && m.perUnitSource !== "manual" && !hasChoice) return UNESTIMABLE_ENDURANCE;
     const shown = shownPerUnit(r, m);
     if (!(shown > 0)) return UNESTIMABLE_ENDURANCE;
     const num = '<span class="mono" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shown, cnUnits())) + "</span>";
     if (fixed) return num;
-    if (samplePerUnit(m) && m.perUnitSource === "measured") return num;
-    // 折算值要带上来源说明，星号提醒它不是实测。
-    // 倍率折算与缓存值都按自己的来源说明；只有宿主标记 manual 的才写成手动近似。
-    const source = m.perUnitSource;
-    return '<span class="perv">' + num + manualStar(manualSourceTitle(source)) + "</span>";
+    // 缓存沿用原始来源：本模型样本无标记，其它模型倍率换算才加右上角星号。
+    const source = m.perUnitSource === "cached" ? (m.perUnitCachedSource || "measured") : m.perUnitSource;
+    if (source === "inferred") {
+      const from = m.perUnitFrom;
+      const title = manualSourceTitle(source) + (from ? "；基准模型 " + from.id + "（倍率 " + from.rate + "）" : "");
+      return '<span class="perv">' + num + '<sup class="manual-star" role="note" aria-label="' + esc(title) + '" title="' + esc(title) + '">*</sup></span>';
+    }
+    if (source === "manual" || (!samplePerUnit(m) && hasChoice)) return num +
+      '<span class="pu-unit" title="手动指定的近似值">（近似）</span>';
+    return num;
   }
   function perColumn(r, m) {
     return cellNum(perCell(r, m), null, null, "l", " group-start", "perUnit");

@@ -43,8 +43,8 @@ ok("图标居中", css.includes(".icon-btn { width: 32px; height: 32px; padding:
 ok("手动基线只覆盖缺口与折算值", /function applyManualPerUnit[\s\S]*?m\.type === "free" \|\| fixedPerUnit\(r, m\) != null[\s\S]*?samplePerUnit\(m\)[\s\S]*?continue/.test(app) && /m\.perUnitSource = "manual";[\s\S]*?m\.perUnitFrom = null;/.test(app));
 ok("预览本地覆盖使用安全模型引用", !/quotaLeft = m\.quotaLeft/.test(app) && /if \(row && model\)[\s\S]*?model\.quotaLeft[\s\S]*?model\.expiringAt[\s\S]*?model\.expiringLeft/.test(app));
 ok("预览手动基线也替换折算值", /const rowSample = .*SAMPLE_SOURCES\.includes\(x\.perUnitSource\)/.test(app) && /const keepSample = fixed == null && sample != null && SAMPLE_SOURCES\.includes\(sampleSource\) && sampleSource !== "special"/.test(app) && /const chosen = rowSample \? NaN : Number\(overrides\.perUnitDefaults/.test(app) && /perSource = finite\(chosen\) && chosen > 0 \? "manual" : "approx"/.test(app) && /perUnitSource: perSource,[\s\S]*?perUnitFrom,/.test(app));
-ok("近似值选择框只在有样本时收起", /function perUnitControl[\s\S]*?if \(rowHasSample\(r\)\) return "";/.test(app) && !/models\.every\(\(m\) => shownPerUnit/.test(app));
-ok("有样本时不再采用手选近似值", /const chosen = rowHasSample\(r\) \? NaN/.test(app) && /finite\(chosen\) && chosen > 0 \? chosen : DEFAULT_PER_UNIT/.test(app));
+ok("近似值选择框仅全部模型有样本或固定值时收起", app.includes('if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";'));
+ok("样本模型不被近似覆盖且混合行允许近似", app.includes('if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);') && app.includes('const chosen = Number(state.perUnitDefaults[r.key]);'));
 ok("已选近似值仍显示并可修改", app.includes('data-perunit-pick=') && app.includes('"≈ " + esc(fmtTok(chosen, cnUnits()))'));
 
 // 五轮探测 UI 已彻底移除；星号只是说明，不是按钮。

@@ -251,7 +251,8 @@ const paidCtx = (over = {}) => ctxOf({
 
 // 缓存来自真实样本，优先于页面手动近似；token 额度仍固定 1:1。
 {
-  const cache = { models: { "p|a|m": { perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - DAY } } };
+  const identity = rowOf(collect(paidCtx({ ix: ixWith(0), quota: {} }))).models[0];
+  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - DAY } } };
   const cached = rowOf(collect(paidCtx({ ix: ixWith(0), quota: {}, estimateCache: cache, perUnitDefaults: { "p|a": 100 } }))).models[0];
   eq("估算缓存先于手动近似", [cached.perUnit, cached.perUnitSource], [12345, "cached"]);
 

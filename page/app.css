@@ -243,6 +243,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 /* 折算值 + 星号：数字自己可省略，星号必须留住 */
 .num .perv { display: inline-flex; align-items: baseline; gap: 2px; max-width: 100%; min-width: 0; }
 .num .perv .mono { min-width: 0; }
+.num .perv sup.manual-star { align-self: flex-start; font-size: 0.75em; line-height: 1; }
 .num .est { flex: none; padding: 0 2px; font-size: var(--table-emphasis-size); line-height: 1; font-weight: 600; color: var(--fg-2); cursor: pointer; }
 .num .est:hover { color: var(--accent); }
 .num .sub.warn, .num .sub.expiry-warning { color: var(--warn); font-weight: 600; }

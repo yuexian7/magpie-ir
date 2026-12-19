@@ -90,14 +90,15 @@ const modelOf = (row, id) => (row?.models || []).find((m) => m.id === id) || nul
 
 // 估算缓存：样本没了也要能用上次算出来的换算率。
 {
-  const cache = { models: { "p|a|m": { perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - 86400_000 } } };
+  const identity = modelOf(rowOf(collect(ctxOf())), "m");
+  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - 86400_000 } } };
   const m = modelOf(rowOf(collect(ctxOf({ estimateCache: cache }))), "m");
   ok("缓存命中被认出", m && m.perUnitSource === "cached");
   eq("缓存换算率被沿用", m && m.perUnit, 12345);
-  const stale = { models: { "p|a|m": { perUnit: 12345, rate: 1, at: NOW - (ESTIMATE_TTL_DAYS + 1) * 86400_000 } } };
+  const stale = { models: { "p|a|m": { ...cache.models["p|a|m"], at: NOW - (ESTIMATE_TTL_DAYS + 1) * 86400_000 } } };
   const m2 = modelOf(rowOf(collect(ctxOf({ estimateCache: stale }))), "m");
   ok("过期缓存不沿用", m2 && m2.perUnitSource !== "cached");
-  const rateMismatch = { models: { "p|a|m": { perUnit: 12345, rate: 99, at: NOW } } };
+  const rateMismatch = { models: { "p|a|m": { ...cache.models["p|a|m"], rate: 99, at: NOW } } };
   const m3 = modelOf(rowOf(collect(ctxOf({ estimateCache: rateMismatch }))), "m");
   ok("倍率变了缓存不沿用", m3 && m3.perUnitSource !== "cached");
 }
