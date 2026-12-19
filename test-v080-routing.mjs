@@ -29,9 +29,9 @@ assert.equal(BUILTIN.steps.length, 5);
 // 规则 4：五个指标并列时，先最快到期/重置；没有到期或免费的最后。
 {
   const infos = {
-    a: { type: "paid", account: "a", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100, expireAt: now + H, expireLeft: 1 },
-    b: { type: "paid", account: "b", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100 },
-    c: { type: "paid", account: "c", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100, expireAt: now + 2 * H, expireLeft: 1 },
+    a: { type: "paid", account: "a", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100, expireAt: now + H, expireLeft: 1 },
+    b: { type: "paid", account: "b", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100 },
+    c: { type: "paid", account: "c", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100, expireAt: now + 2 * H, expireLeft: 1 },
   };
   const seats = [{ key: "a" }, { key: "b" }, { key: "c" }];
   for (const sort of ["pricey", "cheap", "smartest", "speed", "durable"]) {
@@ -60,7 +60,7 @@ assert.equal(BUILTIN.steps.length, 5);
 // 规则 2：价格/能力缺失的模型必须被过滤，而不是从“去掉某档”漏出去。
 {
   const infos = {
-    a: { type: "paid", account: "a", price: 0.01, intelligence: 80 },
+    a: { type: "paid", account: "a", price: 0.01, intelligence: 80, abilityRanks: { abilityIndex: 20 } },
     b: { type: "paid", account: "b" },
   };
   const pick = (rule) => {
@@ -90,8 +90,8 @@ assert.equal(BUILTIN.steps.length, 5);
   const abilityInfos = {
     b0: { type: "paid", account: "bx", releasedAt: 1000 },
     b1: { type: "paid", account: "bx", releasedAt: 2000 },
-    b2: { type: "paid", account: "by", intelligence: 80 },
-    b3: { type: "paid", account: "by", intelligence: 90 },
+    b2: { type: "paid", account: "by", intelligence: 80, abilityRanks: { abilityIndex: 20 } },
+    b3: { type: "paid", account: "by", intelligence: 90, abilityRanks: { abilityIndex: 10 } },
   };
   const abilitySeats = ["b0", "b1", "b2", "b3"].map((k) => ({ key: k }));
   const ability = strategy({ g: abilityInfos }, [step("any", "accountSmartest")]);

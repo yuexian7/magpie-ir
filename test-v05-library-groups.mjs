@@ -70,7 +70,7 @@ ok("供应商优先中档",price["中价格模型"].includes("p/mid"));
 ok("未知价格不猜档",price["价格未知模型"].includes("p/unknown"));
 const scoreRows=[{providerId:"p",models:[{id:"gpt-test",name:"GPT Test"},{id:"中文模型",name:"中文模型"},{id:"none",name:"无评分"}]}];
 groups=previewGroupPlan({id:"gp2",mode:"ability",config:{}},{rows:scoreRows,library});
-eq("能力强弱未知分组",groups.map(g=>g.name),["中能力模型","弱能力模型","能力未知模型"]);
+eq("全库排名能力强弱未知分组",groups.map(g=>g.name),["强能力模型","能力未知模型"]);
 groups=previewGroupPlan({id:"gp3",mode:"intelligence",config:{}},{rows:scoreRows,library});
 eq("智力综合加六维",groups.length,7);
 groups=previewGroupPlan({id:"gp4",mode:"productivity",config:{}},{rows:scoreRows,library});

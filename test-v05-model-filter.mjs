@@ -18,9 +18,9 @@ eq("accountSmartest 名称", MODEL_FILTER.accountSmartest.name, "各账户只留
 
 // 序号：0 便宜且强、1 中等、2 昂贵且弱、3 完全没有价格和能力数据。
 const infos = {
-  m0: { type: "freePlan", price: 0.01, intelligence: 80 },
-  m1: { type: "freePlan", price: 0.1, intelligence: 75 },
-  m2: { type: "freePlan", price: 0.6, intelligence: 50 },
+  m0: { type: "freePlan", price: 0.01, intelligence: 80, abilityRanks: { abilityIndex: 20 } },
+  m1: { type: "freePlan", price: 0.1, intelligence: 75, abilityRanks: { abilityIndex: 21 } },
+  m2: { type: "freePlan", price: 0.6, intelligence: 50, abilityRanks: { abilityIndex: 41 } },
   m3: { type: "freePlan" },
 };
 const keys = ["m0", "m1", "m2", "m3"];
@@ -61,10 +61,10 @@ eq("去掉贵模型时最便宜仍在最前", pick("dropPricey").first, 0);
 // acctA：a0 便宜弱、a1 贵弱；acctB：a2 便宜强、a3 中等偏强。
 const acctKeys = ["a0", "a1", "a2", "a3"];
 const acctInfos = {
-  a0: { type: "paid", price: 0.1, intelligence: 50 },
-  a1: { type: "paid", price: 0.9, intelligence: 50 },
-  a2: { type: "paid", price: 0.2, intelligence: 90 },
-  a3: { type: "paid", price: 0.7, intelligence: 40 },
+  a0: { type: "paid", price: 0.1, intelligence: 50, abilityRanks: { abilityIndex: 41 } },
+  a1: { type: "paid", price: 0.9, intelligence: 50, abilityRanks: { abilityIndex: 41 } },
+  a2: { type: "paid", price: 0.2, intelligence: 90, abilityRanks: { abilityIndex: 1 } },
+  a3: { type: "paid", price: 0.7, intelligence: 40, abilityRanks: { abilityIndex: 42 } },
 };
 const acctOfSeat = { a0: "acctA", a1: "acctA", a2: "acctB", a3: "acctB" };
 const acctSeats = acctKeys.map((k) => ({ key: k, provider: "p", model: k, account: acctOfSeat[k] }));

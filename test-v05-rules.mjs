@@ -25,11 +25,11 @@ eq("旧规则迁移",normalizeSchemes([{id:"x",name:"旧",steps:[{main:"paid",su
 
 const now=Date.now(),H=3600000,D=86400000;
 const infos=[
- {type:"free",price:0,intelligence:90,context:300000,totalTokens:100,perUnit:100,ttft:50,account:"a"},
- {type:"free",price:0,intelligence:70,context:200000,totalTokens:200,perUnit:200,ttft:20,account:"a"},
- {type:"freePlan",price:0.02,intelligence:80,expireAt:now+H,expireLeft:10,expireTokens:1000,totalTokens:5000,account:"b"},
- {type:"plan",price:0.2,intelligence:75,expireAt:now+2*D,expireLeft:20,expireTokens:2000,totalTokens:4000,account:"c"},
- {type:"paid",price:0.5,intelligence:65,totalTokens:300,perUnit:500,account:"d"},
+ {type:"free",price:0,intelligence:90,abilityRanks:{abilityIndex:10},context:300000,totalTokens:100,perUnit:100,ttft:50,account:"a"},
+ {type:"free",price:0,intelligence:70,abilityRanks:{abilityIndex:40},context:200000,totalTokens:200,perUnit:200,ttft:20,account:"a"},
+ {type:"freePlan",price:0.02,intelligence:80,abilityRanks:{abilityIndex:20},expireAt:now+H,expireLeft:10,expireTokens:1000,totalTokens:5000,account:"b"},
+ {type:"plan",price:0.2,intelligence:75,abilityRanks:{abilityIndex:30},expireAt:now+2*D,expireLeft:20,expireTokens:2000,totalTokens:4000,account:"c"},
+ {type:"paid",price:0.5,intelligence:65,abilityRanks:{abilityIndex:50},totalTokens:300,perUnit:500,account:"d"},
  {type:"paid",price:null,intelligence:null,totalTokens:null,perUnit:null,account:"e"}
 ];
 function run(steps,indices=[0,1,2,3,4,5],src=infos){
@@ -56,12 +56,12 @@ eq("并列按顺序",run([step("any","any","any","smartest")],[1,1]),[0,1]);
 // 指标保持路由组原顺序；后面的规则只处理剩下的模型。
 // 0=C(强) 1=A 2=B(A=B 并列) 为免费；3=D 4=E 5=F 为付费。
 const multiInfos=[
- {type:"free",price:0,intelligence:95,account:"x"},
- {type:"free",price:0,intelligence:60,account:"y"},
- {type:"free",price:0,intelligence:60,account:"z"},
- {type:"paid",price:0.5,intelligence:70,account:"p"},
- {type:"paid",price:0.2,intelligence:50,account:"q"},
- {type:"paid",price:0.9,intelligence:40,account:"r"},
+ {type:"free",price:0,intelligence:95,abilityRanks:{abilityIndex:5},account:"x"},
+ {type:"free",price:0,intelligence:60,abilityRanks:{abilityIndex:60},account:"y"},
+ {type:"free",price:0,intelligence:60,abilityRanks:{abilityIndex:60},account:"z"},
+ {type:"paid",price:0.5,intelligence:70,abilityRanks:{abilityIndex:40},account:"p"},
+ {type:"paid",price:0.2,intelligence:50,abilityRanks:{abilityIndex:70},account:"q"},
+ {type:"paid",price:0.9,intelligence:40,abilityRanks:{abilityIndex:80},account:"r"},
 ];
 eq("免费并列按原顺序，付费随后",run([step("free","any","any","smartest"),step("paid","any","any","order")],[0,1,2,3,4,5],multiInfos),[0,1,2,3,4,5]);
 eq("后一条规则对剩余模型按指标重排",run([step("free","any","any","order"),step("paid","any","any","pricey")],[0,1,2,3,4,5],multiInfos),[0,1,2,5,3,4]);

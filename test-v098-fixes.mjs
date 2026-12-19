@@ -8,7 +8,8 @@ const start=app.indexOf('  function newestModelFirst('),end=app.indexOf('  funct
 const ctx={};vm.runInNewContext(app.slice(start,end)+';this.sort=newestModelFirst;',ctx);
 assert.deepEqual([{id:'old',releaseDate:'2025-01-01'},{id:'unknown'},{id:'new',releaseDate:'2026-02-01'}].sort(ctx.sort).map(m=>m.id),['new','old','unknown']);
 const a=app.indexOf('  function groupProviderBuckets('),b=app.indexOf('  function openGroupModelPicker(',a);vm.runInNewContext(app.slice(a,b)+';this.buckets=groupProviderBuckets;',ctx);
-const buckets=ctx.buckets([{id:'a',providerId:'A',abilityIndex:80,releaseDate:'2026-01-01'},{id:'b',providerId:'B',abilityIndex:90,releaseDate:'2025-01-01'},{id:'c',providerId:'C',abilityIndex:80,releaseDate:'2026-02-01'}]);
+// Buckets rank by library abilityRanks (smaller wins); exponent values must not reorder them.
+const buckets=ctx.buckets([{id:'a',providerId:'A',abilityIndex:99,abilityRanks:{abilityIndex:2},releaseDate:'2026-01-01'},{id:'b',providerId:'B',abilityIndex:10,abilityRanks:{abilityIndex:1},releaseDate:'2025-01-01'},{id:'c',providerId:'C',abilityIndex:50,abilityRanks:{abilityIndex:2},releaseDate:'2026-02-01'}]);
 assert.equal(buckets.map(g=>g.id).join(','),'B,C,A');
 assert.ok((host+classify).includes('m.realModelCandidates = matched.candidates'));
 assert.ok(host.includes('visibleGroups.filter(g => g.hidden !== true)'));

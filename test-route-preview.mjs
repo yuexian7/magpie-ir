@@ -20,9 +20,9 @@ const groups = [
   { id: "cycle-b", name: "循环 B", placed: ["group/cycle-a", "q/m3"] },
 ];
 const modelInfo = {
-  "p|m1": { type: "paid", account: "a1", model: "m1", price: 8, intelligence: 70, ttft: 300, left: 100, expireAt: now + DAY },
-  "p|m2": { type: "paid", account: "a1", model: "m2", price: 2, intelligence: 90, ttft: 200, left: 300, expireAt: now + 2 * DAY },
-  "q|m3": { type: "paid", account: "a2", model: "m3", price: 5, intelligence: 80, ttft: 100, left: 200, expireAt: now + 3 * DAY },
+  "p|m1": { type: "paid", account: "a1", model: "m1", price: 8, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 300, left: 100, expireAt: now + DAY },
+  "p|m2": { type: "paid", account: "a1", model: "m2", price: 2, intelligence: 90, abilityRanks: { abilityIndex: 10 }, ttft: 200, left: 300, expireAt: now + 2 * DAY },
+  "q|m3": { type: "paid", account: "a2", model: "m3", price: 5, intelligence: 80, abilityRanks: { abilityIndex: 20 }, ttft: 100, left: 200, expireAt: now + 3 * DAY },
 };
 const schemes = [
   { slug: "intel", name: "聪明优先", enabled: true, steps: [step("any", "any", "any", "smartest")] },
@@ -39,7 +39,7 @@ const routingData = {
       q: { type: "paid", account: "a2", model: "m3", price: 1, intelligence: 1, left: 1 },
     },
   },
-  providers: { p: { type: "paid", account: "a1", model: "representative", price: 4, intelligence: 85 }, q: modelInfo["q|m3"] },
+  providers: { p: { type: "paid", account: "a1", model: "representative", price: 4, intelligence: 85, abilityRanks: { abilityIndex: 15 } }, q: modelInfo["q|m3"] },
   modelInfo,
   schemes,
 };
@@ -163,7 +163,7 @@ assert.equal(hidden.models[0].placed, "h/m");
 
 // 运行时与预览一致：单条排序规则把全部候选排进结果；explain 给出全部规则候选。
 const runtime = make({
-  pools: { "group/rt": { p: { type: "paid", intelligence: 10 }, q: { type: "paid", intelligence: 20 } } },
+  pools: { "group/rt": { p: { type: "paid", intelligence: 10, abilityRanks: { abilityIndex: 90 } }, q: { type: "paid", intelligence: 20, abilityRanks: { abilityIndex: 80 } } } },
   providers: {},
   schemes: [{ slug: "intel", enabled: true, steps: [step("any", "any", "any", "smartest")] }],
 });
@@ -186,7 +186,7 @@ assert.deepEqual(unknownRuntime.intel.explain("group/unknown", unknownSeats).rul
 
 // placed 使用 apiId、modelInfo 使用内部 id 时仍要命中正确的逐模型信息。
 const apiAlias = computeRoutePreview({
-  routingData: { modelInfo: { "p|internal": { type: "paid", model: "api-model", apiId: "api-model", intelligence: 77 } } },
+  routingData: { modelInfo: { "p|internal": { type: "paid", model: "api-model", apiId: "api-model", intelligence: 77, abilityRanks: { abilityIndex: 27 } } } },
   groups: [{ id: "alias", placed: ["p/api-model"] }],
   schemes,
   groupId: "alias",
@@ -196,7 +196,7 @@ assert.deepEqual(apiAlias.rules.intel[0].selected, [0]);
 
 // 旧 host 快照兼容：无 modelInfo 时，匹配模型才用池数据，其余保留候选。
 const legacy = computeRoutePreview({
-  routingData: { pools: { "group/legacy": { p: { type: "paid", model: "m1", intelligence: 10 } } }, providers: { q: { type: "paid", model: "other", intelligence: 20 } } },
+  routingData: { pools: { "group/legacy": { p: { type: "paid", model: "m1", intelligence: 10, abilityRanks: { abilityIndex: 90 } } } }, providers: { q: { type: "paid", model: "other", intelligence: 20, abilityRanks: { abilityIndex: 80 } } } },
   groups: [{ id: "legacy", placed: ["p/m1", "p/m2", "q/other"] }],
   schemes,
   groupId: "legacy",

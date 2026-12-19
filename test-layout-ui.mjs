@@ -40,7 +40,7 @@ assert.equal(app.includes("规则指标"), false, "规则指标列已由模型�
 assert.equal(app.includes("<th>1额度约合</th>"), false);
 assert.ok(app.includes('<col class="rp-i">'), "序号列必须用 colgroup 固定成窄列");
 assert.ok(css.includes(".rp-table col.rp-i { width: 3%; }"), "序号列宽度必须固定");
-assert.ok(app.includes("class=\"rp-ability\">") && app.includes("+ability.toFixed(1)"), "模型能力列只显示数字");
+assert.ok(app.includes("class=\"rp-ability\">") && app.includes("finite(ability) ? esc(ability)"), "模型能力排名列只显示整数名次");
 assert.equal(app.includes("function previewMetric"), false, "预览不再需要规则指标列");
 assert.ok(app.includes("class=\"rp-speed\"> ' + Math.round(model.info.tps) + 'tok/s"), "有速度时在模型名旁标 tok/s");
 assert.ok(app.includes("fallback.length") && app.includes("4 · 最终排序"), "剩余顺序与每规则最终排序必须保留");
@@ -159,15 +159,15 @@ const computeGroupPreview = factory(
 const now = Date.now();
 const H = 3600000, D = 86400000;
 const infos = [
-  { type: "free", price: 0, intelligence: 90, account: "a" },
-  { type: "free", price: 0, intelligence: 60, account: "b" },
-  { type: "freePlan", price: 0.02, intelligence: 80, expireAt: now + H, expireLeft: 10, expireTokens: 1000, totalTokens: 5000, account: "c" },
-  { type: "plan", price: 0.2, intelligence: 75, expireAt: now + 2 * D, expireLeft: 20, expireTokens: 2000, totalTokens: 4000, account: "d" },
-  { type: "paid", price: 0.5, intelligence: 65, totalTokens: 300, perUnit: 500, account: "e" },
+  { type: "free", price: 0, intelligence: 90, abilityRanks: { abilityIndex: 10 }, account: "a" },
+  { type: "free", price: 0, intelligence: 60, abilityRanks: { abilityIndex: 60 }, account: "b" },
+  { type: "freePlan", price: 0.02, intelligence: 80, abilityRanks: { abilityIndex: 20 }, expireAt: now + H, expireLeft: 10, expireTokens: 1000, totalTokens: 5000, account: "c" },
+  { type: "plan", price: 0.2, intelligence: 75, abilityRanks: { abilityIndex: 30 }, expireAt: now + 2 * D, expireLeft: 20, expireTokens: 2000, totalTokens: 4000, account: "d" },
+  { type: "paid", price: 0.5, intelligence: 65, abilityRanks: { abilityIndex: 50 }, totalTokens: 300, perUnit: 500, account: "e" },
   { type: "paid", price: null, intelligence: null, totalTokens: null, perUnit: null, account: "f" },
-  { type: "paid", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100, expireAt: now + H, expireLeft: 1, account: "g" },
-  { type: "paid", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100, account: "h" },
-  { type: "paid", price: 0.1, intelligence: 70, ttft: 100, perUnit: 100, expireAt: now + 2 * H, expireLeft: 1, account: "i" },
+  { type: "paid", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100, expireAt: now + H, expireLeft: 1, account: "g" },
+  { type: "paid", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100, account: "h" },
+  { type: "paid", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, ttft: 100, perUnit: 100, expireAt: now + 2 * H, expireLeft: 1, account: "i" },
 ];
 const models = infos.map((info, i) => ({ placed: "p/m" + i, provider: "p" + i, model: "m" + i, entryModel: "m" + i, info }));
 const pool = Object.fromEntries(infos.map((x, i) => ["p" + i, x]));
@@ -212,7 +212,7 @@ const twoMissing = computeGroupPreview({ id: "g", models: [
   { placed: "p/b", provider: "p", model: "b", entryModel: "b", info: { type: "paid", price: null, account: "2", expireAt: now + H, expireLeft: 5 } },
 ], routingData: { modelInfo: { "p/a": { type: "paid", price: null, account: "1" }, "p/b": { type: "paid", price: null, account: "2", expireAt: now + H, expireLeft: 5 } } }, nowMs: now }, { steps: [step("any", "any", "any", "cheap"), step()] });
 assert.deepEqual(twoMissing.order, [0, 1], "缺主指标不借到期时间重排，保持原顺序在末尾");
-const staged = one({ type: "plan", price: 0.1, intelligence: 70, account: "x" }, [step("plan", "any", "any", "smartest"), step()]);
+const staged = one({ type: "plan", price: 0.1, intelligence: 70, abilityRanks: { abilityIndex: 40 }, account: "x" }, [step("plan", "any", "any", "smartest"), step()]);
 assert.equal(staged.stages.length, 2, "每条规则都要有逐阶段数据");
 assert.deepEqual(Object.keys(staged.stages[0]).sort(), ["account", "billing", "filter", "final", "index", "input", "sort"]);
 assert.ok(staged.stages[0].final.every((idx) => staged.stages[0].sort.includes(idx)), "阶段最终顺序必须是本规则候选的子集");

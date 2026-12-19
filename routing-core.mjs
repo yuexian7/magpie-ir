@@ -1,7 +1,7 @@
 // magpie 中间件策略核心。moejs 只支持保守 ES6：不使用展开、可选链、Map/Set。
 // DATA 由 host.js 生成；本文件不做 IO，单次决策只遍历当前候选模型。
 import { priceTier as classifyPrice, abilityTier as classifyAbility } from "./lib/classification.mjs";
-import { abilityValue, normalizeAbilitySource } from "./lib/ability-sources.mjs";
+import { abilityRankValue, normalizeAbilitySource } from "./lib/ability-sources.mjs";
 var HOUR = 3600000;
 var DAY = 86400000;
 
@@ -158,8 +158,7 @@ export function make(DATA) {
     if (rule === "pricey") return finite(x.price) ? -x.price : x.type === "free" ? 0 : null;
     if (rule === "cheap") return x.type === "free" ? 0 : finite(x.price) ? x.price : null;
     if (rule === "smartest") {
-      var ability = abilityValue(x, abilitySource);
-      return ability == null ? null : -ability;
+      return abilityRankValue(x, abilitySource);
     }
     if (rule === "speed") return finite(x.ttft) && x.ttft > 0 ? x.ttft : null;
     if (rule === "durable") return finite(x.perUnit) && x.perUnit > 0 ? -x.perUnit : null;
@@ -172,14 +171,14 @@ export function make(DATA) {
   }
   // 规则 2「模型筛选」：按价格档 / 能力档剔除或只留。
   // 采用设置中已保存的分类分界；默认缓存读取价 ≥0.2 贵、≤0.03 便宜，
-  // 能力 ≥80 强、<70 弱。两条方向都必须
+  // 排名前20强、40之后弱。两条方向都必须
   // 过滤缺数据的模型；未知价格/能力不能被当成“反正不属于这一档”。
   function priceTier(x) {
     return classifyPrice(x, DATA && DATA.classification);
   }
   function abilityTier(x, abilitySource) {
-    // 只投影本次方案的能力值，不改共享模型的 intelligence。
-    return classifyAbility({ intelligence: abilityValue(x, abilitySource) }, DATA && DATA.classification);
+    // 只投影本次方案的排名，不改共享模型的指数。
+    return classifyAbility({ abilityRank: abilityRankValue(x, abilitySource) }, DATA && DATA.classification);
   }
   var MODEL_FILTER_TIER = {
     Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
@@ -219,7 +218,7 @@ export function make(DATA) {
         else if (x.rate === best) candidates.push(idx);
       }
     } else if (sort === "smartest") {
-      // 没有能力指数时取模型库里的发布日期，越新越强；发布日期也缺才随机。
+      // 没有能力排名时取模型库里的发布日期，越新越强；发布日期也缺才随机。
       for (i = 0; i < indices.length; i++) {
         idx = indices[i]; x = infos[idx] || {};
         if (!finite(x.releasedAt) || x.releasedAt <= 0) continue;

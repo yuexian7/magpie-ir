@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.14.0";
+const VERSION = "0.15.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -540,6 +540,7 @@ function seatInfo(m) {
     outputPrice: m.outputPrice,
     intelligence: m.intelligence,
     abilityScores: m.abilityScores,
+    abilityRanks: m.abilityRanks,
     releasedAt: m.releasedAt ?? null,
     account: m.account,
     model: m.id || m.apiId,

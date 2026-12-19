@@ -181,17 +181,17 @@
   const RESERVED_KEYS = ["Smart", "smart", "endurance"];
   const COLS4 = ["billing", "account", "filter", "sort"];
   const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
-  const ABILITY_SOURCE_LABELS = { abilityIndex: "总能力指数", intelligenceScore: "智力综合", productivityScore: "应用综合", coding: "编程", reasoning: "推理", agentic: "智能体能力", knowledge: "知识", safety: "安全", multimodal: "多模态", software: "代码工程", visual: "视觉", agentWorkflow: "智能体工作流", dataAnalysis: "数据分析", deepResearch: "深度研究", contentCreation: "内容创作" };
+  const ABILITY_SOURCE_LABELS = { abilityIndex: "总能力排名", intelligenceScore: "智力综合排名", productivityScore: "应用综合排名", coding: "编程排名", reasoning: "推理排名", agentic: "智能体能力排名", knowledge: "知识排名", safety: "安全排名", multimodal: "多模态排名", software: "代码工程排名", visual: "视觉排名", agentWorkflow: "智能体工作流排名", dataAnalysis: "数据分析排名", deepResearch: "深度研究排名", contentCreation: "内容创作排名" };
   function schemeAbilitySource(s) {
     return typeof s?.abilitySource === "string" && Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, s.abilitySource) ? s.abilitySource : "abilityIndex";
   }
   function schemeAbilityValue(info, source) {
-    const value = source === "abilityIndex" ? info?.intelligence : info?.abilityScores?.[source];
-    return typeof value === "number" && Number.isFinite(value) ? value : null;
+    const value = info?.abilityRanks?.[source];
+    return typeof value === "number" && Number.isFinite(value) && value >= 1 && Number.isInteger(value) ? value : null;
   }
   function abilitySourceControl(s) {
     const selected = schemeAbilitySource(s);
-    return '<label class="scheme-ability"><span>能力比较来源</span><select data-act="ability-source" aria-label="能力比较来源">' +
+    return '<label class="scheme-ability"><span>排名比较来源（名次越小越优）</span><select data-act="ability-source" aria-label="排名比较来源">' +
       Object.entries(ABILITY_SOURCE_LABELS).map(([key, name]) => '<option value="' + key + '"' + (key === selected ? ' selected' : '') + '>' + esc(name) + '</option>').join('') +
       '</select></label>';
   }
@@ -1360,18 +1360,25 @@
     return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
+    // 与 isRankingVariant 使用同一词边界；只看供应商原始身份，不能用自动候选洗掉变种标记。
+    const isOriginalRankingVariant = model => [model?.name, model?.id, model?.apiId].some(name => /(?:^|[\s/_.()\[\]-])(?:fast|high[\s_-]*speed|ultra[\s_-]*speed|legal|health[\s_-]*care|medical|mopd)(?=$|[\s/_.()\[\]-])/i.test(String(name || "")));
     const entries=state.data?.modelLibraryEntries||[];
     for(const r of state.data?.rows||[])for(const m of r.models||[]) {
       const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.providerId+"||"+m.id]||state.actualModels[r.key+"|"+m.id];
       const automatic=entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]))||null;
-      const entry=(manual?.id?entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id):null)||automatic;
+      const manualEntry=manual?.id?entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id):null;
+      const entry=manualEntry||automatic;
       m.actual=manual||null;m.realModel=entry;m.libraryId=entry?.id||null;
-      // 所有维度取实际匹配条目；手动评分仅覆盖总能力，不覆写维度。
+      // 排名只取实际匹配库条目；人工指数不参与排名，未收录变种无排名。
+      m.abilityRanks = entry?.abilityRanks ? { ...entry.abilityRanks } : {};
+      // 库外 fast 等变种仍可借自动匹配读取指数/价格，但只有明确且有效的人工实际模型映射能取得排名。
+      if (!manualEntry && isOriginalRankingVariant(m)) m.abilityRanks = {};
+      // 指数仍用于续航页展示，手动评分仅覆盖总能力，不覆写维度。
       m.abilityScores={abilityIndex:finite(entry?.abilityIndex)?entry.abilityIndex:null,intelligenceScore:finite(entry?.intelligenceScore)?entry.intelligenceScore:null,productivityScore:finite(entry?.productivityScore)?entry.productivityScore:null};
       for(const key of ["coding","reasoning","agentic","knowledge","safety","multimodal"]){const v=entry?.dimensions?.intellect?.[key];m.abilityScores[key]=finite(v)?v:null;}
       for(const key of ["software","visual","agentWorkflow","dataAnalysis","deepResearch","contentCreation"]){const v=entry?.dimensions?.production?.[key];m.abilityScores[key]=finite(v)?v:null;}
       // Mirror modelMetrics: automatic matching keeps provider cost priority; manual comparison uses library prices.
-      const providerCost=manual?.id?null:m.cost;
+      const providerCost=manualEntry?null:m.cost;
       const providerRead=finite(providerCost?.cache?.read)&&providerCost.cache.read>0?providerCost.cache.read:null;
       const libraryRead=finite(entry?.prices?.usd?.cacheRead)&&entry.prices.usd.cacheRead>0?entry.prices.usd.cacheRead:null;
       const free=m.type==="free"||m.free===true;
@@ -1383,7 +1390,7 @@
       const ability=state.abilityScores[modelKeyOf(r,m)]||state.abilityScores[callLimitKeyOf(r,m)];
       m.intelligence=ability&&finite(Number(ability.value))?Number(ability.value):m.libraryAbility;
       m.abilitySource=ability?"manual":"library";
-      m.context=manual?entry.context??m.providerContext:m.providerContext??entry.context;m.releaseDate=entry.releaseDate||"";m.releasedAt=Date.parse(entry.releaseDate||"")||null;
+      m.context=manualEntry?entry.context??m.providerContext:m.providerContext??entry.context;m.releaseDate=entry.releaseDate||"";m.releasedAt=Date.parse(entry.releaseDate||"")||null;
     }
   }
   function chooseRealModel(r,m,entry) {
@@ -2603,10 +2610,10 @@
   // 纯函数：group 由调用方附上 routingData / rows / overrides / nowMs / ruleColumns。
   // 不读写 DOM，不调用宿主，也不修改任何输入。
   function computeGroupPreview(group, scheme) {
-    // 每次预览独立取来源，不改共享 intelligence，不影响额度页或其它方案。
+    // 每次预览独立取库排名，不改共享指数，不影响续航页或其它方案。
     const sources = ["abilityIndex","intelligenceScore","productivityScore","coding","reasoning","agentic","knowledge","safety","multimodal","software","visual","agentWorkflow","dataAnalysis","deepResearch","contentCreation"];
     const abilitySource = sources.includes(scheme?.abilitySource) ? scheme.abilitySource : "abilityIndex";
-    const abilityOf = (info) => { const v = abilitySource === "abilityIndex" ? info?.intelligence : info?.abilityScores?.[abilitySource]; return finite(v) ? v : null; };
+    const abilityOf = (info) => { const v = info?.abilityRanks?.[abilitySource]; return finite(v) && v >= 1 && Number.isInteger(v) ? v : null; };
     const routingData = group.routingData || {};
     const classification = group.classification || routingData.classification;
     const rows = Array.isArray(group.rows) ? group.rows : [];
@@ -2692,6 +2699,7 @@
           outputPrice: model.outputPrice ?? info.outputPrice,
           intelligence: model.intelligence,
           abilityScores: model.abilityScores ?? info.abilityScores,
+          abilityRanks: model.abilityRanks || {},
           ttft: model.ttft ?? info.ttft,
           tps: model.tps ?? info.tps,
           releasedAt: model.releasedAt ?? info.releasedAt,
@@ -2731,7 +2739,7 @@
       return window.IRClassification.priceTier(info, classification);
     };
     const abilityTierOf = (info) => {
-      return window.IRClassification.abilityTier({ intelligence: abilityOf(info) }, classification);
+      return window.IRClassification.abilityTier({ abilityRank: abilityOf(info) }, classification);
     };
     const MODEL_FILTER_TIER = {
       Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
@@ -2758,7 +2766,7 @@
       if (rule === "totalEnduranceLeast") return finite(total) && total > 0 ? total : null;
       if (rule === "pricey") return finite(info.price) ? -info.price : info.type === "free" ? 0 : null;
       if (rule === "cheap") return info.type === "free" ? 0 : finite(info.price) ? info.price : null;
-      if (rule === "smartest") { const ability = abilityOf(info); return ability != null ? -ability : null; }
+      if (rule === "smartest") return abilityOf(info);
       if (rule === "speed") return finite(info.ttft) && info.ttft > 0 ? info.ttft : null;
       if (rule === "durable") return finite(info.perUnit) && info.perUnit > 0 ? -info.perUnit : null;
       return null;
@@ -3002,7 +3010,7 @@
       const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
       return '<tr><td class="rp-i">' + position + '</td><td class="rp-p">' + previewModelCell(model) + originLabel + '</td>' +
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
-        '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(+ability.toFixed(1)) : '<span class="dim">—</span>') + '</td></tr>';
+        '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(ability) : '<span class="dim">—</span>') + '</td></tr>';
     };
     const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>' + esc(ABILITY_SOURCE_LABELS[schemeAbilitySource(s)]) + '</th></tr>';
     const tableFor = (indices, final = false, origin = false) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k, final, origin)).join('') + '</tbody></table>';
@@ -3142,7 +3150,7 @@
   });
 
   // ── 路由组批量方案 ──────────────────────────────────
-  const GROUP_MODES = [["model","按模型名"],["price","按高、中、低三档价格"],["ability","按强、中、弱三档能力评分"],["intelligence","按模型智力排名（综合 + 6 维）"],["productivity","按应用场景排名（综合 + 6 维）"]];
+  const GROUP_MODES = [["model","按模型名"],["price","按高、中、低三档价格"],["ability","按强、中、弱三档能力排名"],["intelligence","按模型智力排名（综合 + 6 维，仅收录模型）"],["productivity","按应用场景排名（综合 + 6 维，仅收录模型）"]];
   const REASONING_LEVELS = ["none","minimal","low","medium","high","xhigh","max"];
   function cleanGroupPlans() {
     return state.groupPlans.map((p) => ({ id:p.id, name:p.name, mode:p.mode, useGroups:p.useGroups===true, collapsed:p.collapsed!==false,
@@ -3297,9 +3305,9 @@
   }
   function groupProviderBuckets(entries) {    const buckets=new Map();
     for(const m of entries){const key=m.providerId||m.providerName||"unknown";if(!buckets.has(key))buckets.set(key,{id:key,name:m.providerName||key,models:[]});buckets.get(key).models.push(m);}
-    const best=g=>Math.max(-1,...g.models.map(m=>m.abilityIndex??-1));
+    const best=g=>Math.min(Infinity,...g.models.map(m=>{const rank=m.abilityRanks?.abilityIndex;return Number.isInteger(rank)&&rank>0?rank:Infinity;}));
     const latest=g=>Math.max(0,...g.models.map(m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0));
-    return [...buckets.values()].sort((a,b)=>best(b)-best(a)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>({...g,models:g.models.sort(newestModelFirst)}));
+    return [...buckets.values()].sort((a,b)=>best(a)-best(b)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>({...g,models:g.models.sort(newestModelFirst)}));
   }
   function updateGroupSave(id) {const g=state.data?.currentGroups?.find(g=>String(g.id)===id);const button=document.querySelector('[data-group-model-save="'+CSS.escape(id)+'"]');if(button&&g)button.hidden=!groupChanged(g);}
   function groupSelectProvider(picked,providerModels,on) {const next=new Set(picked);for(const m of providerModels){if(on)next.add(m.id);else next.delete(m.id);}return next;}
@@ -4312,14 +4320,14 @@
       const equal = c[key + "Equal"] === true;
       const source = c[key + "Source"];
       const select = price ? '<select data-classification="' + key + 'Source" aria-label="' + title + '价格来源">' + [["cacheRead", "缓存读取价"], ["input", "输入价"], ["output", "输出价"]].map(([v, t]) => '<option value="' + v + '"' + (source === v ? " selected" : "") + ">" + t + "</option>").join("") + "</select>" : "";
-      return '<div class="set-row classification-row"><div class="lbl"><b>' + title + "</b><span>" + (price ? "美元 / 百万 token" : "模型能力评分 · 0–100") + "</span></div>" + select +
+      return '<div class="set-row classification-row"><div class="lbl"><b>' + title + "</b><span>" + (price ? "美元 / 百万 token" : "模型库能力排名 · 正整数，名次越小越优") + "</span></div>" + select +
         '<select data-classification="' + key + 'Equal" aria-label="' + title + '边界是否含等号"><option value="false"' + (!equal ? " selected" : "") + ">" + (high ? "&gt;" : "&lt;") + '</option><option value="true"' + (equal ? " selected" : "") + ">" + (high ? "≥" : "≤") + "</option></select>" +
-        '<input type="number" data-classification="' + key + '" value="' + esc(c[key]) + '" min="0"' + (price ? ' step="any"' : ' max="100" step="any"') + ' aria-label="' + title + '分界值"></div>';
+        '<input type="number" data-classification="' + key + '" value="' + esc(c[key]) + '"' + (price ? ' min="0" step="any"' : ' min="1" step="1"') + ' aria-label="' + title + '分界值"></div>';
     };
     return '<section class="set-group classification-group"><div class="set-group-head"><h2>模型分类分界</h2><button class="btn primary" type="button" data-classification-save' + (dirty || classificationSaving ? "" : " hidden") + (classificationSaving ? " disabled" : "") + ">" + (classificationSaving ? "保存中…" : "保存") + "</button></div>" +
-      '<div class="set-group-body">' + row("strong", "强能力", true, false) + row("weak", "弱能力", false, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
+      '<div class="set-group-body">' + row("strong", "强能力排名", false, false) + row("weak", "弱能力排名", true, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
       '<p class="setting-note" id="classificationSummary">' + (dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。") + "</p>" +
-      '<p class="setting-note">强、弱之间为中能力；贵、便宜之外为中价格。贵与便宜可分别选价格来源；两边同时命中时归为贵。缺少所选价格或能力的模型归为未知，免费模型始终归为便宜。默认强 ≥80、弱 &lt;70；贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
+      '<p class="setting-note">强、弱之间为中能力；贵、便宜之外为中价格。强弱筛选、预览与批量能力分组均使用模型库排名；人工能力指数不影响排名，续航页仍显示指数。无排名的变种归为未知，不进入能力维度排行。旧能力分界自动迁移为默认排名分界，价格设置保留。贵与便宜可分别选价格来源；两边同时命中时归为贵。缺少所选价格或排名的模型归为未知，免费模型始终归为便宜。默认强 ≤20、弱 &gt;40；贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
   }
   function classificationInput(e) {
     const el = e.target.closest("[data-classification]");

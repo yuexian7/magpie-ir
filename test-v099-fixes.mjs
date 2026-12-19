@@ -15,9 +15,10 @@ const models=[{id:'new',releaseDate:'2026-12-01'},{id:'boundary',releasedAt:new 
 assert.equal(ctx.pick(models,'',now).map(x=>x.id).join(','),'new,boundary');
 for(const id of ['old','unknown','future'])assert.equal(ctx.pick(models,id,now)[0].id,id);
 const scores=[69.99,70,75,79.99,80,90,null];
-for(const [tier,expected] of [['Weak',[0]],['MidAbility',[1,2,3]],['Strong',[4,5]]]){
+const ranks=[50,41,40,39,21,20,null];
+for(const [tier,expected] of [['Weak',[0,1]],['MidAbility',[2,3,4]],['Strong',[5]]]){
  const seats=scores.map((_,i)=>({key:'p'+i}));
- const pool=Object.fromEntries(scores.map((intelligence,i)=>['p'+i,{type:'paid',intelligence}]));
+ const pool=Object.fromEntries(scores.map((intelligence,i)=>['p'+i,{type:'paid',intelligence,abilityRanks:{abilityIndex:ranks[i]}}]));
  const fn=make({pools:{g:pool},schemes:[{slug:'s',enabled:true,steps:[{billing:'any',account:'keep'+tier,filter:'any',sort:'order'}]}]}).s;
  assert.deepEqual(fn.explain('g',seats).rules[0].selected,expected);
 }
@@ -46,4 +47,4 @@ for(const statuses of [[499,200],[499,499],[401]]){
   if(job.phase==='done'){assert.equal(job.requestsDone,3);assert.equal(job.failed,0);assert.equal(job.httpStatus,null);}
  }finally{await gw.close();}
 }
-console.log('v0.9.9 recent/search picker, scrolling, ellipsis, 80/70 boundaries, HTTP/SSE 499 and serial Chromium retry PASS');
+console.log('v0.9.9 recent/search picker, scrolling, ellipsis, rank 20/21/39/40/41/50 boundaries, HTTP/SSE 499 and serial Chromium retry PASS');

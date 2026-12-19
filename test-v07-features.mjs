@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { collect, emptyIndex, APPROX_DEFAULT, ESTIMATE_TTL_DAYS, decisionModel, decisionProvider } from "./lib/endurance.mjs";
 import { fingerprintRecord, FP_TOP, FP_HISTORY, ROUND_SIZE } from "./lib/fingerprint.mjs";
 import { createModelIndex, modelMetrics } from "./lib/model-library.mjs";
+import { rankModelLibrary } from "./lib/ability-ranks.mjs";
 
 let pass = 0, fail = 0;
 function ok(name, value) { if (value) pass++; else { fail++; console.log("FAIL", name); } }
@@ -346,6 +347,7 @@ const libFixture = {
     { id: "m-actual", name: "M 实际", prices: { usd: { cacheRead: 9 } }, abilityIndex: 90 },
   ],
 };
+rankModelLibrary(libFixture);
 const libIndex = createModelIndex(libFixture);
 eq("原 ID 按原厂价格", modelMetrics({ id: "m" }, libIndex.lookup({ id: "m" })).price, 1);
 const probeRow = { id: "m", name: "M" };
@@ -353,6 +355,9 @@ const withActual = { ...probeRow, id: "m-actual", apiId: "m-actual", name: "M �
 const metricsActual = modelMetrics(withActual, libIndex.lookup(withActual));
 eq("实际模型换成它自己的价格", metricsActual.price, 9);
 eq("实际模型换成它自己的能力分（abilityIndex）", metricsActual.intelligence, 90);
+eq("实际模型保留用于排名路由的全库名次", metricsActual.abilityRanks.abilityIndex, 1);
+eq("原厂模型的续航指数不被排名替换", modelMetrics({ id: "m" }, libIndex.lookup({ id: "m" })).intelligence, 10);
+eq("原厂模型按全库指数另存排名", modelMetrics({ id: "m" }, libIndex.lookup({ id: "m" })).abilityRanks.abilityIndex, 2);
 
 ok("估算缓存已落盘", existsSync(join(WORK, ".ir-estimates.json")) && Object.keys(JSON.parse(readFileSync(join(WORK, ".ir-estimates.json"), "utf8")).models || {}).length > 0);
 
