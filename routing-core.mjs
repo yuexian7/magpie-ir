@@ -103,7 +103,7 @@ export function make(DATA) {
   function infoOf(pool, seat) {
     // magpie 的组预览用 "\x00peek\x00" + 池名干跑策略（internal/routes/peek.go）。
     // 页面预览自己建池，不会带这个前缀；但兼容它，策略即使被干跑也按同一份池算。
-    pool = String(pool || "").replace(/^\x00peek\x00/, "");
+    pool = String(pool || "").replace(/^\x00peek\x00/, "").replace(/^\/+/, "");
     var raw = seat && seat.key;
     var key = stripKey(raw);
     var bag = has(pools, pool) ? pools[pool] : null;
@@ -295,7 +295,9 @@ export function make(DATA) {
   // 排进这条优先级，指标相同保持路由组原顺序，缺指标的按原顺序垫底。
   // 仍未被任何规则选中的模型才进入后面的优先级，最后统一兜底。
   function order(scheme, pool, seats, why, preview, ruleReports, stageReports) {
-    var abilitySource = normalizeAbilitySource(scheme && scheme.abilitySource);
+    // Capability belongs to the route group, never to the strategy.
+    var p = String(pool || "").replace(/^\x00peek\x00/, "").replace(/^\/+/, "");
+    var abilitySource = normalizeAbilitySource(DATA && DATA.groupAbilitySources && DATA.groupAbilitySources[p]);
     var n = seats.length, all = [], infos = [], used = [], unknown = [], out = [], i, j;
     for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i])); used.push(false); }
     if (!n) return [];

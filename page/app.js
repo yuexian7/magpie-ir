@@ -182,18 +182,13 @@
   const COLS4 = ["billing", "account", "filter", "sort"];
   const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
   const ABILITY_SOURCE_LABELS = { abilityIndex: "总能力排名", intelligenceScore: "智力综合排名", productivityScore: "应用综合排名", coding: "编程排名", reasoning: "推理排名", agentic: "智能体能力排名", knowledge: "知识排名", safety: "安全排名", multimodal: "多模态排名", software: "代码工程排名", visual: "视觉排名", agentWorkflow: "智能体工作流排名", dataAnalysis: "数据分析排名", deepResearch: "深度研究排名", contentCreation: "内容创作排名" };
-  function schemeAbilitySource(s) {
-    return typeof s?.abilitySource === "string" && Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, s.abilitySource) ? s.abilitySource : "abilityIndex";
+  function groupAbilitySource(group) {
+    const source = group?.abilitySource ?? group?.routingData?.groupAbilitySources?.["group/" + group.id];
+    return typeof source === "string" && Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, source) ? source : "abilityIndex";
   }
-  function schemeAbilityValue(info, source) {
+  function groupAbilityValue(info, source) {
     const value = info?.abilityRanks?.[source];
     return typeof value === "number" && Number.isFinite(value) && value >= 1 && Number.isInteger(value) ? value : null;
-  }
-  function abilitySourceControl(s) {
-    const selected = schemeAbilitySource(s);
-    return '<label class="scheme-ability"><span>排名比较来源（名次越小越优）</span><select data-act="ability-source" aria-label="排名比较来源">' +
-      Object.entries(ABILITY_SOURCE_LABELS).map(([key, name]) => '<option value="' + key + '"' + (key === selected ? ' selected' : '') + '>' + esc(name) + '</option>').join('') +
-      '</select></label>';
   }
   const BUILTIN_STEPS = [
     ["free", "any", "any", "smartest"],
@@ -280,7 +275,6 @@
         name: builtin ? "Smart" : String((s && s.name) || "new" + (i + 1)).trim().slice(0, 40) || "new" + (i + 1),
         builtin,
         enabled: !(s && s.enabled === false),
-        abilitySource: schemeAbilitySource(s),
         slug,
         steps: steps.length ? steps : (builtin ? BUILTIN_STEPS.map((x) => ({ ...x })) : [{ ...COL_DEFAULTS }]),
       };
@@ -2017,6 +2011,23 @@
   const PENDING_MS = 25000;
   function markPending(kind, token) { pendingJobs.set(kind, { token, at: Date.now() }); }
   let jobsRead = null;
+  // 改名完成后立即保留该组已保存的能力来源；随后 pullData 以宿主回传为准。
+  function applyGroupRename(renamed) {
+    if (!renamed?.group || !isIRGroupId(renamed.group.id)) return;
+    const from = renamed.from, to = renamed.group.id;
+    const previous = state.data?.currentGroups?.find(g => g.id === to) || state.data?.currentGroups?.find(g => g.id === from);
+    const maps = state.data?.routingData?.groupAbilitySources;
+    const source = renamed.group.abilitySource ?? previous?.abilitySource ?? maps?.["group/" + to] ?? maps?.["group/" + from];
+    const group = source === undefined ? renamed.group : { ...renamed.group, abilitySource: source };
+    state.data = { ...state.data, currentGroups: [...(state.data?.currentGroups || []).filter(g => g.id !== from && g.id !== to), group] };
+    if (from !== to && maps) {
+      const next = { ...maps };
+      delete next["group/" + from];
+      if (source !== undefined) next["group/" + to] = source;
+      state.data.routingData = { ...state.data.routingData, groupAbilitySources: next };
+    }
+    if (groupSettingsOpen.has(from)) { groupSettingsOpen.delete(from); groupSettingsOpen.add(to); }
+  }
   function readJobsSnapshot() {
     if (!jobsRead) jobsRead = inject("jobs.js?_=" + Date.now(), "ir-jobs")
       .then(() => ({ ...(window.__IR_JOBS__ || {}) })).finally(() => { jobsRead = null; });
@@ -2213,8 +2224,7 @@
         const created=ge.createdGroup;
         const renamed=ge.renamedGroup;
         const applyRename=()=>{if(!renamed?.group||!isIRGroupId(renamed.group.id))return;
-          state.data={...state.data,currentGroups:[...(state.data?.currentGroups||[]).filter(g=>g.id!==renamed.from&&g.id!==renamed.group.id),renamed.group]};
-          if(groupSettingsOpen.has(renamed.from)){groupSettingsOpen.delete(renamed.from);groupSettingsOpen.add(renamed.group.id);}
+          applyGroupRename(renamed);
         };
         applyRename();
         const deleted=(ge.deletedIds||[]).filter(isIRGroupId);
@@ -2469,7 +2479,6 @@
           '<button class="disclosure" type="button" data-act="collapse" aria-expanded="' + open + '"><svg class="caret" viewBox="0 0 16 16"><path d="m6 3.5 5 4.5-5 4.5"/></svg></button>' +
           (s.builtin ? '<span class="scheme-name">' + esc(s.name) + ' <span class="builtin-label">内置</span></span>' : '<input class="nm" data-act="rename" value="' + esc(s.name) + '" maxlength="40" aria-label="方案名称">') +
           (unsaved ? '<span class="unsaved">未保存</span>' : "") +
-          abilitySourceControl(s) +
           '<span class="spacer"></span>' +
           (s.builtin ? "" : '<button class="switch' + (s.enabled !== false ? " on" : "") + '" type="button" data-act="toggle" title="启用方案" aria-label="启用方案"></button>') +
           '<button class="btn" type="button" data-act="preview" title="看清楚这个方案在 magpie 现有路由组里会怎么排">预览路由顺序</button>' +
@@ -2610,9 +2619,10 @@
   // 纯函数：group 由调用方附上 routingData / rows / overrides / nowMs / ruleColumns。
   // 不读写 DOM，不调用宿主，也不修改任何输入。
   function computeGroupPreview(group, scheme) {
-    // 每次预览独立取库排名，不改共享指数，不影响续航页或其它方案。
+    // 每次预览独立取组的库排名；旧方案来源和未保存的组草稿均无效。
     const sources = ["abilityIndex","intelligenceScore","productivityScore","coding","reasoning","agentic","knowledge","safety","multimodal","software","visual","agentWorkflow","dataAnalysis","deepResearch","contentCreation"];
-    const abilitySource = sources.includes(scheme?.abilitySource) ? scheme.abilitySource : "abilityIndex";
+    const source = group.abilitySource ?? group.routingData?.groupAbilitySources?.["group/" + group.id];
+    const abilitySource = typeof source === "string" && sources.includes(source) ? source : "abilityIndex";
     const abilityOf = (info) => { const v = info?.abilityRanks?.[abilitySource]; return finite(v) && v >= 1 && Number.isInteger(v) ? v : null; };
     const routingData = group.routingData || {};
     const classification = group.classification || routingData.classification;
@@ -2886,8 +2896,10 @@
   }
 
   function previewGroupContext(group) {
+    const savedGroup = state.data?.currentGroups?.find(g => String(g.id) === String(group.id));
     return {
       ...group,
+      abilitySource: savedGroup?.abilitySource ?? group.abilitySource,
       routingData: state.data?.routingData || {},
       classification: classificationConfig(),
       rows: state.data?.rows || [],
@@ -2997,14 +3009,15 @@
       det.innerHTML = '<div class="rp-instruction"><h3>' + esc(raw.name || raw.id) + '</h3><div class="rp-progress"><span class="rp-spin" aria-hidden="true"></span><span>正在按当前额度、路由规则和页面上没保存的改动计算模型顺序…</span></div></div>';
       return;
     }
-    const preview = computeGroupPreview(previewGroupContext(raw), s);
+    const context = previewGroupContext(raw), abilitySource = groupAbilitySource(context);
+    const preview = computeGroupPreview(context, s);
     if (!preview.models.length) {
       det.innerHTML = '<div class="empty-card"><span class="t">' + esc(raw.name || raw.id) + ' 里还没有模型</span><span class="d">把模型放进这个路由组后即可预览。</span></div>';
       return;
     }
     const deferred = new Set(preview.deferred || []);
     const mkRow = (idx, k, final, origin) => {
-      const model = preview.models[idx], ability = schemeAbilityValue(model.info, schemeAbilitySource(s));
+      const model = preview.models[idx], ability = groupAbilityValue(model.info, abilitySource);
       const position = final ? preview.order.indexOf(idx) + 1 : k + 1;
       const from = preview.steps[position - 1];
       const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
@@ -3012,7 +3025,7 @@
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
         '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(ability) : '<span class="dim">—</span>') + '</td></tr>';
     };
-    const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>' + esc(ABILITY_SOURCE_LABELS[schemeAbilitySource(s)]) + '</th></tr>';
+    const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>' + esc(ABILITY_SOURCE_LABELS[abilitySource]) + '</th></tr>';
     const tableFor = (indices, final = false, origin = false) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k, final, origin)).join('') + '</tbody></table>';
     const stageNames = [['billing', '1 · 计费方式'], ['account', '2 · 账户/模型'], ['filter', '3 · 适用额度'], ['sort', '4 · 最终排序']];
     const ruleSections = (preview.rules || []).map((rule) => {
@@ -3117,16 +3130,6 @@
     }
     save.disabled = errors.length > 0;
   });
-  function changeSchemeAbilitySource(e) {
-    const input = e.target.closest('select[data-act="ability-source"]');
-    if (!input) return;
-    const card = input.closest('[data-card]'), s = card && schemeOf(card.dataset.card);
-    if (!s) return;
-    s.abilitySource = schemeAbilitySource({ abilitySource: input.value });
-    markScheme(s); renderRules();
-    if (previewState.scheme?.id === s.id) { previewState.scheme = s; renderRoutePreviewBody(); }
-  }
-  $("#cards").addEventListener("change", changeSchemeAbilitySource);
   let dragScheme = "", dragIndex = -1;
   $("#cards").addEventListener("dragstart", (e) => {
     const step = e.target.closest("[data-step]"), card = e.target.closest("[data-card]");
@@ -3144,7 +3147,7 @@
   $("#cards").addEventListener("dragend", () => { dragIndex = -1; dragScheme = ""; renderRules(); });
   $("#addScheme").addEventListener("click", () => {
     const name = nextSchemeName();
-    const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, abilitySource: "abilityIndex", slug: name, steps: [newStep()] };
+    const s = { id: "s-" + Math.random().toString(36).slice(2, 10), name, builtin: false, enabled: true, slug: name, steps: [newStep()] };
     state.schemes.push(s); state.unsavedSchemes.add(s.id); state.openSchemes.add(s.id); touchConfig(); renderRules();
     toast("已新建方案「" + s.name + "」");
   });
@@ -3232,7 +3235,7 @@
   }
   const groupMemberFields=new Set(["members","placed","match","off","fast","ultra","pick","review","weights","effortMaps","rules","classifier","classifierMore"]);
   const groupSchema=()=>(state.data?.groupSettingsSchema||[]).filter(x=>!groupMemberFields.has(x.key));
-  function groupSettingValue(g,k) {return groupSettingDrafts.get(String(g.id))?.[k]??(k==="sinkMode"?(g.sink?"sink":g.noSink?"":"def"):g[k]??({routing:"",affinity:"",unlists:false,firstToken:0,patience:0,noReroute:false,effort:"",speed:"",levels:[]}[k]));}
+  function groupSettingValue(g,k) {return groupSettingDrafts.get(String(g.id))?.[k]??(k==="abilitySource"?groupAbilitySource(g):k==="sinkMode"?(g.sink?"sink":g.noSink?"":"def"):g[k]??({routing:"",affinity:"",unlists:false,firstToken:0,patience:0,noReroute:false,effort:"",speed:"",levels:[]}[k]));}
   function groupSettingField(g,k) {
     const spec=groupSchema().find(x=>x.key===k);if(!spec)return "";
     const value=groupSettingValue(g,k),attr=' data-group-field="'+esc(k)+'" data-group-id="'+esc(g.id)+'"';let ctl;
@@ -3240,7 +3243,8 @@
     if(spec.type==="segments"||spec.type==="multi")ctl='<div class="native-segments">'+choices.map(c=>{const on=spec.type==="multi"?(value||[]).includes(c.value):(k==="routing"?routeValue(value)===String(c.value):String(value??"")===String(c.value));return '<button type="button" class="btn native-pill'+(on?" on":"")+'" data-group-choice="'+esc(k)+'" data-group-id="'+esc(g.id)+'" data-value="'+esc(JSON.stringify(c.value))+'" aria-pressed="'+on+'">'+esc(c.label)+'</button>';}).join("")+'</div>';
     else if(k==="id")ctl='<div class="group-id-input"><span>IR-</span><input'+attr+' type="text" value="'+esc(String(value||g.id).slice(3))+'" aria-label="路由组 ID 后缀" pattern="[A-Za-z0-9][A-Za-z0-9._-]*"></div>';
     else ctl='<input'+attr+' type="'+(spec.type==="number"?"number":"text")+'" value="'+esc(spec.type==="number"&&(!value||value===0)?"":value??"")+'"'+(k==="context"?' placeholder="272000（默认 272K）"':spec.type==="number"?' placeholder="magpie 默认"':"")+(spec.type==="readonly"?" readonly":"")+'>';
-    return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+'</div></div>';
+    const note=k==="abilitySource"?'<p class="setting-note">任意 IR 路由方式中的强、中、弱、最聪明和每账户最强均按本组排名来源；同组所有方案共用，保存后生效。名次越小越优，续航页能力指数不变。</p>':"";
+    return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+note+'</div></div>';
   }
   // magpie 的组成员 = members 里点名的 + match 规则匹配到的，嵌套组（group/<id>）再展开。
   // 宿主已经把这些解析进 previewGroups（含 source/staleMembers），页面照它显示；
@@ -3407,6 +3411,7 @@
     ["cheap","最便宜优先"],["drain","先用快过期的"],
   ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>[schemeRoutingId(s.slug),s.name]));
   const BATCH_FIELD_NAMES = {
+    abilitySource:"排名比较来源",
     routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏",
     match:"匹配规则", levels:"推理档位", note:"说明", family:"家族", effort:"推理强度",
     classifier:"分类器", classifierMore:"分类器追加", classifyPrompt:"分类提示",

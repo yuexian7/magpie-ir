@@ -35,7 +35,7 @@ assert.ok(/\.menu \.it \{[^}]*white-space: nowrap/.test(css), "额度选项菜�
 
 // ---------- 3. 预览：所有规则与最终顺序统一六列 ----------
 const head = app.slice(app.indexOf("const headFor = () =>"), app.indexOf("const stageNames"));
-assert.ok(head.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>") && head.includes("ABILITY_SOURCE_LABELS[schemeAbilitySource(s)]"), "预览六列保留，能力列显示当前方案的比较来源");
+assert.ok(head.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>") && head.includes("ABILITY_SOURCE_LABELS[abilitySource]"), "预览六列保留，能力列显示当前路由组的比较来源");
 assert.equal(app.includes("规则指标"), false, "规则指标列已由模型能力列取代");
 assert.equal(app.includes("<th>1额度约合</th>"), false);
 assert.ok(app.includes('<col class="rp-i">'), "序号列必须用 colgroup 固定成窄列");

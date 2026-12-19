@@ -7,7 +7,7 @@ const keys = ["abilityIndex", "intelligenceScore", "productivityScore", "coding"
 assert.deepEqual(Object.keys(ABILITY_SOURCES), keys);
 assert.equal(ABILITY_SOURCES.software.name, "代码工程");
 for (const key of keys) assert.equal(normalizeAbilitySource(key), key);
-for (const invalid of [undefined, null, "", "wrong", "toString", "__proto__", {}, 0]) assert.equal(normalizeAbilitySource(invalid), "abilityIndex");
+for (const invalid of [undefined, null, "", "wrong", "toString", "__proto__", {}, [], ["coding"], 0, false]) assert.equal(normalizeAbilitySource(invalid), "abilityIndex", "invalid group ability source defaults to total");
 
 function entry(id, base) {
   const dimensions = { intellect: {}, production: {} };

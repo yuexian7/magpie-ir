@@ -21,16 +21,17 @@ const infos = [
 const seats = infos.map((x, i) => ({ key: String(i), model: x.model }));
 const pools = { p: Object.fromEntries(infos.map((x, i) => [String(i), x])) };
 const before = JSON.stringify(infos);
-const strategies = make({ pools, schemes: [scheme("total"), scheme("code", "coding"), scheme("account", "coding", "accountSmartest")] });
-assert.deepEqual(strategies.total("p", seats), [0, 4, 1, 3, 2]);
+const strategies = make({ pools: { ...pools, total: pools.p }, groupAbilitySources: { p: "coding" }, schemes: [scheme("total"), scheme("code", "reasoning"), scheme("account", "abilityIndex", "accountSmartest")] });
+assert.deepEqual(strategies.total("total", seats), [0, 4, 1, 3, 2]);
 assert.deepEqual(strategies.code("p", seats), [1, 4, 0, 3, 2]);
 assert.deepEqual(strategies.account("p", seats), [1, 4, 3, 0, 2]);
 for (const key of ["total", "code", "account"]) assert.deepEqual(strategies[key].explain("p", seats).seq, strategies[key]("p", seats));
-assert.deepEqual(strategies.total("p", seats), [0, 4, 1, 3, 2], "a second scheme must not mutate totals");
+assert.deepEqual(strategies.total("p", seats), [1, 4, 0, 3, 2], "all schemes use the same group dimension");
+assert.deepEqual(strategies.total("total", seats), [0, 4, 1, 3, 2], "another group must not mutate totals");
 assert.equal(JSON.stringify(infos), before);
 const expected = { keepStrong: [1], dropStrong: [4, 0, 3], keepMidAbility: [4], dropMidAbility: [1, 0, 3], keepWeak: [0, 3], dropWeak: [1, 4] };
 for (const [rule, selected] of Object.entries(expected)) {
-  const strategy = make({ pools, schemes: [scheme("test", "coding", rule)] }).test;
+  const strategy = make({ pools, groupAbilitySources: { p: "coding" }, schemes: [scheme("test", "reasoning", rule)] }).test;
   const report = strategy.explain("p", seats);
   assert.deepEqual(report.rules[0].selected, selected, rule);
   assert.deepEqual(report.seq, strategy("p", seats));
@@ -40,21 +41,20 @@ for (const source of Object.keys(ABILITY_SOURCES)) {
   const info = { intelligence: 55, abilityScores: { [source]: 0 } };
   assert.equal(abilityValue(info, source), source === "abilityIndex" ? 55 : 0);
   assert.equal(abilityValue({ intelligence: 99 }, source), source === "abilityIndex" ? 99 : null);
-  const data = { pools: { p: { a: { intelligence: 99, abilityScores: { [source]: 90 }, abilityRanks: { [source]: 2 } }, b: { intelligence: 1, abilityScores: { [source]: 10 }, abilityRanks: { [source]: 1 } } } }, schemes: [scheme("test", source)] };
+  const data = { pools: { p: { a: { intelligence: 99, abilityScores: { [source]: 90 }, abilityRanks: { [source]: 2 } }, b: { intelligence: 1, abilityScores: { [source]: 10 }, abilityRanks: { [source]: 1 } } } }, groupAbilitySources: { p: source }, schemes: [scheme("test", "bogus")] };
   assert.deepEqual(make(data).test("p", [{ key: "a" }, { key: "b" }]), [1, 0], "ranks, not manual or dimension scores, control routing");
 }
-const unknown = { pools: { p: { a: { intelligence: 99, account: "a", releasedAt: 1 }, b: { intelligence: 1, account: "a", releasedAt: 2 } } }, schemes: [scheme("fallback", "coding", "accountSmartest")] };
+const unknown = { pools: { p: { a: { intelligence: 99, account: "a", releasedAt: 1 }, b: { intelligence: 1, account: "a", releasedAt: 2 } } }, groupAbilitySources: { p: "coding" }, schemes: [scheme("fallback", "reasoning", "accountSmartest")] };
 assert.deepEqual(make(unknown).fallback("p", [{ key: "a" }, { key: "b" }]), [1, 0], "all missing retains released-date representative fallback");
-assert.equal(normalizeScheme({ id: "old", name: "old", steps: [{ main: "paid", sub: "speed" }] }).abilitySource, "abilityIndex");
-assert.equal(normalizeScheme({ ...BUILTIN, abilitySource: "reasoning" }).abilitySource, "reasoning");
-assert.equal(normalizeScheme({ id: "copy", name: "copy", abilitySource: "coding" }).abilitySource, "coding");
-assert.equal(normalizeSchemes([{ ...BUILTIN, abilitySource: "coding" }])[0].abilitySource, "coding");
-assert.equal(normalizeScheme({ name: "bad", abilitySource: "bogus" }).abilitySource, "abilityIndex");
-assert.ok(validateScheme({ name: "bad", abilitySource: "bogus", steps: [step()] }).length);
-assert.ok(validateScheme({ name: "bad", abilitySource: ["coding"], steps: [step()] }).length);
+for (const source of [undefined, "reasoning", "coding", "bogus", ["coding"]]) {
+  assert.equal(Object.hasOwn(normalizeScheme({ id: "old", name: "old", abilitySource: source, steps: [{ main: "paid", sub: "speed" }] }), "abilitySource"), false);
+  assert.equal(Object.hasOwn(normalizeScheme({ ...BUILTIN, abilitySource: source }), "abilitySource"), false);
+  assert.equal(Object.hasOwn(normalizeSchemes([{ ...BUILTIN, abilitySource: source }])[0], "abilitySource"), false);
+  assert.deepEqual(validateScheme({ name: "old", abilitySource: source, steps: [step()] }), [], "legacy scheme source is ignored");
+}
 const boundaryPools = { p: { a: { intelligence: 99, abilityRanks: { coding: 20 } }, b: { intelligence: 99, abilityRanks: { coding: 40 } } } };
 const boundarySeats = [{ key: "a" }, { key: "b" }];
-const boundaryData = { pools: boundaryPools, classification: { abilityMode: "rank", strong: 20, weak: 40, strongEqual: false, weakEqual: true }, schemes: [scheme("strong", "coding", "keepStrong"), scheme("weak", "coding", "keepWeak")] };
+const boundaryData = { pools: boundaryPools, groupAbilitySources: { p: "coding" }, classification: { abilityMode: "rank", strong: 20, weak: 40, strongEqual: false, weakEqual: true }, schemes: [scheme("strong", "reasoning", "keepStrong"), scheme("weak", "reasoning", "keepWeak")] };
 assert.deepEqual(make(boundaryData).strong.explain("p", boundarySeats).rules[0].selected, []);
 assert.deepEqual(make(boundaryData).weak.explain("p", boundarySeats).rules[0].selected, [1]);
 assert.equal(validateScheme({ name: "old", steps: [step()] }).length, 0);
@@ -65,12 +65,13 @@ const root = resolve("."), work = mkdtempSync(join(tmpdir(), "ir-ability-routing
 mkdirSync(cfg); mkdirSync(join(work, "page"));
 for (const name of ["host.js", "routing-core.mjs", "package.json", "lib"]) cpSync(join(root, name), join(work, name), { recursive: true });
 const write = (name, data) => writeFileSync(join(cfg, name), JSON.stringify(data));
-write("providers.json", { providers: [{ id: "p", models: ["m"] }, { id: "q", models: ["n"] }, ...["r", "s"].map(id => ({ id, models: ["gpt-5-fast"] }))], groups: [{ id: "g", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "variants", placed: ["r/gpt-5-fast", "s/gpt-5-fast"], members: ["r/gpt-5-fast", "s/gpt-5-fast"] }] });
+write("providers.json", { providers: [{ id: "p", models: ["m"] }, { id: "q", models: ["n"] }, ...["r", "s"].map(id => ({ id, models: ["gpt-5-fast"] }))], groups: [{ id: "IR-g", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "IR-total", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "IR-variants", placed: ["r/gpt-5-fast", "s/gpt-5-fast"], members: ["r/gpt-5-fast", "s/gpt-5-fast"] }] });
 write("plugin-providers.json", [{ id: "p", accounts: [{ accountId: "a" }], models: [{ id: "m", name: "m", rate: 1 }] }, { id: "q", accounts: [{ accountId: "a" }], models: [{ id: "n", name: "n", rate: 1 }] }, ...["r", "s"].map(id => ({ id, accounts: [{ accountId: "a" }], models: [{ id: "gpt-5-fast", name: "GPT 5 Fast", rate: 1 }] }))]);
 for (const name of ["quotas.json", "quota-history.json", "credits-daily.json", "settings.json"]) write(name, {});
 writeFileSync(join(cfg, "usage.jsonl"), "");
 writeFileSync(join(work, ".ir-model-library.json"), JSON.stringify({ fetchedAt: Date.now(), models: [{ id: "m", abilityIndex: 90, intelligenceScore: 80, productivityScore: 70, dimensions: { intellect: { coding: 10 } } }, { id: "n", abilityIndex: 20, dimensions: { intellect: { coding: 95 } } }, { id: "gpt-5", name: "GPT 5", abilityIndex: 0 }] }));
 const options = { disableModelLibrary: true, schemes: [{ id: "code", name: "code", enabled: true, abilitySource: "coding", steps: [step()] }, { id: "total", name: "total", enabled: true, steps: [step()] }], abilityScores: { "p|m": { value: 100 }, "q|n": { value: 0 } }, actualModels: { "s||gpt-5-fast": { id: "gpt-5", name: "GPT 5" } } };
+writeFileSync(join(work, ".ir-state.json"), JSON.stringify({ groupAbilitySources: { "IR-g": "coding" } }));
 write("plugins.json", { plugins: [{ spec: work, options }] });
 const app = (await import(pathToFileURL(join(work, "host.js")))).default({ directory: cfg }, options);
 try {
@@ -79,9 +80,10 @@ try {
   const text = readFileSync(join(work, "page", "data.js"), "utf8");
   const data = JSON.parse(text.slice(text.indexOf(" = ") + 3).trim().replace(/;$/, ""));
   assert.deepEqual(data.abilitySources, ABILITY_SOURCES);
-  assert.equal(data.routingData.schemes.find(s => s.slug === "code").abilitySource, "coding");
-  assert.equal(data.routingData.schemes.find(s => s.slug === "total").abilitySource, "abilityIndex");
-  for (const info of [data.routingData.modelInfo["p|m"], data.routingData.pools["group/g"].p, data.routingData.providers.p]) {
+  assert.ok(data.routingData.schemes.every(s => !Object.hasOwn(s, "abilitySource")), "serialized schemes never carry ability source");
+  assert.ok(data.schemes.every(s => !Object.hasOwn(s, "abilitySource")), "public schemes drop old source too");
+  assert.deepEqual(data.routingData.groupAbilitySources, { "group/IR-g": "coding", "group/IR-total": "abilityIndex", "group/IR-variants": "abilityIndex" });
+  for (const info of [data.routingData.modelInfo["p|m"], data.routingData.pools["group/IR-g"].p, data.routingData.providers.p]) {
     assert.equal(info.abilityScores.coding, 10);
     assert.equal(Object.keys(info.abilityScores).length, 15);
     assert.equal(info.intelligence, 100, "manual score remains available for display and endurance");
@@ -96,16 +98,18 @@ try {
   assert.equal(automaticVariant.realModel.id, "gpt-5");
   assert.deepEqual(automaticVariant.abilityRanks, {}, "host automatic raw variant must not borrow base rank");
   assert.equal(automaticVariant.intelligence, 0, "host preserves zero endurance index");
-  for (const info of [data.routingData.modelInfo["r|gpt-5-fast"], data.routingData.pools["group/variants"].r, data.routingData.providers.r]) assert.deepEqual(info.abilityRanks, {});
-  for (const info of [data.routingData.modelInfo["s|gpt-5-fast"], data.routingData.pools["group/variants"].s, data.routingData.providers.s]) assert.equal(info.abilityRanks.abilityIndex, 3, "serialized explicit actual base rank");
+  for (const info of [data.routingData.modelInfo["r|gpt-5-fast"], data.routingData.pools["group/IR-variants"].r, data.routingData.providers.r]) assert.deepEqual(info.abilityRanks, {});
+  for (const info of [data.routingData.modelInfo["s|gpt-5-fast"], data.routingData.pools["group/IR-variants"].s, data.routingData.providers.s]) assert.equal(info.abilityRanks.abilityIndex, 3, "serialized explicit actual base rank");
   assert.deepEqual(await auditTree({ root: work, entry: join(work, "routing.mjs"), readFile: file => readFileSync(file, "utf8") }), []);
   const generated = await import(pathToFileURL(join(work, "routing.mjs")));
-  assert.deepEqual(generated.strategies.code("group/g", [{ key: "p" }, { key: "q" }]), [1, 0]);
-  assert.deepEqual(generated.strategies.total("group/g", [{ key: "p" }, { key: "q" }]), [0, 1]);
-  assert.deepEqual(generated.strategies.total("group/variants", [{ key: "r" }, { key: "s" }]), [1, 0]);
+  for (const slug of ["code", "total"]) {
+    assert.deepEqual(generated.strategies[slug]("group/IR-g", [{ key: "p" }, { key: "q" }]), [1, 0]);
+    assert.deepEqual(generated.strategies[slug]("group/IR-total", [{ key: "p" }, { key: "q" }]), [0, 1]);
+  }
+  assert.deepEqual(generated.strategies.total("group/IR-variants", [{ key: "r" }, { key: "s" }]), [1, 0]);
 } finally {
   await app.dispose();
   assert.ok(work.startsWith(join(tmpdir(), "ir-ability-routing-")));
   rmSync(work, { recursive: true, force: true });
 }
-console.log("ability routing: 15 sources, filters, representatives, isolation, migration, generated middleware and host data ok");
+console.log("ability routing: 15 group sources, filters, representatives, isolation, discarded scheme fields, generated middleware and host data ok");

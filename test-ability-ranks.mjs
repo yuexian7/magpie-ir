@@ -156,15 +156,15 @@ const infos = {
   low: { intelligence: 1, abilityScores: { coding: 1 }, abilityRanks: { abilityIndex: 1, coding: 1 }, totalTokens: 150 },
 };
 const seats = [{ key: "high" }, { key: "low" }];
-const route = (sort, extra = {}) => make({ pools: { p: infos }, schemes: [{ slug: "s", enabled: true, ...extra, steps: [{ billing: "any", account: "any", filter: "any", sort }] }] }).s;
-assert.deepEqual(route("smartest")("p", seats), [1, 0], "manual index 99 cannot outrank rank 1");
-assert.deepEqual(route("smartest", { abilitySource: "coding" })("p", seats), [1, 0], "dimension score 99 cannot outrank coding rank 1");
+const route = (sort, source = "abilityIndex") => make({ pools: { "group/ranks": infos }, groupAbilitySources: { "group/ranks": source }, schemes: [{ slug: "s", enabled: true, abilitySource: "bogus", steps: [{ billing: "any", account: "any", filter: "any", sort }] }] }).s;
+assert.deepEqual(route("smartest")("group/ranks", seats), [1, 0], "manual index 99 cannot outrank rank 1");
+assert.deepEqual(route("smartest", "coding")("group/ranks", seats), [1, 0], "group dimension score 99 cannot outrank coding rank 1");
 assert.equal(abilityValue(infos.high, "abilityIndex"), 99, "manual index is retained for display/endurance");
 assert.equal(abilityRankValue(infos.high, "abilityIndex"), 2);
 assert.equal(abilityRankValue({ intelligence: 99, abilityRanks: { abilityIndex: 0 } }, "abilityIndex"), null);
 assert.equal(abilityRankValue({ intelligence: 99 }, "abilityIndex"), null, "manual index alone cannot route");
 // Endurance sort remains driven by remaining tokens, not ability ranks or manual index.
-assert.deepEqual(route("totalEnduranceMost")("p", seats), [1, 0]);
+assert.deepEqual(route("totalEnduranceMost", "coding")("group/ranks", seats), [1, 0]);
 assert.equal(infos.high.totalTokens, 50);
 assert.equal(infos.low.totalTokens, 150);
 assert.deepEqual(seats, [{ key: "high" }, { key: "low" }], "routing does not mutate seats or inputs");

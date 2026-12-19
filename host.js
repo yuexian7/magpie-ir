@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.15.0";
+const VERSION = "0.16.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -260,7 +260,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly, groupAbilitySources) {
   return {
     v: VERSION,
     pools,
@@ -274,7 +274,7 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 内置方案以前叫 endurance；magpie 里已保存的路由组还写着它，
     // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
     aliases: aliases || [],
-    schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, abilitySource: s.abilitySource, steps: s.steps })),
+    schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, steps: s.steps })),
     // 压缩接管：目标路由组、原路由组的 compact 规则（这些组优先），
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
@@ -282,6 +282,7 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 仅聊天名单：group id → ["provider|apiId"]。仅带原生能力的网关消费
     // 请求钩子的 soft-defer 提示；不改组，不在策略运行时保存请求状态。
     chatOnly: chatOnly || {},
+    groupAbilitySources: groupAbilitySources || {},
   };
 }
 
@@ -987,6 +988,11 @@ async function refresh(options, reason, readOpts = {}) {
   // 组过滤只使用续航调用限制和 Magpie 原始模型能力摘要。
   enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders });
   const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
+  // Ability selection belongs to plugin state, never to a native Magpie group or scheme.
+  const groupAbilitySources = Object.fromEntries(visibleGroups.filter(g => isIRGroupId(g.id) && g.hidden !== true).map(g => {
+    const source = st.groupAbilitySources?.[g.id];
+    return ["group/" + g.id, typeof source === "string" && Object.hasOwn(ABILITY_SOURCES, source) ? source : "abilityIndex"];
+  }));
   // 当前配置匹配到的仅聊天成员；不是请求级置后的执行证据。
   // 策略与请求钩子不共享实例；配套网关消费请求钩子提示，原版网关不消费。
   const chatOnly = buildChatOnlyByGroup(visibleGroups, data.rows, callLimits,
@@ -998,6 +1004,7 @@ async function refresh(options, reason, readOpts = {}) {
   const countByGroup = new Map(resolvedPreview.map((g) => [String(g.id), g.modelCount]));
   const publicGroups = visibleGroups.filter(g => g.hidden !== true).map((g) => ({
     id: g.id, name: g.name, hidden: g.hidden === true, match: g.match || [], placed: g.placed || [],
+    abilitySource: groupAbilitySources["group/" + g.id] || "abilityIndex",
     members: g.members || [],
     routing: g.routing ?? "", affinity: g.affinity ?? "", context: g.context || 272000,
     levels: g.levels || [], unlists: g.unlists === true,
@@ -1075,7 +1082,7 @@ async function refresh(options, reason, readOpts = {}) {
       // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
       enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
-    }, chatOnly);
+    }, chatOnly, groupAbilitySources);
     routingData.chatToolTargets=toolView.targets;
     routingData.classification = normalizeClassification(stored.settings?.classification);
   } catch (err) {
@@ -1129,7 +1136,10 @@ async function refresh(options, reason, readOpts = {}) {
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
     currentGroups: publicGroups,
-    groupSettingsSchema: GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)),
+    groupSettingsSchema: [...GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)), {
+      key: "abilitySource", label: "能力来源", type: "segments",
+      choices: Object.entries(ABILITY_SOURCES).map(([value, source]) => ({ value, label: source.name })),
+    }],
     // 压缩模型是本机保存的选择，不从 magpie 路由组规则反推。group 为 false 时
     // 页面会显示「保存」（旧版写过的规则还没迁移成插件组）。
     compressSaved: {
@@ -1563,13 +1573,19 @@ async function manageGroupEdit(options, run) {
     const file = join(options.configDir, "providers.json");
     const beforeText = await readFile(file, "utf8");
     let before = JSON.parse(beforeText);
-    const patch = req.patch && typeof req.patch === "object" ? req.patch : {};
+    const patch = req.patch && typeof req.patch === "object" ? { ...req.patch } : {};
+    const hasAbilitySource = Object.hasOwn(patch, "abilitySource");
+    const abilitySource = patch.abilitySource;
+    delete patch.abilitySource;
+    if (hasAbilitySource && (typeof abilitySource !== "string" || !Object.hasOwn(ABILITY_SOURCES, abilitySource))) {
+      throw new Error("未知的能力来源：" + String(abilitySource));
+    }
     assertGroupSettingsPatch(patch);
     const requestedIds = Array.isArray(req.ids) ? req.ids.map(String) : [];
     assertIRGroupIds(requestedIds);
     for(const map of [req.selections,req.filters,req.providers])if(map&&typeof map==="object"&&!Array.isArray(map))assertIRGroupIds(Object.keys(map));
     if(req.create===true){
-      if(requestedIds.length||Object.keys(patch).length||req.selections||req.filters||req.providers)throw new Error("新建路由组不接受自定义 ID、设置或成员");
+      if(requestedIds.length||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("新建路由组不接受自定义 ID、设置或成员");
       const created=createIRGroup(before);before=created.config;requestedIds.push(created.id);
     }
     const ids = new Set(requestedIds);
@@ -1578,7 +1594,7 @@ async function manageGroupEdit(options, run) {
     if (!ids.size) throw new Error("没有选中路由组");
     if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 IR- 路由组已隐藏或删除");
     if(req.delete===true){
-      if(req.create||Object.keys(patch).length||req.selections||req.filters||req.providers)throw new Error("删除路由组不接受其它设置或成员操作");
+      if(req.create||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("删除路由组不接受其它设置或成员操作");
       before=deleteIRGroups(before,[...ids]);
     }
     let changed = req.delete===true?ids.size:0;
@@ -1677,15 +1693,24 @@ async function manageGroupEdit(options, run) {
     if(await readFile(file,"utf8")!==beforeText)throw new Error("路由组刚在 magpie 中变化，请重试");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
+    let publishedAbilitySource = "abilityIndex";
     await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders;
-      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"])for(const id of ids)if(s[key])delete s[key][id];
+      if(hasAbilitySource){s.groupAbilitySources={...(s.groupAbilitySources||{})};for(const id of ids)s.groupAbilitySources[id]=abilitySource;}
+      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
+      if(renameTo && renameFrom!==renameTo && s.groupAbilitySources && Object.hasOwn(s.groupAbilitySources,renameFrom)){s.groupAbilitySources[renameTo]=s.groupAbilitySources[renameFrom];delete s.groupAbilitySources[renameFrom];}
       if(renameTo)renameGroupState(s,renameFrom,renameTo);
+      if(req.create===true || renameTo){
+        const source=s.groupAbilitySources?.[req.create===true?requestedIds[0]:renameTo];
+        publishedAbilitySource=typeof source==="string" && Object.hasOwn(ABILITY_SOURCES,source)?source:"abilityIndex";
+      }
       if(ids.has(st.compressGroup)&&req.selections){const group=before.groups.find(g=>g.id===(renameTo||st.compressGroup));if(group)s.compressModels=(group.members||[]).slice();}
     });
     clearFileCache();
     // Publish the saved group itself: a short-lived host may stop before data.js refreshes.
-    const createdGroup=req.create===true?before.groups.find(g=>g.id===requestedIds[0]):null;
-    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:before.groups.find(g=>g.id===renameTo)}:null });
+    // The source is a virtual view for the immediate UI update, not a native group field.
+    const publishGroup=id=>{const group=before.groups.find(g=>g.id===id);return group?{...group,abilitySource:publishedAbilitySource}:null;};
+    const createdGroup=req.create===true?publishGroup(requestedIds[0]):null;
+    await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:publishGroup(renameTo)}:null });
     try {await run("manual", { forceSave: true });}
     catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {
