@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.16.0";
+const VERSION = "0.17.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1664,7 +1664,6 @@ async function manageGroupEdit(options, run) {
           savedProviders[id]={};
           for(const [provider,sub] of Object.entries(req.providers[id])){
             const current=entries.filter(m=>String(m.providerId||m.providerName||"unknown")===provider).map(m=>m.id);
-            if(!current.length)continue;
             const old=st.groupModelProviders?.[id]?.[provider];
             savedProviders[id][provider]={enabled:sub?.enabled===true,known:old?.enabled&&sub?.enabled===true?[...new Set([...(old.known||[]),...current])]:current};
           }

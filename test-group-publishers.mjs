@@ -28,6 +28,13 @@ assert.deepEqual(again.selections,out.selections,"第二轮幂等");
 assert.deepEqual(again.providers,out.providers,"快照第二轮不变");
 const unchecked=advanceProviderSelections({"IR-g1":["pub-a/old"]},{"IR-g1":{"pub-a":{enabled:true,known:["pub-a/old","pub-a/new","pub-a/chat","pub-a/vision"]}}},entriesLater);
 assert.deepEqual(unchecked.selections["IR-g1"],["pub-a/old"],"用户取消勾选的模型不被加回");
+// 供应商启用自动添加但当前一个模型都没选：后续新发布模型仍然要补进来。
+const emptySelection=advanceProviderSelections({"IR-g1":[]},{"IR-g1":{"pub-a":{enabled:true,known:["pub-a/old"]}}},entriesLater);
+assert.deepEqual(emptySelection.selections["IR-g1"],["pub-a/new","pub-a/chat","pub-a/vision"],"零选择供应商也能自动补入新发布模型");
+assert.deepEqual(emptySelection.providers["IR-g1"]["pub-a"].known,["pub-a/old","pub-a/new","pub-a/chat","pub-a/vision"],"零选择供应商的新模型写入快照");
+// 供应商启用时连一个现有模型都没有：之后出现的模型全部视为新发布。
+const emptyProvider=advanceProviderSelections({"IR-g1":[]},{"IR-g1":{"pub-a":{enabled:true,known:[]}}},entriesLater);
+assert.deepEqual(emptyProvider.selections["IR-g1"],["pub-a/old","pub-a/new","pub-a/chat","pub-a/vision"],"供应商原先零模型也可接住之后发布的模型");
 // 选中真实模型 ID 后，映射所有本地账号里对应的原始 ref，并遵循过滤规则。
 const rows=[{providerId:"acc-a",models:[
  {id:"orig-old",realModel:{id:"pub-a/old"}},
@@ -66,6 +73,7 @@ assert.ok(app.includes("group-provider-row")&&app.includes("check.indeterminate"
 assert.ok(app.includes("groupProviderDrafts.delete(id)"),"保存成功后清理供应商草稿");
 assert.ok(app.includes("...(providers?{providers}:{})")&&app.includes("providers=memberChanged?{[id]:groupProviderDrafts.get(id)"),"保存时提交供应商开关状态");
 assert.ok(hostText.includes("groupModelProviders")&&hostText.includes("advanceProviderSelections"),"宿主持久化并推进供应商快照");
+assert.ok(!hostText.includes("if(!current.length)continue;"),"零现有模型的供应商订阅不被丢弃");
 assert.ok(hostText.includes("if(result && await syncGroupModels(requestOptions, run))result=await refresh"),"刷新后按最新本地模型应用新发布模型");
 assert.ok(hostText.includes("模型库尚未就绪，请先更新模型库"),"模型库缺失时不误删勾选");
 assert.ok(css.includes(".group-provider-row")&&css.includes(".group-provider-auto"),"选择框样式就位");
@@ -101,6 +109,38 @@ assert.deepEqual([...providerDrafts.get("IR-g")["pub-a"].known].sort(),["pub-a/n
 providerRow().children[0].checked=false;providerRow().children[0].handlers.change();
 assert.equal(drafts.get("IR-g").length,0,"供应商取消勾选取消全部单模型");
 assert.ok(saveUpdates>=4,"修改模型或开关均出现保存入口");
+// Header: search + 过滤N个月前的模型 + 全选 + 完成；默认 6，范围 1–100。
+const head=menu.children[0];
+assert.equal(head.children.length,4,"搜索框与完成按钮之间有两个勾选项");
+const filterLabel=head.children[1],allLabel=head.children[2],monthsInput=filterLabel.children[2];
+assert.equal(filterLabel.children[0].checked,true,"默认启用最近模型过滤");
+assert.equal(monthsInput.value,"6");assert.equal(monthsInput.min,"1");assert.equal(monthsInput.max,"100");assert.equal(monthsInput.step,"1");
+assert.equal(allLabel.children[1].text,"全选");
+// 全选：只选当前 6 个月内的模型，并自动勾选所有相关供应商的自动添加；取消即全不选。
+dom.state.data.currentGroups.push({id:"IR-g2"});drafts.clear();providerDrafts.clear();
+dom.open({},"IR-g2");
+const head2=menu.children[0],allCheck=head2.children[2].children[0],filterCheck=head2.children[1].children[0];
+allCheck.checked=true;allCheck.handlers.change();
+assert.deepEqual([...drafts.get("IR-g2")].sort(),["pub-a/new","pub-b/x"],"全选只选过滤后可见的模型");
+assert.equal(providerDrafts.get("IR-g2")["pub-a"].enabled,true,"全选自动勾选供应商自动添加");
+assert.equal(providerDrafts.get("IR-g2")["pub-b"].enabled,true);
+assert.ok(providerDrafts.get("IR-g2")["pub-a"].known.includes("pub-a/old"),"自动添加快照仍记录该供应商全部现有模型");
+menu.children[1].children[0].children[0].children[1].handlers.click();
+assert.equal(menu.children[1].children[0].children.slice(1).some(row=>row.children[1].textContent.includes("pub-a/old")),false,"全选后过滤仍隐藏未选中的旧模型");
+allCheck.checked=false;allCheck.handlers.change();
+assert.equal(drafts.get("IR-g2").length,0,"取消全选清空所有模型");
+assert.equal(providerDrafts.get("IR-g2")["pub-a"].enabled,false,"取消全选同时取消自动添加");
+// 供应商勾选会联动自动添加，取消供应商勾选也会取消自动添加。
+const row2=menu.children[1].children[0].children[0];
+row2.children[0].checked=true;row2.children[0].handlers.change();
+assert.equal(providerDrafts.get("IR-g2")["pub-a"].enabled,true,"供应商勾选自动勾选自动添加");
+assert.deepEqual([...drafts.get("IR-g2")].sort(),["pub-a/new","pub-a/old"],"供应商勾选包含旧模型");
+const row2b=menu.children[1].children[0].children[0];
+row2b.children[0].checked=false;row2b.children[0].handlers.change();
+assert.equal(providerDrafts.get("IR-g2")["pub-a"].enabled,false,"供应商取消勾选自动取消自动添加");
+// 关闭过滤后旧模型重新出现。
+filterCheck.checked=false;filterCheck.handlers.change();
+assert.equal(menu.children[1].children[0].children[0].children[1].textContent.includes("/2"),true,"关闭过滤显示供应商全部模型");
 // Execute host sync with in-memory files to verify persisted state/config and no-op refresh.
 let stored={groupModelSelections:{"IR-g":["pub-a/old"]},groupModelProviders:{"IR-g":{"pub-a":{enabled:true,known:["pub-a/old"]}}},groupModelOwnership:{"IR-g":[]},groupModelFilters:{"IR-g":{noChat:true}}};
 let configText=JSON.stringify({groups:[{id:"IR-g",members:["native/keep"],placed:["native/keep"]}]});
