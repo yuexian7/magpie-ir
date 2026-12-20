@@ -2,7 +2,7 @@
 //   * 续航表「1 额度约耗 token」「能力指数」两列边界线与表头纵向对齐；
 //   * 适用额度文字相对控件居中、选项单行；
 //   * 预览所有规则与最终顺序都用六列：窄序号、供应商/账户/模型、账号额度、
-//     1 额度约耗 token、最快过期、模型能力（纯数字），速度贴模型名；
+//     1 额度约耗 token、最快过期、模型能力（分数/排名，如 90/排名1），速度贴模型名；
 //   * 上游异常处理、图片预处理各一节，无总开关，两个独立子开关带分隔线；
 //   * 上游节的本机 DSH 状态灯、离线安装提示、测试连通性按钮。
 import assert from "node:assert/strict";
@@ -40,7 +40,8 @@ assert.equal(app.includes("规则指标"), false, "规则指标列已由模型�
 assert.equal(app.includes("<th>1额度约合</th>"), false);
 assert.ok(app.includes('<col class="rp-i">'), "序号列必须用 colgroup 固定成窄列");
 assert.ok(css.includes(".rp-table col.rp-i { width: 3%; }"), "序号列宽度必须固定");
-assert.ok(app.includes("class=\"rp-ability\">") && app.includes("finite(ability) ? esc(ability)"), "模型能力排名列只显示整数名次");
+assert.ok(app.includes("class=\"rp-ability\">") && app.includes('scoreText + "/排名" + rank'), "模型能力列同时显示分数和全库名次");
+assert.ok(app.includes("groupAbilityScore(info, abilitySource)") && app.includes("groupAbilityValue(info, abilitySource)"), "分数与名次都按本组能力来源取");
 assert.equal(app.includes("function previewMetric"), false, "预览不再需要规则指标列");
 assert.ok(app.includes("class=\"rp-speed\"> ' + Math.round(model.info.tps) + 'tok/s"), "有速度时在模型名旁标 tok/s");
 assert.ok(app.includes("fallback.length") && app.includes("4 · 最终排序"), "剩余顺序与每规则最终排序必须保留");

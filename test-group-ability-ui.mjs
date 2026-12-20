@@ -22,7 +22,7 @@ vm.runInNewContext(block('  $("#groupPlans").addEventListener("click",async e=>{
 const choice=(id,value)=>click({target:{closest:sel=>sel==='[data-group-choice]'?{dataset:{groupId:id,groupChoice:'abilitySource',value:JSON.stringify(value)}}:null}});
 await choice('ir-a','coding');assert.equal(drafts.get('ir-a').abilitySource,'coding');assert.equal(ctx.value(a,'abilitySource'),'coding');assert.equal(ctx.value(b,'abilitySource'),'coding');assert.equal(a.abilitySource,'software');assert.equal(drafts.has('ir-b'),false);
 vm.runInNewContext(block('  function samePreviewModel(', '  function previewModelLabel(')+';this.preview=computeGroupPreview;this.context=previewGroupContext;',Object.assign(ctx,{classificationConfig:()=>({})}));
-const infos=[{type:'paid',account:'x',intelligence:99,abilityRanks:{abilityIndex:2,software:1,coding:2}},{type:'paid',account:'y',intelligence:20,abilityRanks:{abilityIndex:1,software:2,coding:1}}];
+const infos=[{type:'paid',account:'x',intelligence:99,abilityScores:{software:80,coding:60},abilityRanks:{abilityIndex:2,software:1,coding:2}},{type:'paid',account:'y',intelligence:20,abilityScores:{software:70,coding:90},abilityRanks:{abilityIndex:1,software:2,coding:1}}];
 const models=infos.map((modelInfo,i)=>({provider:'p'+i,model:'m'+i,modelInfo}));
 state.data.routingData.modelInfo=Object.fromEntries(infos.map((info,i)=>['p'+i+'|m'+i,info]));
 const raw={id:'ir-a',models};
@@ -38,12 +38,14 @@ const nodes={'#rpList':{},'#rpDetail':{},'#rpScheme':{}};
 Object.assign(ctx,{$:key=>nodes[key],previewState:{scheme,group:'ir-a'},visiblePreviewGroups:()=>[raw],routeDisplay:x=>x||'',previewModelCell:()=>'',previewQuotaCell:()=>'',previewPerUnitCell:()=>'',previewExpiryCell:()=>''});
 vm.runInNewContext(block('  function renderRoutePreviewBody(', '  function openRoutePreview(')+';this.renderPreview=renderRoutePreviewBody;',ctx);
 ctx.renderPreview();assert.ok(nodes['#rpDetail'].innerHTML.includes('<th>软件工程</th>'));assert.ok(!nodes['#rpDetail'].innerHTML.includes('<th>编程</th>'));
+assert.ok(nodes['#rpDetail'].innerHTML.includes('>80/排名1<')&&nodes['#rpDetail'].innerHTML.includes('>70/排名2<'),'能力列同时显示组来源分数与全库名次');
 let saved;ctx.saveGroupPatch=async (...args)=>{saved=args;return true;};
 Object.assign(ctx,{groupModelDrafts:new Map(),groupProviderDrafts:new Map(),groupFilterDrafts:new Map(),groupMemberRefsDrafts:new Map()});
 await click({target:{closest:sel=>sel==='[data-group-model-save]'?{dataset:{groupModelSave:'ir-a'}}:null}});
 assert.equal(saved[0],'ir-a');assert.equal(saved[1].abilitySource,'coding');assert.equal(a.abilitySource,'software','request does not optimistically change saved group');
 // The host response supplies the new saved group; drafts are cleared by existing groupsEdit success handling.
 a.abilitySource='coding';drafts.delete('ir-a');assert.deepEqual(order(raw),[1,0]);ctx.renderPreview();assert.ok(nodes['#rpDetail'].innerHTML.includes('<th>编程</th>'));
+assert.ok(nodes['#rpDetail'].innerHTML.includes('>90/排名1<'),'换成编程后分数也换成编程分，名次换编程名次');
 vm.runInNewContext(block('  function groupBatchPatch(', '  async function applyBatchEdit()')+';this.batch=groupBatchPatch;',ctx);
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.batch({abilitySource:'software'},schema))),{abilitySource:'software'});
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.batch({abilitySource:'abilityIndex'},schema))),{abilitySource:'abilityIndex'});

@@ -577,8 +577,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-table col.rp-p { width: 30%; }
 .rp-table col.rp-q { width: 17%; }
 .rp-table col.rp-u { width: 15%; }
-.rp-table col.rp-e { width: 23%; }
-.rp-table col.rp-ability { width: 11%; }
+.rp-table col.rp-e { width: 22%; }
+/* 能力列同时放分数和名次，比单一名次宽一点。 */
+.rp-table col.rp-ability { width: 12%; }
 .rp-table th:first-child, .rp-table td:first-child { padding-inline: 3px; }
 .rp-q { font-variant-numeric: tabular-nums; }
 .rp-e { font-variant-numeric: tabular-nums; }

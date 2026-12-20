@@ -190,6 +190,22 @@
     const value = info?.abilityRanks?.[source];
     return typeof value === "number" && Number.isFinite(value) && value >= 1 && Number.isInteger(value) ? value : null;
   }
+  // 预览能力列同时显示分数和名次：只看名次不知道分差，只看分数不知道排第几。
+  // 分数的口径与 lib/ability-sources.mjs 一致：总能力指数取续航页那个值（含人工分），
+  // 其它来源只读模型库维度分，缺失时不借总分冒充。
+  function groupAbilityScore(info, source) {
+    if (!info) return null;
+    const key = Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, source) ? source : "abilityIndex";
+    if (key === "abilityIndex") return finite(info.intelligence) ? info.intelligence : null;
+    const value = info.abilityScores && info.abilityScores[key];
+    return finite(value) ? value : null;
+  }
+  // 与续航页 fmtAbility 同口径：最多一位小数，整数不带小数点。
+  function groupAbilityScoreText(value) {
+    if (!finite(value)) return "";
+    const n = +Number(value).toFixed(1);
+    return String(Number.isInteger(n) ? n : n.toFixed(1));
+  }
   const BUILTIN_STEPS = [
     ["free", "any", "any", "smartest"],
     ["freePlan", "any", "expiring24h", "soonest"],
@@ -1261,8 +1277,7 @@
   // 显示模型库成绩。只有人工值才挂“可编辑”样式，避免把库值也误读成手动。
   const fmtAbility = (v) => {
     if (!finite(v)) return "无";
-    const n = +v.toFixed(1);
-    return String(Number.isInteger(n) ? n : n.toFixed(1));
+    return groupAbilityScoreText(v);
   };
   function abilityCell(r, m) {
     const key = modelKeyOf(r, m);
@@ -3068,14 +3083,26 @@
       return;
     }
     const deferred = new Set(preview.deferred || []);
+    // 能力列：分数和全库名次一起显示（例如 90/排名1）。只看名次不知道分差，
+    // 只看分数不知道排第几；缺一项时只显示另一项，两项都没有才是未知。
+    const previewAbilityCell = (info) => {
+      const source = ABILITY_SOURCE_LABELS[abilitySource] || ABILITY_SOURCE_LABELS.abilityIndex;
+      const score = groupAbilityScore(info, abilitySource), rank = groupAbilityValue(info, abilitySource);
+      if (!finite(score) && !finite(rank)) return '<span class="dim">—</span>';
+      const scoreText = finite(score) ? groupAbilityScoreText(score) : "";
+      const text = finite(score) && finite(rank) ? scoreText + "/排名" + rank : scoreText || "排名" + rank;
+      const hint = finite(score) && finite(rank) ? "分数 " + scoreText + "，全库排名 " + rank
+        : finite(score) ? "分数 " + scoreText + "，没有全库排名" : "没有分数，只有全库排名 " + rank;
+      return '<span title="' + esc(source + "：" + hint + "。名次越小越优") + '">' + esc(text) + "</span>";
+    };
     const mkRow = (idx, k, final, origin) => {
-      const model = preview.models[idx], ability = groupAbilityValue(model.info, abilitySource);
+      const model = preview.models[idx];
       const position = final ? preview.order.indexOf(idx) + 1 : k + 1;
       const from = preview.steps[position - 1];
       const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
       return '<tr><td class="rp-i">' + position + '</td><td class="rp-p">' + previewModelCell(model) + originLabel + '</td>' +
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
-        '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + (finite(ability) ? esc(ability) : '<span class="dim">—</span>') + '</td></tr>';
+        '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + previewAbilityCell(model.info) + '</td></tr>';
     };
     const headFor = () => '<tr><th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>' + esc(ABILITY_SOURCE_LABELS[abilitySource]) + '</th></tr>';
     const tableFor = (indices, final = false, origin = false) => '<table class="rp-table"><colgroup><col class="rp-i"><col class="rp-p"><col class="rp-q"><col class="rp-u"><col class="rp-e"><col class="rp-ability"></colgroup><thead>' + headFor() + '</thead><tbody>' + indices.map((idx, k) => mkRow(idx, k, final, origin)).join('') + '</tbody></table>';
@@ -3107,6 +3134,7 @@
       note +
       ruleSections + fallbackSection + deferredSection +
       '<p class="rp-note">依次连接各规则默认展开的子规则 4、「剩余顺序」与「暂时暂停使用」，就是整个路由组的最终顺序。前三条子规则依次缩小候选，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
+      '<p class="rp-note">最后一列按这个组的能力来源同时显示分数和名次，例如「90/排名1」：斜线前是分数，总能力指数的分数就是续航页显示的那个值（含人工分）；斜线后是全库排名，名次越小越优。缺一项就只显示另一项。</p>' +
       '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
       '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p>';
   }

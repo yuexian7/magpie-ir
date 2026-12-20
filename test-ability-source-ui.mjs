@@ -9,7 +9,7 @@ const app=readFileSync('page/app.js','utf8');
 const block=(a,b)=>{const i=app.indexOf(a),j=app.indexOf(b,i);assert.ok(i>=0&&j>i);return app.slice(i,j);};
 const state={data:{ruleColumns:[]},schemes:[],unsavedSchemes:new Set()};
 const ctx={state,esc:String,finite:Number.isFinite,window:{IRClassification},DEFAULT_PER_UNIT:30000,hasOwn:(x,k)=>Object.prototype.hasOwnProperty.call(x,k)};
-vm.runInNewContext(block('  const ABILITY_SOURCE_LABELS =','  const BUILTIN_STEPS =')+block('  function samePreviewModel(', '  function previewGroupContext(')+';this.labels=ABILITY_SOURCE_LABELS;this.source=groupAbilitySource;this.value=groupAbilityValue;this.preview=computeGroupPreview;',ctx);
+vm.runInNewContext(block('  const ABILITY_SOURCE_LABELS =','  const BUILTIN_STEPS =')+block('  function samePreviewModel(', '  function previewGroupContext(')+';this.labels=ABILITY_SOURCE_LABELS;this.source=groupAbilitySource;this.value=groupAbilityValue;this.score=groupAbilityScore;this.text=groupAbilityScoreText;this.preview=computeGroupPreview;',ctx);
 const scheme={id:'x',abilitySource:'software',steps:[{billing:'any',account:'any',filter:'any',sort:'smartest'}]};
 // Library ranks drive routing; intelligence stays the endurance-page exponent and must not affect order.
 const info=[{type:'paid',account:'a',model:'m1',intelligence:95,abilityScores:{software:50,coding:90},abilityRanks:{abilityIndex:2,software:2,coding:1}},{type:'paid',account:'a',model:'m2',intelligence:70,abilityScores:{software:95,coding:40},abilityRanks:{abilityIndex:3,software:1,coding:2}},{type:'paid',account:'b',model:'m3',intelligence:99,abilityScores:{software:null,coding:0},abilityRanks:{abilityIndex:1,coding:3}}];
@@ -50,5 +50,15 @@ assert.deepEqual(metrics(m),metrics(hostModel),'invalid manual UI prices/context
 feedbackState.actualModels={};for(const field of ['name','id','apiId']){m.name='GPT 5';m.id='gpt-5';m.apiId='gpt-5';m[field]='gpt-5-fast';feedbackCtx.feedback();assert.equal(Object.keys(m.abilityRanks).length,0,field+' raw variant gate');}
 m.name='GPT 5';m.id='gpt-5';m.apiId='gpt-5';m.realModelAutomatic={id:'gpt-5',name:'fast candidate metadata'};feedbackCtx.feedback();assert.equal(m.abilityRanks.abilityIndex,2,'automatic metadata does not redefine the original identity');
 assert.ok(!app.includes('abilitySourceControl')&&!app.includes('changeSchemeAbilitySource')&&!app.includes('schemeAbilitySource'));assert.ok(app.includes('m.abilityRanks = entry?.abilityRanks'));
-assert.ok(app.includes('groupAbilityValue(model.info, abilitySource)'));
+assert.ok(app.includes('groupAbilityValue(info, abilitySource)')&&app.includes('groupAbilityScore(info, abilitySource)'),'preview ability column reads both rank and score from the group source');
+// 预览能力列的例子「90/排名1」：分数取本组来源（总能力指数与续航页同口径），名次单独取排名。
+assert.equal(ctx.score(info[0],'abilityIndex'),95,'total score stays the endurance exponent');
+assert.equal(ctx.score(info[0],'software'),50);
+assert.equal(ctx.score(info[2],'software'),null,'missing dimension score is not faked');
+assert.equal(ctx.score({abilityScores:{coding:0}},'coding'),0,'zero score is valid');
+assert.equal(ctx.score({intelligence:99,abilityScores:{abilityIndex:20}},'abilityIndex'),99,'manual exponent wins over library total');
+assert.equal(ctx.score({abilityScores:{abilityIndex:80}},'abilityIndex'),null,'missing total never substitutes library total');
+assert.equal(ctx.score({intelligence:99},'nope'),99,'invalid source falls back to total');
+assert.equal(ctx.score(null,'coding'),null);
+assert.equal(ctx.text(63.66),'63.7');assert.equal(ctx.text(90),'90');assert.equal(ctx.text(null),'');
 console.log('Ability source UI: 15 labels, group-only ranks, legacy scheme ignored, zero/missing, manual exponent, feedback and preview parity PASS');
