@@ -36,7 +36,7 @@ assert.throws(()=>deleteIRGroups(dependent,["ir-new2","foreign"]),/ir-/);
 text=JSON.stringify(original);let reads=0;ctx.readFile=async()=>++reads===1?text:text+" ";
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:4,delete:true,ids:["ir-new2"],patch:{}}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/变化/);assert.equal(writes,1);
 // Execute the real card renderer: only visible managed groups get delete controls.
-const box={innerHTML:""};Object.assign(ui,{groupSettingsOpen:new Set(),groupMemberRefsDrafts:new Map(),esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],stale:[],refs:[],filters:{},byRef:new Map()})});
+const box={innerHTML:""};Object.assign(ui,{groupSettingsOpen:new Set(),groupMemberRefsDrafts:new Map(),esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],list:[],stale:[],refs:[],filters:{},byRef:new Map()})});
 vm.runInNewContext(app.slice(app.indexOf("  function renderExistingGroups("),app.indexOf("  function groupModelReleasedAt("))+";this.render=renderExistingGroups",ui);ui.render(box);
 assert.ok(box.innerHTML.includes('data-group-delete="ir-new2"'));assert.ok(!box.innerHTML.includes('data-group-delete="foreign"'));
 assert.ok(app.includes("data-batch-delete"));

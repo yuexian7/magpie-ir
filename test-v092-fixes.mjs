@@ -10,7 +10,7 @@ import { readJSON, readUsageIndex, collect } from "./lib/endurance.mjs";
 import { createModelIndex } from "./lib/model-library.mjs";
 import { BUILTIN, defaultSchemes } from "./lib/schemes.mjs";
 import { runFingerprintRun, claimRun, memoryStore, newOwner } from "./lib/fp-run.mjs";
-import { recordAvoid, readAvoid, compactAvoid, avoidKey, AVOID_FILE } from "./lib/avoid-journal.mjs";
+import { recordAvoid, readAvoid, readAvoidInfo, compactAvoid, avoidKey, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -122,6 +122,13 @@ const HERE = dirname(fileURLToPath(import.meta.url));
   await recordAvoid(file, "p", "late", t0 + 90_000);
   const updated = await readAvoid(file, t0);
   eq("追加不丢已有记录", Object.keys(updated).sort(), ["p|late", "p|m", "q|m"]);
+  await recordAvoid(file, "p", "why", t0 + 70_000, "插件判定上游异常（回复正文）");
+  const detailed = await readAvoidInfo(file, t0);
+  eq("避让记录带上给预览看的原因", detailed["p|why"].reason, "插件判定上游异常（回复正文）");
+  eq("没有原因的旧记录仍可读", detailed["p|m"].reason, "");
+  eq("带原因的记录也读得出截止时间", detailed["p|why"].until, t0 + 70_000);
+  await compactAvoid(file, t0);
+  eq("压缩后原因不丢", (await readAvoidInfo(file, t0))["p|why"].reason, "插件判定上游异常（回复正文）");
   rmSync(work, { recursive: true, force: true });
 }
 

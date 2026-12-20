@@ -2143,7 +2143,8 @@
         const h = merged[kind];
         const sameToken = h && Number(h.token) === Number(p.token);
         const terminal = sameToken && (h.phase === "done" || h.phase === "error" || h.phase === "cancelled" || kind === "library" && h.phase === "ready" || kind === "bridge" && ["connected", "disconnected"].includes(h.phase));
-        const expired = Date.now() - p.at > PENDING_MS;
+        // 指纹测试要先等宿主替换完成（宿主里是 35 秒保护，还会写心跳；页面另外有 60 秒兜底）。
+        const expired = kind === "fingerprint" ? Date.now() - p.at > Math.max(PENDING_MS, 60000) : Date.now() - p.at > PENDING_MS;
         if (terminal) { pendingJobs.delete(kind); continue; }
         // 只有 jobs.js 对本 token 的新鲜后台心跳才算已接单；本地 running
         // 或 previous 回填的状态不能证明进程存活，也不能无限挡住启动超时。
@@ -2626,7 +2627,10 @@
   });
   // ── 预览路由顺序 ─────────────────────────────────────
   // 打开时只列组，不预选、不排序；点击后才在浏览器内按当前方案与本地覆盖计算。
-  const previewState = { scheme: null, group: null, loading: false, timer: 0 };
+  // locked：从路由组页打开，组和路由方式都已确定，面板不再列组，只画这个组。
+  // native：这个组用的是 magpie 自带路由方式，插件规则不参与，没有可预览的顺序。
+  // draft：路由组页打开时带过来的未保存草稿（目前只有能力来源）。
+  const previewState = { scheme: null, group: null, loading: false, timer: 0, locked: false, native: false, draft: null };
   const hasOwn = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 
   function visiblePreviewGroups() {
@@ -2949,24 +2953,40 @@
     // 与运行时一致：正在暂停使用/休息的模型排到最后，但不会丢失模型。
     // AVOID/MODEL_AVOID 是中间件进程内状态，页面只有 DATA.avoid 与 resting。
     const avoid = routingData.avoid || {};
+    const avoidInfo = routingData.avoidInfo || {};
+    // 为什么排队尾：magpie 的 usage.jsonl 错误状态（429/5xx/硬拒绝）或插件的上游异常保护。
+    const avoidWhy = (info) => {
+      if (!info || typeof info !== "object") return "近期请求出错，暂时排在最后";
+      if (info.source === "plugin") return String(info.reason || "插件判定上游异常");
+      const status = Number(info.status) || 0;
+      if (status === 429) return "magpie 记录到 429 限流";
+      if (status >= 500) return "magpie 记录到 HTTP " + status + " 错误";
+      if (status === 0) return "magpie 记录到连接失败";
+      if (status >= 400) return "magpie 记录到 HTTP " + status + (info.hard ? "（上游拒绝）" : "");
+      return "magpie 记录到上游错误";
+    };
     const kept = [], deferred = [];
+    const deferredWhy = {};
     for (const idx of order) {
       const pid = models[idx].provider;
       const mm = models[idx].model;
       const mid = models[idx].entryModel || (typeof mm === "string" ? mm : (mm?.id || mm?.apiId || models[idx].info?.model || ""));
-      if ((finite(avoid[pid]) && avoid[pid] > nowMs) || (mid && finite(avoid[pid + "|" + mid]) && avoid[pid + "|" + mid] > nowMs) || models[idx].resting) deferred.push(idx);
+      const providerAvoided = finite(avoid[pid]) && avoid[pid] > nowMs;
+      const modelAvoided = !!(mid && finite(avoid[pid + "|" + mid]) && avoid[pid + "|" + mid] > nowMs);
+      if (modelAvoided || providerAvoided) { deferred.push(idx); deferredWhy[idx] = avoidWhy(avoidInfo[modelAvoided ? pid + "|" + mid : pid]); }
+      else if (models[idx].resting) { deferred.push(idx); deferredWhy[idx] = "在 magpie 里暂停使用"; }
       else kept.push(idx);
     }
     const finalOrder = kept.concat(deferred);
     for (const stage of stages) stage.final = finalOrder.filter((idx) => stage.sort.includes(idx));
-    return { ...group, models, rules, stages, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback, deferred };
+    return { ...group, models, rules, stages, order: finalOrder, steps: finalOrder.map((idx) => stepAt[idx] ?? -1), fallback, deferred, deferredWhy };
   }
 
-  function previewGroupContext(group) {
+  function previewGroupContext(group, draft) {
     const savedGroup = state.data?.currentGroups?.find(g => String(g.id) === String(group.id));
     return {
       ...group,
-      abilitySource: savedGroup?.abilitySource ?? group.abilitySource,
+      abilitySource: draft?.abilitySource ?? savedGroup?.abilitySource ?? group.abilitySource,
       routingData: state.data?.routingData || {},
       classification: classificationConfig(),
       rows: state.data?.rows || [],
@@ -3049,9 +3069,12 @@
   function renderRoutePreviewBody() {
     const s = previewState.scheme, list = $("#rpList"), det = $("#rpDetail");
     if (!s) return;
-    const groups = visiblePreviewGroups();
+    const all = visiblePreviewGroups();
+    const groups = previewState.locked ? all.filter((g) => String(g.id) === String(previewState.group)) : all;
+    const previewDialog = $("#routePreview");
+    if (previewDialog?.classList) previewDialog.classList.toggle("rp-locked", !!previewState.locked);
     $("#rpScheme").textContent = s.name;
-    list.innerHTML = groups.map((g) => {
+    list.innerHTML = previewState.locked ? "" : groups.map((g) => {
       const n = Number.isFinite(g.modelCount) ? g.modelCount : (g.models || []).length;
       const on = previewState.group === g.id;
       const busy = on && previewState.loading;
@@ -3059,11 +3082,18 @@
         '<span class="rp-nm"><span class="rp-name">' + esc(g.name || g.id) + '</span><span class="rp-count" title="' + n + ' 个模型">' + n + "</span>" + (busy ? '<span class="rp-spin" aria-hidden="true"></span>' : "") + "</span>" +
         '<span class="rp-meta">' + esc(routeDisplay(g.routing)) + (busy ? " · 计算中…" : "") + "</span></button>";
     }).join("");
-    if (!groups.length) {
-      det.innerHTML = '<div class="empty-card"><span class="t">还没有可预览的路由组</span><span class="d">在 magpie 里启用并显示路由组后，这里会列出它们。</span></div>';
+    if (previewState.native) {
+      det.innerHTML = '<div class="rp-instruction"><h3>' + esc(s.name) + '</h3><p>这个路由组现在用的是 magpie 自带路由方式，插件的路由规则不参与排序，所以没有可预览的顺序。</p>' +
+        '<p class="rp-note">把路由方式改成 IR 方案后，这里会按每条规则列出完整顺序。</p></div>';
       return;
     }
-    const raw = groups.find((x) => x.id === previewState.group);
+    if (!groups.length) {
+      det.innerHTML = previewState.locked
+        ? '<div class="empty-card"><span class="t">这个路由组现在不能预览</span><span class="d">它在 magpie 里已停用或已隐藏；启用后重新打开即可。</span></div>'
+        : '<div class="empty-card"><span class="t">还没有可预览的路由组</span><span class="d">在 magpie 里启用并显示路由组后，这里会列出它们。</span></div>';
+      return;
+    }
+    const raw = groups.find((x) => String(x.id) === String(previewState.group));
     if (!raw) {
       det.innerHTML = '<div class="rp-instruction"><h3>选择一个路由组</h3><p>点击左侧的路由组，按当前方案、额度选择和手动覆盖计算完整模型顺序。</p>' +
         '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
@@ -3076,7 +3106,7 @@
       det.innerHTML = '<div class="rp-instruction"><h3>' + esc(raw.name || raw.id) + '</h3><div class="rp-progress"><span class="rp-spin" aria-hidden="true"></span><span>正在按当前额度、路由规则和页面上没保存的改动计算模型顺序…</span></div></div>';
       return;
     }
-    const context = previewGroupContext(raw), abilitySource = groupAbilitySource(context);
+    const context = previewGroupContext(raw, previewState.draft), abilitySource = groupAbilitySource(context);
     const preview = computeGroupPreview(context, s);
     if (!preview.models.length) {
       det.innerHTML = '<div class="empty-card"><span class="t">' + esc(raw.name || raw.id) + ' 里还没有模型</span><span class="d">把模型放进这个路由组后即可预览。</span></div>';
@@ -3100,7 +3130,9 @@
       const position = final ? preview.order.indexOf(idx) + 1 : k + 1;
       const from = preview.steps[position - 1];
       const originLabel = origin ? '<span class="rp-via">来自' + (from >= 0 ? "第 " + (from + 1) + " 条规则" : "剩余顺序") + "</span>" : "";
-      return '<tr><td class="rp-i">' + position + '</td><td class="rp-p">' + previewModelCell(model) + originLabel + '</td>' +
+      const why = deferred.has(idx) ? String(preview.deferredWhy?.[idx] || "") : "";
+      const whyLabel = why ? '<span class="rp-why">排队尾：' + esc(why) + '</span>' : "";
+      return '<tr><td class="rp-i">' + position + '</td><td class="rp-p">' + previewModelCell(model) + originLabel + whyLabel + '</td>' +
         '<td class="rp-q">' + previewQuotaCell(model) + '</td><td class="rp-u">' + previewPerUnitCell(model) + '</td>' +
         '<td class="rp-e">' + previewExpiryCell(model) + '</td><td class="rp-ability">' + previewAbilityCell(model.info) + '</td></tr>';
     };
@@ -3123,7 +3155,7 @@
     }).join('');
     const fallback = preview.order.filter((idx) => preview.fallback.includes(idx) && !deferred.has(idx));
     const fallbackSection = fallback.length ? '<section class="rp-rule rp-fallback"><h4>剩余顺序</h4><p class="rp-runtime">没有被任何规则选中的模型。</p>' + tableFor(fallback, true) + '</section>' : '';
-    const deferredSection = preview.deferred.length ? '<section class="rp-rule rp-fallback"><h4>暂时暂停使用</h4><p class="rp-runtime">暂停使用中的模型统一延后，保留原规则的相对顺序；每个模型只在此处列出一次。</p>' + tableFor(preview.deferred, true, true) + '</section>' : '';
+    const deferredSection = preview.deferred.length ? '<section class="rp-rule rp-fallback"><h4>暂时暂停使用</h4><p class="rp-runtime">当前还在报错或正在暂停使用的模型统一排到最后（模型名下方是排队尾的原因），保留它们在原规则里的相对顺序；每个模型只在此处列出一次。</p>' + tableFor(preview.deferred, true, true) + '</section>' : '';
     const now = routeDisplay(raw.routing);
     const same = now === s.name;
     const note = same
@@ -3137,12 +3169,17 @@
       '<p class="rp-note">最后一列按这个组的能力来源同时显示分数和名次，例如「90/排名1」：斜线前是分数，总能力指数的分数就是续航页显示的那个值（含人工分）；斜线后是全库排名，名次越小越优。缺一项就只显示另一项。</p>' +
       '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
       '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p>';
+    if (previewState.locked) det.innerHTML += '<p class="rp-note">这是从路由组页打开的预览：只显示当前这个组和它的路由方式；成员按 magpie 里已保存的组成员计算，页面上没保存的模型勾选不会体现在这里。</p>';
   }
 
-  function openRoutePreview(scheme) {
+  function openRoutePreview(scheme, options) {
+    const o = options || {};
     clearTimeout(previewState.timer);
     previewState.scheme = scheme;
-    previewState.group = null;
+    previewState.locked = o.group != null;
+    previewState.native = !!o.native;
+    previewState.draft = o.draft || null;
+    previewState.group = o.group != null ? String(o.group) : null;
     previewState.loading = false;
     $("#routePreview").hidden = false;
     renderRoutePreviewBody();
@@ -3154,11 +3191,14 @@
     previewState.scheme = null;
     previewState.group = null;
     previewState.loading = false;
+    previewState.locked = false;
+    previewState.native = false;
+    previewState.draft = null;
   }
   $("#routePreview").addEventListener("click", (e) => {
     if (e.target === $("#routePreview") || e.target.closest("#rpClose")) { closeRoutePreview(); return; }
     const item = e.target.closest("[data-rp]");
-    if (!item) return;
+    if (!item || previewState.locked) return;
     const id = item.dataset.rp;
     if (previewState.group === id && !previewState.loading) return;
     clearTimeout(previewState.timer);
@@ -3361,18 +3401,59 @@
     let chips=external.map(ref=>({ref,source:"external"})).concat([...picked].filter(ref=>!external.includes(ref)&&!off.has(ref)).map(ref=>({ref,source:"picked"})));
     const memberDraft=groupMemberRefsDrafts.get(id);if(memberDraft){const keep=new Set(memberDraft);chips=chips.filter(c=>keep.has(c.ref));}
     const stale=[...resolved.staleMembers,...resolved.models.filter(x=>!byRef.get(groupCanonicalRef(x.placed))?.m?.realModel?.id&&!byRef.get(groupCanonicalRef(x.placed))?.m?.libraryId)];
-    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,stale};
+    // 页面列表永远列出所有已启用模型，并按要求分色排序：
+    // 本组添加的（蓝）→ 添加了但不可用（黄）→ magpie 添加的（蓝，带删除）→ 没添加的 → 被两个勾选项过滤的（红框，最后）。
+    const externalRefs=new Set(chips.filter(c=>c.source==="external").map(c=>c.ref));
+    const pickedRefs=new Set(chips.filter(c=>c.source==="picked").map(c=>c.ref));
+    const selectedRefs=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)).map(x=>x.ref));
+    const filteredOut=m=>(filters.noChat&&m.callLimit==="chat")||(filters.imageOnly&&m.magpieSupportsImage!==true);
+    const inCatalog=new Set(models.map(x=>x.ref));
+    const list=[],seen=new Set();
+    const add=(ref,state)=>{if(seen.has(ref))return;seen.add(ref);list.push({ref,state});};
+    for(const x of models){
+      if(externalRefs.has(x.ref))add(x.ref,"external");
+      else if(filteredOut(x.m))add(x.ref,"filtered");
+      else if(pickedRefs.has(x.ref))add(x.ref,"picked");
+      else if(selectedRefs.has(x.ref)||off.has(x.ref))add(x.ref,"unavailable");
+      else add(x.ref,"idle");
+    }
+    // 目录里已经找不到的成员（magpie 侧仍在组里）同样算「添加了但不可用」。
+    const memberRefs=[...new Set(resolved.models.map(x=>groupCanonicalRef(x.placed)).concat((resolved.staleMembers||[]).map(x=>groupCanonicalRef(typeof x==="string"?x:x.placed||x.ref||x.id))))].filter(Boolean);
+    for(const ref of memberRefs)if(!inCatalog.has(ref))add(ref,"unavailable");
+    const order={picked:0,unavailable:1,external:2,idle:3,filtered:4};
+    list.sort((a,b)=>order[a.state]-order[b.state]);
+    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,stale,list};
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=groupBaseSelection(g);
     return groupMemberRefsDrafts.has(id)||JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
   }
+  // 路由组页的「预览路由顺序」：组和路由方式都已确定，只画这个组的详情。
+  function groupPreviewScheme(g) {
+    const raw = String(groupSettingValue(g, "routing") ?? "");
+    let slug = schemeSlugOf(raw);
+    if (!slug && /^(endurance|smart)$/i.test(raw)) slug = "Smart";
+    if (!slug) return null;
+    return state.schemes.find((s) => String(s.slug).toLowerCase() === slug.toLowerCase()) || null;
+  }
+  function openGroupRoutePreview(id) {
+    const g = (state.data?.currentGroups || []).find((x) => String(x.id) === String(id) && isManagedGroup(x));
+    if (!g) return;
+    const draft = groupSettingDrafts.get(String(id));
+    const scheme = groupPreviewScheme(g);
+    if (!scheme) { openRoutePreview({ name: routeDisplay(groupSettingValue(g, "routing")) }, { group: id, native: true }); return; }
+    openRoutePreview(scheme, { group: id, draft: { abilitySource: draft?.abilitySource } });
+  }
   function renderExistingGroups(box) {
     for(const details of box.querySelectorAll?.("details[data-group-settings]")||[]){const id=details.dataset.groupSettings;if(details.open)groupSettingsOpen.add(id);else groupSettingsOpen.delete(id);}
     const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
-      const chips=v.chips.map(c=>'<span class="group-chip'+(c.source==="external"?" external":"")+'" title="'+(c.source==="external"?"Magpie 添加的模型；不会因插件选择不匹配而删除":"在添加模型中取消勾选真实模型")+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.source==="external"?'<button type="button" data-group-external-remove="'+esc(c.ref)+'" data-group-id="'+esc(v.id)+'" aria-label="删除模型 '+esc(c.ref)+'">✕</button>':"")+'</span>').join("");
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到；保存不会自动删除 Magpie 添加的成员":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+((v.chips.some(c=>c.source==="external")||groupMemberRefsDrafts.has(v.id))?'<button type="button" class="btn danger-text" data-group-clear-models="'+esc(v.id)+'">删除所有模型</button>':"")+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+      const chipTitle={picked:"在「添加模型」里勾选并加入本组的模型；取消勾选请点「添加模型」",unavailable:"已在本组但当前不可用：模型已停用、被过滤，或在目录里找不到；保存后不会加入",external:"Magpie 添加的模型；不会因插件选择不匹配而删除",idle:"已启用但还没加进本组的模型",filtered:"被「禁止添加仅聊天模型」或「仅添加支持图片输入的模型」过滤，不会加入本组"};
+      const chips=v.list.map(c=>'<span class="group-chip '+c.state+'" title="'+esc(chipTitle[c.state]||"")+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.state==="external"?'<button type="button" data-group-external-remove="'+esc(c.ref)+'" data-group-id="'+esc(v.id)+'" aria-label="删除模型 '+esc(c.ref)+'">✕</button>':"")+'</span>').join("");
+      const clearModels=(v.chips.some(c=>c.source==="external")||groupMemberRefsDrafts.has(v.id))?'<button type="button" class="btn danger-text" data-group-clear-models="'+esc(v.id)+'">删除所有模型</button>':"";
+      const head='<div class="card-head group-head"><div class="group-head-row"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到；保存不会自动删除 Magpie 添加的成员":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+clearModels+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div>'+
+        '<div class="group-head-row group-head-tools"><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button type="button" class="btn" data-group-preview="'+esc(v.id)+'">预览路由顺序</button></div></div>';
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'">'+head+'<div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">还没有可见的 ir- 路由组</div>';
   }
   function groupModelReleasedAt(model) {
@@ -3571,6 +3652,7 @@
     const remove=e.target.closest("[data-group-delete]");if(remove){await deleteRouteGroups([remove.dataset.groupDelete]);return;}
     const choice=e.target.closest("[data-group-choice]");if(choice){const id=choice.dataset.groupId,k=choice.dataset.groupChoice,spec=groupSchema().find(x=>x.key===k),g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=JSON.parse(choice.dataset.value),old=groupSettingValue(g,k)||[];const next=spec.type==="multi"?(old.includes(value)?old.filter(x=>x!==value):old.concat(value)):value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:next});if(k==="sinkMode")groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),sink:value==="sink",noSink:value===""});renderGroups();return;}
     const enable=e.target.closest("[data-group-enable]");if(enable){const id=enable.dataset.groupEnable,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const old=groupSettingDrafts.get(id)?.disabled??g.disabled;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),disabled:!old});renderGroups();return;}
+    const previewBtn=e.target.closest("[data-group-preview]");if(previewBtn){openGroupRoutePreview(previewBtn.dataset.groupPreview);return;}
     const add=e.target.closest("[data-group-add]"),save=e.target.closest("[data-group-model-save]");if(add){openGroupModelPicker(add,add.dataset.groupAdd);return;}
     if(save){const id=save.dataset.groupModelSave,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const v=groupDraftView(g),patch={...groupSettingDrafts.get(id)};delete patch.sinkMode;
       const nextId=patch.id;delete patch.id;

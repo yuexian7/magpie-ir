@@ -156,6 +156,9 @@ assert.equal(state.jobs.fingerprint.phase, 'error', 'startup failure retry remai
 state.options.irFingerprint = { token: 800 };
 state.jobs.fingerprint = { token: 800, phase: 'running' };
 pendingJobs.set('fingerprint', { token: 800, at: Date.now() - 30000 });
+await load();
+assert.equal(state.jobs.fingerprint.phase, 'running', '30 秒仍在宿主 35 秒启动保护内，不判超时');
+pendingJobs.set('fingerprint', { token: 800, at: Date.now() - 90000 });
 hostSnapshot = {};
 await load();
 assert.equal(state.jobs.fingerprint.phase, 'timeout');
@@ -181,7 +184,7 @@ for (const [name, job, expected] of [
   state.options.irFingerprint = { token };
   state.jobs = { fingerprint: { token, phase: 'running', beat: Date.now(), local: true } };
   pendingJobs.clear(); abandonedJobs.clear();
-  pendingJobs.set('fingerprint', { token, at: Date.now() - 30000 });
+  pendingJobs.set('fingerprint', { token, at: Date.now() - 90000 });
   hostSnapshot = job ? { fingerprint: job } : {};
   await load();
   assert.equal(state.jobs.fingerprint.phase, expected, name);

@@ -14,7 +14,8 @@ writeFileSync(join(cfg,'plugin-providers.json'),JSON.stringify([{id:'p',name:'P'
 let active=request(7100000002),options={disableModelLibrary:true,manualPollMs:20,quotaPollMs:60000,irRefreshAt:0,fingerprintGateway:gw.url,irFingerprint:active,schemes:[],settings:{}};
 const save=()=>writeFileSync(join(cfg,'plugins.json'),JSON.stringify({plugins:[{spec:root,options}]}));
 const host=(await import(pathToFileURL(join(root,'host.js')).href)).default;
-const plugins=[];const launch=()=>{save();const p=host({directory:cfg},options);plugins.push(p);return p;};
+const plugins=[];// 新宿主在 options 写入之后才被 magpie 拉起（留 20ms 让文件时间与实例创建时间可区分）。
+const launch=async()=>{save();await sleep(20);const p=host({directory:cfg},options);plugins.push(p);return p;};
 const jobs=()=>json(join(root,'.ir-jobs.json'))||{};
 try {
  // Bank cancellation must complete without waiting for the loader, and late
@@ -27,12 +28,14 @@ try {
  console.log('ok bank cancellation has no requests or late history');
  // Real host starts worker once; dispose/reload leaves its existing sockets
  // alive and does not dispatch a second set of potentially billable samples.
-  const outgoing=launch();await sleep(150);
+  // 旧宿主（先于这次 options 写入创建）在保护窗口内不启动计费工作进程；
+  // 写入之后才起来的替换宿主（没有别的活实例）可以立刻接管，不必等满窗口。
+  const outgoing=host({directory:cfg},options);save();await sleep(150);
   assert.equal(gw.seen.chats,0);
   assert.equal(json(join(dir(root,active.token),'request.json')),null);
   await outgoing.dispose();
-  const first=launch();await until('one serial request',()=>gw.seen.chats===1,20000);const pid=json(join(dir(root,active.token),'worker.json')).pid;
- assert.equal(gw.seen.pins.every(p=>p==='fixture-pin-0'),true);await first.dispose();const second=launch();await sleep(150);
+  const restartedAt=Date.now();const first=await launch();await until('one serial request',()=>gw.seen.chats===1,20000);assert.ok(Date.now()-restartedAt<4000,'替换后的新宿主不必等满启动窗口');const pid=json(join(dir(root,active.token),'worker.json')).pid;
+ assert.equal(gw.seen.pins.every(p=>p==='fixture-pin-0'),true);await first.dispose();const second=await launch();await sleep(150);
  assert.equal(gw.seen.chats,1);assert.equal(gw.seen.aborted,0);assert.equal(json(join(dir(root,active.token),'worker.json')).pid,pid);
  gw.release();await until('host harvest',()=>jobs().fingerprint?.phase==='done');assert.equal(gw.seen.chats,3);assert.equal(history(root).length,1);assert.equal(history(root)[0].samples.length,3);await until('terminal cursor committed',()=>json(join(root,'.ir-state.json'))?.lastFingerprint===active.token);assert.equal(json(join(root,'.ir-state.json')).lastFingerprint,active.token);
  console.log('ok host restart preserves worker and fixed-account requests without replay');
@@ -44,7 +47,8 @@ try {
  active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;save();await until('retest done',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='done');assert.equal(gw.seen.chats,7);assert.equal(history(root).length,2);
  const progress=readFileSync(join(root,'page','fp-progress.js'),'utf8');assert.equal(progress.includes('fixture-pin'),false);assert.equal(progress.includes('NO_RAW_UPSTREAM_TEXT'),false);assert.equal(progress.includes('dialogue'),true);
   await second.dispose();console.log('ok explicit cancellation interrupts upstream; immediate new token retests once');
-  active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;const cancelling=launch();await sleep(150);
+  // 旧宿主（写入前就在）仍在启动保护窗口里：此时取消，不启动工作进程、不发题。
+  active=request(active.token+1);options={...options,irFingerprint:active};delete options.irFingerprintCancel;const cancelling=host({directory:cfg},options);save();await sleep(150);
   options={...options,irFingerprintCancel:{token:active.token+1,of:active.token}};save();await until('cancel pending startup',()=>jobs().fingerprint?.token===active.token&&jobs().fingerprint.phase==='cancelled');
   await sleep(6300);assert.equal(gw.seen.chats,7);
   assert.equal(json(join(dir(root,active.token),'request.json')),null);await cancelling.dispose();

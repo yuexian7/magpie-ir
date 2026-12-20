@@ -57,5 +57,5 @@ const schemes=[{slug:'a',enabled:true,abilitySource:'coding',steps:[]},{slug:'b'
 const routing=builder.build(schemes,{},{});assert.deepEqual(plain(routing.groupAbilitySources),{});assert.equal(routing.schemes.some(s=>Object.hasOwn(s,'abilitySource')),false);
 const withMap=builder.build(schemes,{}, {},null,null,null,null,null,null,null,dataCtx.sources);assert.deepEqual(plain(withMap.groupAbilitySources),plain(dataCtx.sources));
 const hash=value=>createHash('sha1').update(JSON.stringify(value)).digest('hex');assert.notEqual(hash(routing),hash(withMap),'routing map is part of published hash input');
-assert.ok(host.includes('}, chatOnly, groupAbilitySources)'));assert.ok(host.includes('const bodyJson = JSON.stringify(body)'));assert.ok(host.includes('routingData,'));
+assert.ok(host.includes('}, chatOnly, groupAbilitySources, avoidInfo)'));assert.deepEqual(plain(routing.avoidInfo),{},'避让原因不改变默认路由数据');assert.ok(host.includes('const bodyJson = JSON.stringify(body)'));assert.ok(host.includes('routingData,'));
 console.log('group ability host: 15 sources, native isolation, batch/save/default, rename/delete, virtual create/rename job views, validation, concurrency/backup/write failures, map/schema/hash PASS');

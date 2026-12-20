@@ -7,6 +7,7 @@ page/fingerprints.js
 page/fp-service.js
 page/fp-progress.js
 .ir-fp-mailbox/
+.ir-hosts/
 .ir-bridge-token
 .ir-bridge-info.json
 .ir-bridge-state.json

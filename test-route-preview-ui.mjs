@@ -17,10 +17,10 @@ const abilitySource = app.slice(app.indexOf("  const ABILITY_SOURCE_LABELS ="), 
 const renderSource = abilitySource + app.slice(app.indexOf("  function renderRoutePreviewBody("), app.indexOf("  function openRoutePreview("));
 const now = Date.now(), H = 3600000;
 const step = (billing="any", account="any", filter="any", sort="order") => ({billing, account, filter, sort});
-function fixture(infos, steps, avoid={}, resting=[]) {
+function fixture(infos, steps, avoid={}, resting=[], avoidInfo={}) {
   const models = infos.map((info, i) => ({provider:"p"+i, model:"m"+i, placed:"p"+i+"/m"+i, resting:resting.includes(i)}));
   const modelInfo = Object.fromEntries(models.map((m,i) => [m.placed, infos[i]]));
-  const group = {id:"g", name:"G", routing:"s", models, nowMs:now, routingData:{modelInfo, avoid}};
+  const group = {id:"g", name:"G", routing:"s", models, nowMs:now, routingData:{modelInfo, avoid, avoidInfo}};
   const scheme = {name:"s", steps};
   const preview = compute(group, scheme);
   const seats = models.map(m=>({key:m.provider,provider:m.provider,model:m.model,resting:m.resting}));
@@ -29,9 +29,10 @@ function fixture(infos, steps, avoid={}, resting=[]) {
   assert.deepEqual(preview.order, ex.seq);
   if (!steps.some(s=>s.sort === "random")) assert.deepEqual(preview.order, core("g", seats));
   assert.deepEqual(preview.stages, ex.stages);
-  const nodes = {"#rpList":{}, "#rpDetail":{}, "#rpScheme":{}};
+  const nodes = {"#rpList":{}, "#rpDetail":{}, "#rpScheme":{}, "#routePreview":{classList:{toggle(){}}}};
+  const previewState = {scheme, group:"g"};
   const render = new Function("previewState", "$", "visiblePreviewGroups", "routeDisplay", "computeGroupPreview", "previewGroupContext", "finite", "esc", "previewModelCell", "previewQuotaCell", "previewPerUnitCell", "previewExpiryCell", renderSource + ";return renderRoutePreviewBody;")(
-    {scheme, group:"g"}, key=>nodes[key], ()=>[group], x=>x, compute, x=>x, finite, esc,
+    previewState, key=>nodes[key], ()=>[group], x=>x, compute, x=>x, finite, esc,
     m=>'<b data-model="'+m.placed+'">'+esc(m.placed)+"</b>", ()=>"", ()=>"", ()=>""
   );
   render();
@@ -54,7 +55,7 @@ function fixture(infos, steps, avoid={}, resting=[]) {
   assert.equal(html.includes("rp-ruleset"), false);
   assert.equal(html.includes("rp-final"), false);
   assert.equal(html.includes("最终顺序 · 逐模型模拟"), false);
-  return {preview, html};
+  return {preview, html, previewState, nodes, render};
 }
 const infos = [{type:"plan",intelligence:90}, {type:"free",intelligence:70}, {type:"paid",intelligence:80}, {type:"paid"}];
 fixture(infos, [step("plan"),step("free"),step("paid","any","any","smartest"),step()]);
@@ -71,3 +72,22 @@ assert.deepEqual(previewGroups([{id:"g",members:["p/upstream:high","p/internal"]
 console.log("route-preview UI: four subrules, default expansion, global concatenation, deferred dedupe, original labels, internal ids ok");
 const sharedRows = [{providerId:"p",models:[{id:"one",apiId:"shared"},{id:"two",apiId:"shared"},{id:"shared",apiId:"other"}]}];
 assert.deepEqual(previewGroups([{id:"g",members:["p/one","p/two","p/shared"],match:["p/*"]}],sharedRows)[0].models.map(m=>m.placed),["p/one","p/two","p/shared"]);
+
+// 0.18.7：当前错误状态与插件上游异常保护的模型排到最后，并写明简洁原因。
+const reasons = fixture(
+  [{type:"plan",intelligence:90,model:"m0"},{type:"paid",intelligence:80,model:"m1"},{type:"paid",intelligence:70,model:"m2"}],
+  [step()], {"p1|m1": now + H, p2: now + H}, [], {
+    "p1|m1": {until: now + H, status: 429, source: "magpie"},
+    p2: {until: now + H, source: "plugin", reason: "插件判定上游异常（回复正文）"},
+  }
+);
+assert.deepEqual(Array.from(reasons.preview.order), [0,1,2], "避让的模型都排到最下面");
+assert.ok(reasons.html.includes("排队尾：magpie 记录到 429 限流"), "429 限流的原因要显示");
+assert.ok(reasons.html.includes("排队尾：插件判定上游异常（回复正文）"), "插件判定上游异常的原因要显示");
+assert.ok(reasons.html.includes("暂时暂停使用"), "排队尾模型放在底部段");
+// 从路由组页打开：组已确定，不画侧边组列表。
+reasons.previewState.locked = true;
+reasons.render();
+assert.equal(reasons.nodes["#rpList"].innerHTML, "", "锁定预览不列表组");
+assert.ok(reasons.nodes["#rpDetail"].innerHTML.includes("这是从路由组页打开的预览"), "锁定预览有说明");
+assert.ok(reasons.nodes["#rpDetail"].innerHTML.includes("排队尾：magpie 记录到 429 限流"), "锁定预览也显示排队尾原因");

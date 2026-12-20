@@ -69,7 +69,7 @@ ok("24 小时内红色加粗、72 小时内橙色", app.includes('left <= 864000
 ok("预览使用轻量 previewGroups", app.includes("state.data?.previewGroups") && !app.includes("data.routePreview"));
 ok("预览只列启用且未隐藏组", app.includes("g.hidden !== true && g.enabled !== false"));
 ok("预览打开时不自动选组", app.includes("previewState.group = null") && app.includes("选择一个路由组"));
-ok("点击组后才本地计算", app.includes("const context = previewGroupContext(raw), abilitySource = groupAbilitySource(context)") && app.includes("computeGroupPreview(context, s)") && app.indexOf("if (previewState.loading)") < app.indexOf("computeGroupPreview(context, s)"));
+ok("点击组后才本地计算", app.includes("const context = previewGroupContext(raw, previewState.draft), abilitySource = groupAbilitySource(context)") && app.includes("computeGroupPreview(context, s)") && app.indexOf("if (previewState.loading)") < app.indexOf("computeGroupPreview(context, s)"));
 ok("预览按规则分段且不重复模型", app.includes("<th>#</th><th>供应商 / 账户/模型</th><th>账号额度</th><th>1 额度约合 token</th><th>最快过期</th><th>") && app.includes("ABILITY_SOURCE_LABELS[abilitySource]") && app.includes("groupAbilityValue(info, abilitySource)") && app.includes("groupAbilityScore(info, abilitySource)") && !app.includes("schemeAbilitySource") && !app.includes("规则指标") && app.includes(' 条规则</h4>') && app.includes("剩余顺序") && !app.includes("最终顺序 · 逐模型模拟") && app.includes("data-rp-stage="));
 ok("预览说明按规则顺序", app.includes("依次连接各规则默认展开的子规则 4"));
 ok("预览说明供应商级运行时限制", app.includes("不能在供应商内指定具体模型"));

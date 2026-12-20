@@ -23,7 +23,7 @@
 //   然后直接返回；绝不解析 usage、约 400KB 模型库，也不重算。新增功能时先问：
 //   「每次宿主 boot 都会执行这段吗？」会的话，放到 token 触发或懒加载之后。
 import { readFile, writeFile, rename, unlink, stat, readdir, mkdir, open } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync, readdirSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -46,7 +46,7 @@ import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProv
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
-import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
+import { readAvoidInfo, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.6";
+const VERSION = "0.18.7";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -265,7 +265,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly, groupAbilitySources) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly, groupAbilitySources, avoidInfo) {
   return {
     v: VERSION,
     pools,
@@ -276,6 +276,8 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 最近在报错的供应商 / 模型 → 避让到什么时候。策略把它们排到最后；
     // 模型级键是 provider|model，不牵连同供应商的其它模型。
     avoid: avoid || {},
+    // 每个避让键为什么排队尾（预览显示用）：{ until, source, status, count, hard, reason }。
+    avoidInfo: avoidInfo || {},
     // 内置方案以前叫 endurance；magpie 里已保存的路由组还写着它，
     // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
     aliases: aliases || [],
@@ -616,10 +618,10 @@ function buildPools(providersJson, rows) {
   return { pools, provs, modelInfo };
 }
 
-// 最近 20 分钟内反复报错的供应商和具体模型。只读 usage.jsonl 末尾，
-// 所以刷新时多花十几毫秒，不碰主索引；boot 不走这里。
-// 供应商级用 provider id；模型级用 provider|model 键，策略里两者都查。
-export async function recentProviderAvoid(usagePath, nowMs) {
+// 最近 20 分钟内反复报错的供应商和具体模型，连同被 magpie 记录下来的错误状态。
+// 只读 usage.jsonl 末尾，所以刷新时多花十几毫秒，不碰主索引；boot 不走这里。
+// 返回：键（provider 或 provider|model）→ { until, status, count, hard }，供预览说明为什么排队尾。
+export async function recentProviderAvoidInfo(usagePath, nowMs) {
   const out = {};
   let fh;
   try {
@@ -633,7 +635,7 @@ export async function recentProviderAvoid(usagePath, nowMs) {
     const lines = buf.toString("utf8").split("\n");
     if (span < size) lines.shift();               // 头一行可能是半条
     const since = nowMs - 20 * 60_000;
-    const count = {}, modelCount = {}, hardModel = {};
+    const count = {}, modelCount = {}, hardModel = {}, last = {};
     // 时间取 5 分钟粒度：同一批错误反复刷新时 payload 保持稳定，
     // 路由仍会在剩余避让窗口内把这些供应商排到最后。
     const until = Math.ceil((nowMs + 15 * 60_000) / (5 * 60_000)) * (5 * 60_000);
@@ -659,15 +661,28 @@ export async function recentProviderAvoid(usagePath, nowMs) {
         const key = pid + "|" + model;
         modelCount[key] = (modelCount[key] || 0) + 1;
         if (hard) hardModel[key] = (hardModel[key] || 0) + 1;
-      } else if (pid) count[pid] = (count[pid] || 0) + 1;
+        last[key] = { status: st, hard };
+      } else if (pid) {
+        count[pid] = (count[pid] || 0) + 1;
+        last[pid] = { status: st, hard: false };
+      }
     }
     // 硬拒绝按 1 次算：网关自己只在 429/5xx 时换人，400 会直接把这轮交给
     // agent 收场；插件能做的是让下一次请求不再先撞同一个模型。
-    for (const key of Object.keys(hardModel)) out[key] = until;
-    for (const key of Object.keys(count)) if (count[key] >= 2) out[key] = until;
-    for (const key of Object.keys(modelCount)) if (modelCount[key] >= 2) out[key] = until;
+    const put = (key, n, hard) => { out[key] = { until, status: last[key]?.status ?? 0, count: n, hard }; };
+    for (const key of Object.keys(hardModel)) put(key, modelCount[key] || 0, true);
+    for (const key of Object.keys(count)) if (count[key] >= 2) put(key, count[key], false);
+    for (const key of Object.keys(modelCount)) if (modelCount[key] >= 2) put(key, modelCount[key], false);
   } catch {}
   finally { if (fh) { try { await fh.close(); } catch {} } }
+  return out;
+}
+
+// 兼容旧调用：只要「键 → 避让截止时间」的避让表（与 recentProviderAvoidInfo 同一次解析规则）。
+export async function recentProviderAvoid(usagePath, nowMs) {
+  const info = await recentProviderAvoidInfo(usagePath, nowMs);
+  const out = {};
+  for (const [key, value] of Object.entries(info)) out[key] = value.until;
   return out;
 }
 
@@ -1066,10 +1081,16 @@ async function refresh(options, reason, readOpts = {}) {
   let routingData = null;
   try {
     const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
-    const avoid = await recentProviderAvoid(join(cfg, "usage.jsonl"), t0);
+    const avoidInfo = await recentProviderAvoidInfo(join(cfg, "usage.jsonl"), t0);
+    for (const [key, value] of Object.entries(avoidInfo)) value.source = "magpie";
     // 插件自己判定的上游异常也并进避让表：magpie 的 usage.jsonl 只记网关
     // 看到的失败，插件从回复正文/错误包装里认出来的异常不在其中。
-    Object.assign(avoid, await readAvoid(join(DIR, AVOID_FILE), t0));
+    const guardAvoid = await readAvoidInfo(join(DIR, AVOID_FILE), t0);
+    for (const [key, value] of Object.entries(guardAvoid)) {
+      avoidInfo[key] = { until: value.until, source: "plugin", status: 0, count: 0, hard: false, reason: value.reason || "插件判定上游异常" };
+    }
+    const avoid = {};
+    for (const [key, value] of Object.entries(avoidInfo)) avoid[key] = value.until;
     // DSH 单次恢复顺序只在桥接服务内保存，不合并进全局策略。
     // magpie 里还写着旧键的路由组：把旧键继续供着，别让它们掉回「按顺序」。
     const served = new Set(schemes.map((x) => x.slug));
@@ -1117,7 +1138,7 @@ async function refresh(options, reason, readOpts = {}) {
       // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
       enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
-    }, chatOnly, groupAbilitySources);
+    }, chatOnly, groupAbilitySources, avoidInfo);
     routingData.chatToolTargets=toolView.targets;
     routingData.classification = normalizeClassification(stored.settings?.classification);
   } catch (err) {
@@ -1948,7 +1969,47 @@ async function manageBridge(options, epoch = null) {
 }
 
 let fpServiceLaunch = null;
-const fpStartupTimers = new Map();
+const fpStartupWaiters = new Map();
+// 本插件实例的创建时间：用来判断自己是不是 options 写入之后才起来的新宿主。
+let instanceBornAt = 0;
+const HOSTS_DIR = join(DIR, ".ir-hosts");
+let hostPresenceId = "";
+let hostPresenceTimer = null;
+function notePresence() {
+  try {
+    mkdirSync(HOSTS_DIR, { recursive: true });
+    const now = Date.now();
+    // 顺手清掉早就没有心跳的实例文件，别让目录无限增长。
+    for (const name of readdirSync(HOSTS_DIR)) {
+      if (!name.endsWith(".json") || name === hostPresenceId + ".json") continue;
+      try { const info = JSON.parse(readFileSync(join(HOSTS_DIR, name), "utf8")); if (now - Number(info?.beat || 0) > 3600_000) unlinkSync(join(HOSTS_DIR, name)); } catch {}
+    }
+    writeFileSync(join(HOSTS_DIR, hostPresenceId + ".json"), JSON.stringify({ id: hostPresenceId, pid: process.pid, at: instanceBornAt, beat: now }));
+  } catch {}
+}
+// 还有别的插件实例活着吗？只认最近 6 秒还在写心跳的实例文件（宿主被替换时旧实例不再更新心跳）。
+function otherHostAlive() {
+  try {
+    for (const name of readdirSync(HOSTS_DIR)) {
+      if (!name.endsWith(".json") || name === hostPresenceId + ".json") continue;
+      let info; try { info = JSON.parse(readFileSync(join(HOSTS_DIR, name), "utf8")); } catch { continue; }
+      if (!(Date.now() - Number(info?.beat || 0) <= 4000)) continue;
+      const pid = Number(info?.pid) || 0;
+      if (pid && pid !== process.pid) { try { process.kill(pid, 0); } catch (err) { if (err.code === "ESRCH") continue; } }
+      return true;
+    }
+  } catch {}
+  return false;
+}
+// 这个实例是 options 写入之后才创建的（也就是替换后的新宿主），而且没有别的活实例：
+// 宿主替换已经结束，不必再等满 35 秒的保护窗口。旧宿主实例（写入前就在）仍等满窗口。
+function startupReplacementSettled(configDir) {
+  try {
+    const st = statSync(join(configDir, "plugins.json"));
+    if (!(instanceBornAt >= st.mtimeMs)) return false;
+  } catch { return false; }
+  return !otherHostAlive();
+}
 async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = false) {
   const request = options?.irFingerprint, token = num(request?.token) || 0;
   const cancelOf = num(options?.irFingerprintCancel?.of) || 0;
@@ -1958,31 +2019,37 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = 
   // options.set can let the outgoing host see the intent before Magpie kills
   // its process tree. Do not spawn a billable worker in that overlap window.
   const key = hostEpoch + ":" + token;
-  if (cancelOf === token && fpStartupTimers.has(key)) {
-    clearTimeout(fpStartupTimers.get(key)); fpStartupTimers.delete(key);
-  }
   const mailbox = join(DIR, ".ir-fp-mailbox", String(token));
   if (request.transport === "page" && request.intent === "sample-v1" && cancelOf !== token && !settled
     && !existsSync(join(mailbox, "request.json")) && !existsSync(join(mailbox, "terminal.json"))) {
-    if (!fpStartupTimers.has(key)) {
-      const clear = () => { clearTimeout(fpStartupTimers.get(key)); fpStartupTimers.delete(key); };
-      const timer = setTimeout(async () => {
-        clear(); hostSignal.removeEventListener("abort", clear);
-        if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
-        try {
-          const mine = ownOptions(await readJSONFile(join(options.configDir, "plugins.json")));
-          if (!mine || Number(mine.irFingerprint?.token) !== token) return;
-          await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
-        } catch (err) { log.warn("fingerprint startup failed", { msg: err?.message }); }
-      }, process.versions.bun ? 35_000 : 6000);
-      fpStartupTimers.set(key, timer);
-      hostSignal.addEventListener("abort", clear, { once: true });
-      if (timer.unref) timer.unref();
+    if (!fpStartupWaiters.has(key)) {
+      // 等待期间每 5 秒写一次心跳：页面的等待超时不会把这段安全等待误判成「后台没回应」。
       await updateJob("fingerprint", { token, phase: "running", stage: "start", requestsDone: 0, requestsTotal: request.rounds * 3, dialogue: [], beat: Date.now() }, hostEpoch);
+      const stopBeat = jobHeartbeat("fingerprint", token, hostEpoch);
+      const waiter = (async () => {
+        const deadline = Date.now() + (process.versions.bun ? 35_000 : 6000);
+        try {
+          while (true) {
+            if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
+            const mine = ownOptions(await readJSONFile(join(options.configDir, "plugins.json")));
+            if (!mine || Number(mine.irFingerprint?.token) !== token) return;
+            // 取消、到点或替换已结束都交给下面的常规路径：取消在那边只收尾成「已取消」，不建请求也不发题。
+            const cancelled = num(mine.irFingerprintCancel?.of) === token;
+            if (cancelled || Date.now() >= deadline || startupReplacementSettled(options.configDir)) {
+              await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+        } catch (err) { log.warn("fingerprint startup failed", { msg: err?.message }); }
+        finally { stopBeat(); fpStartupWaiters.delete(key); }
+      })();
+      fpStartupWaiters.set(key, waiter);
     }
     return;
   }
   if (fpServiceLaunch && cancelOf !== token) return;
+
   const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
   if (request.transport !== "page" || request.intent !== "sample-v1") {
     const st = await loadState();
@@ -2291,6 +2358,13 @@ export default function IntelligentRoutingPlugin(input, options) {
   // （重启、测试里换一个宿主），上一个实例留下的 dispose 标记不能挡住新的。
   pluginDisposed = false;
   const hostEpoch = ++activeHostEpoch;
+  // 记录本实例的存在；指纹启动等待据此判断旧宿主是否已经退出。
+  instanceBornAt = Date.now();
+  hostPresenceId = process.pid + "-" + hostEpoch + "-" + Math.random().toString(36).slice(2, 8);
+  notePresence();
+  if (hostPresenceTimer) clearInterval(hostPresenceTimer);
+  hostPresenceTimer = setInterval(notePresence, 2000);
+  if (hostPresenceTimer.unref) hostPresenceTimer.unref();
   const hostAbort = new AbortController();
   const cfg = input?.directory || input?.dir || defaultConfigDir();
   const opts = { ...(options || {}), configDir: cfg };
@@ -2529,6 +2603,8 @@ export default function IntelligentRoutingPlugin(input, options) {
       disposed = true;
       pluginDisposed = true;
       hostAbort.abort("restart");
+      try { if (hostPresenceId) unlinkSync(join(HOSTS_DIR, hostPresenceId + ".json")); } catch {}
+      if (hostPresenceTimer) { clearInterval(hostPresenceTimer); hostPresenceTimer = null; }
 
       for (const t of timers) { clearTimeout(t); clearInterval(t); }
       timers.length = 0;

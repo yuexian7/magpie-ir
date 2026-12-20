@@ -12,6 +12,26 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-21：路由组模型列表、预览排队尾原因与指纹启动（0.18.7）
+
+用户要求（原话要点）：
+> 1. 路由组页标题栏改两行：上行是路由组名、ID、模型数及不可用成员数、添加模型、保存、删除所有模型、删除路由组；下行是「禁止添加仅聊天模型」「仅添加支持图片输入的模型」两个勾选项，再加「预览路由顺序」（同路由规则页的面板，但不显示侧边路由组列表，因为已确定是哪个组和路由方式）。
+> 2. 路由组模型列表永远列出全部已启用模型；路由组添加的模型胶囊蓝色；添加了但不可用的标黄色；magpie 添加的（带删除按钮）也是蓝色；没添加的放后面；被「禁止仅聊天/仅图片输入」过滤的放最后，胶囊外框红色。列表高度保持现在的样子。
+> 3. 预览路由顺序要考虑当前模型状态：429、5xx 等被 magpie 识别到的错误状态，以及被插件上游异常识别到强制排队尾的模型，显示在最下面并给出简洁的排队尾原因。
+> 4. 模型指纹测试经常出现「测试失败：插件后台没有回应这次操作，可能刚重启过；再点一次就会重试。不会自动重试。」问原因、是不是只能测一次；而且启动慢，要加快。
+
+改动：
+- page/app.js：renderExistingGroups 改成 .group-head 两行（上行 .group-head-row 放名称/ID/模型数/操作按钮/启用开关；下行 .group-head-row.group-head-tools 放两个 data-group-filter 勾选项和新增的 data-group-preview「预览路由顺序」按钮）；保存按钮仍在 groupChanged 时才显示。
+- groupDraftView 新增 list（给页面显示用）：全部已启用模型按「本组勾选 picked → 已选但不可用 unavailable → magpie 添加 external → 未添加 idle → 被过滤 filtered」排序；已选不可用含被 off/停用排除的、以及模型目录里找不到的组员；过滤按两个勾选项（noChat 看 callLimit==='chat'，imageOnly 看 magpieSupportsImage!==true）。chips/refs 语义不变（保存仍只写已加入的模型）。胶囊按 state 着色：picked/external 蓝，unavailable 黄，filtered 红框，idle 默认色；.group-preview 的 180px 高度未动。
+- openGroupRoutePreview + groupPreviewScheme：路由组页的预览调用 openRoutePreview(scheme,{group,draft})；locked 时 .dialog.rp-locked 隐藏 .rp-list、只画这个组的详情，按已保存组成员计算；路由方式是 magpie 自带（无对应插件方案）时直接说明没有可预览顺序；组不可见时提示不能预览；previewGroupContext(group, draft) 优先用未保存草稿的能力来源。
+- 预览：computeGroupPreview 返回 deferredWhy；有避让记录的模型用 routingData.avoidInfo 生成短句（magpie 记录的 429 限流 / 5xx / 连接失败 / 4xx 上游拒绝，或插件的「插件判定上游异常（错误包装 · HTTP xxx）/（回复正文）」），resting 显示「在 magpie 里暂停使用」；暂时暂停使用段的每行模型名下方显示「排队尾：原因」。
+- host.js：recentProviderAvoidInfo 返回每个键 {until,status,count,hard}，recentProviderAvoid 保留旧签名；refresh 把 .ir-avoid.jsonl 的避让并进表（source:'plugin'，带 reason），buildRoutingData 输出 routingData.avoidInfo。
+- lib/avoid-journal.mjs：recordAvoid 可带 reason；新增 readAvoidInfo（带原因）与 compactAvoid 保留原因；readAvoid 仍只回截止时间。lib/bridge-service.mjs 落盘时写入原因短句（不写请求正文）。
+- 指纹启动：host.js 指纹等待改为等待循环——等待期间每 5 秒写任务心跳（初始 updateJob + jobHeartbeat），页面指纹 pending 超时由 25 秒放宽到 60 秒（其它任务不变）；新宿主（在 plugins.json 写入之后创建、且 .ir-hosts 里没有别的活实例）立即接管，不再等满 35 秒；旧宿主（写入前就在）仍等满窗口；等待期收到取消/换 token 时按常规路径收尾（取消只标记已取消，不建请求不发题，不重放）。
+- 指纹「是不是只能测一次」：不是，失败后点「重试测试」即可，每次生成新 token。频繁报「插件后台没有回应」是因为旧逻辑在 35 秒保护期内没有心跳而页面 25 秒就判超时；启动慢是固定等待 35 秒。
+- 测试：新增 test-group-models-ui.mjs；更新 test-group-ability-ui/host、test-group-delete、test-group-settings-id、test-route-preview-ui（原因与锁定预览）、test-upstream-skip（避让状态）、test-v092-fixes（原因落盘）、test-v05-ui、test-v094-ui（60 秒判定）、test-v073-lifecycle（旧宿主等待内取消、新宿主提前启动）。
+
+验证：针对性测试全部通过；全量离线测试见本轮结尾（119+1 个文件）。截图见 research/shot-0187/groups-page.png 与 group-preview-locked.png。
 ## 2026-12-20：预览能力列同时显示分数与名次（0.18.6）
 
 用户原话：
