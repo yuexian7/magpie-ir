@@ -9,7 +9,7 @@ const state = {actualModels:{},data:{modelLibraryEntries:entries}};
 const row = {providerId:"supplier",key:"account"};
 const model = {id:"internal",apiId:"supplier-original",name:"供应商原名",realModel:entries[0],realModelAutomatic:entries[0],realModelCandidates:["gone","lib0","lib0","lib1","lib2","lib3","lib4","lib5"]};
 const esc = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
-const ctx = {state,esc,modelDomValue:()=>"row/model"};
+const ctx = {state,esc,accountOptionKey:r=>r.providerId+"|"+(r.account||"")+"|@account",modelDomValue:()=>"row/model"};
 vm.runInNewContext(block("  function realModelKey(","  function applyRealModelFeedback(")+";this.chip=realModelChip;this.options=realModelOptions;",ctx);
 function checkOutside() {
   const html=ctx.chip(row,model);
@@ -18,6 +18,12 @@ function checkOutside() {
   assert.equal(html.includes('<span class="nm">Library'),false);
 }
 checkOutside();
+state.actualModels={"supplier||@account":{id:"lib7"}};
+assert.equal(ctx.options(row,model).current.id,"lib7","模型变化后继承稳定账号合法库项");
+assert.equal(ctx.options(row,model).inherited,true);assert.ok(ctx.chip(row,model).includes(" manual inherited"));
+state.actualModels={"supplier||@account":{id:"lib0"}};assert.equal(ctx.chip(row,model).includes(" manual"),false,"账号设置同自动项蓝实线");
+state.actualModels={"supplier||@account":{id:"gone"}};assert.equal(ctx.options(row,model).current.id,"lib0","失效账号库项不应用");
+state.actualModels={};
 assert.equal(ctx.options(row,model).candidates.map(m=>m.id).join(","),"lib0,lib1,lib2,lib3,lib4","去重/过滤无效项后仍取匹配序前五");
 for(const key of ["supplier||supplier-original","supplier||internal","account|internal"]) {
   state.actualModels = {[key]:{id:"lib7",name:"旧手动名称"}};

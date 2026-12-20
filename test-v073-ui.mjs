@@ -18,7 +18,7 @@ assert.equal(app.includes('n ? n + " 个模型" : "无模型"'), false);
 assert.equal(app.includes("可能过时"), false);
 assert.equal(app.includes("过时阈值"), false);
 assert.ok(/const poor = m\.type !== "free" && !\(per > 0\)/.test(app));
-assert.ok(app.includes("m.tokens / per"));
+assert.equal(app.includes("m.tokens / per"), false, "样本耗额不能按换算率反推");
 assert.ok(app.includes('data-metric="perUnit"]'));
 assert.ok(app.includes("cellNum(perUnitControl(r) || null"));
 

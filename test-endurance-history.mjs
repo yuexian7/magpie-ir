@@ -33,12 +33,13 @@ assert.equal(result.estimates["p|a|new"].from.id, "old");
 
 // 没有日账但旧模型完整逐请求 credits 仍可作为真实基准。
 assert.equal(own(collect(context({ old: cell(1000, 10, 10), credits: {} }))).perUnit, 50);
-// 同日多模型账本沿用已有 shared 归因，不把分摊样本冒称实测。
+// 多模型日账不能唯一归属，必须跳过，不得用倍率/token占比分摊。
 const sharedCtx = context({ models: [model("old", 1), model("old-two", 1), model("new", 2)] });
 sharedCtx.ix.days[OLD]["p|a|old-two"] = cell(1000, 10);
 const shared = own(collect(sharedCtx));
-assert.equal(shared.perUnit, 100);
-assert.equal(shared.perUnitFrom.source, "shared");
+assert.equal(shared.perUnit, 15000);
+assert.equal(shared.perUnitSource, "approx");
+assert.equal(shared.perUnitFrom, undefined);
 // 当前模型直接样本永远不被历史基准覆盖。
 const direct = own(collect(context({ current: cell(200, 101, 10) })));
 assert.equal(direct.perUnit, 20);

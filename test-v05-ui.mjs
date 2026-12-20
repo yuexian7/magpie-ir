@@ -21,7 +21,7 @@ ok("移除重复更新于", !app.includes("更新于") && !html.includes("更新
 ok("移除不准确取样窗口说明", !html.includes("取样窗口取最近 100 次请求") && !app.includes("取样窗口取最近 100 次请求"));
 // R3：账号剩余一列只放一个按钮，数字和单位写在一起，不再重复显示单位
 ok("账号剩余单按钮数字+单位", app.includes("q.unit || r.unit") && app.includes("已消耗 ") && app.includes("data-quota=") && app.includes("amt-unit") && !app.includes("余额 "));
-ok("手动修改才用金色", css.includes(".qchip.manual, .chip.manual, .scope.manual") && app.includes("optionOf(state.typeOverrides, r, m)") && app.includes('manual ? " manual"') && app.includes('sc ? " manual" : ""'));
+ok("手动修改才用金色", css.includes(".qchip.manual, .chip.manual, .scope.manual") && app.includes("optionOf(state.typeOverrides, r, m)") && app.includes('manual ? " manual"') && app.includes('modelOptionClass(r, m, "scopes")'));
 ok("表头与数据共享列轨道", css.includes("grid-template-columns: var(--grid)") && css.includes(".endurance-grid { min-width: var(--grid-min); }") && html.indexOf('class="h h-balance') < html.indexOf('class="h-group group-billing'));
 ok("优先级在页面内弹出，不依赖原生 select", html.includes('id="ruleMenu"') && app.includes('aria-controls="ruleMenu"') && !app.includes('select[data-column]'));
 ok("内置规则可编辑", !app.includes('class="rule-readonly"') && !app.includes("内置 · 只读") && app.includes('data-column="'));
@@ -42,7 +42,7 @@ ok("图标居中", css.includes(".icon-btn { width: 32px; height: 32px; padding:
 
 ok("手动基线只覆盖缺口与折算值", /function applyManualPerUnit[\s\S]*?m\.type === "free" \|\| fixedPerUnit\(r, m\) != null[\s\S]*?samplePerUnit\(m\)[\s\S]*?continue/.test(app) && /m\.perUnitSource = "manual";[\s\S]*?m\.perUnitFrom = null;/.test(app));
 ok("预览本地覆盖使用安全模型引用", !/quotaLeft = m\.quotaLeft/.test(app) && /if \(row && model\)[\s\S]*?model\.quotaLeft[\s\S]*?model\.expiringAt[\s\S]*?model\.expiringLeft/.test(app));
-ok("预览手动基线也替换折算值", /const rowSample = .*SAMPLE_SOURCES\.includes\(x\.perUnitSource\)/.test(app) && /const keepSample = fixed == null && sample != null && SAMPLE_SOURCES\.includes\(sampleSource\) && sampleSource !== "special"/.test(app) && /const chosen = rowSample \? NaN : Number\(overrides\.perUnitDefaults/.test(app) && /perSource = finite\(chosen\) && chosen > 0 \? "manual" : "approx"/.test(app) && /perUnitSource: perSource,[\s\S]*?perUnitFrom,/.test(app));
+ok("预览手动基线也替换折算值", /const rowSample = .*SAMPLE_SOURCES\.includes\(x\.perUnitSource\)/.test(app) && /const keepSample = fixed == null && sample != null && SAMPLE_SOURCES\.includes\(sampleSource\) && sampleSource !== "special"/.test(app) && /const chosen = Number\(overrides\.perUnitDefaults/.test(app) && /perSource = finite\(chosen\) && chosen > 0 \? "manual" : "approx"/.test(app) && /perUnitSource: perSource,[\s\S]*?perUnitFrom,/.test(app));
 ok("近似值选择框仅全部模型有样本或固定值时收起", app.includes('if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";'));
 ok("样本模型不被近似覆盖且混合行允许近似", app.includes('if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);') && app.includes('const chosen = Number(state.perUnitDefaults[r.key]);'));
 ok("已选近似值仍显示并可修改", app.includes('data-perunit-pick=') && app.includes('"≈ " + esc(fmtTok(chosen, cnUnits()))'));

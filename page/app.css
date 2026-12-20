@@ -270,10 +270,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 /* 手动 / 折算标记：紧贴数字，不可点击 */
 .manual-star { flex: none; margin-left: 2px; font-size: var(--table-emphasis-size); line-height: 1; font-weight: 600; color: var(--fg-2); cursor: help; }
 /* 样本不足时整格是一个选择入口，不是占位横线 */
-.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 4px; border: 1px dashed color-mix(in oklab, var(--accent) 55%, transparent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .perunit-choice:hover { border-style: solid; background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .perunit-choice-note { border-style: dashed; cursor: default; }
-.perunit-choice.on { border-style: solid; border-color: var(--line); color: var(--fg); background: var(--hover); }
+.perunit-choice.on { border-style: solid; border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .perunit-choice.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 .pu-unit { margin-inline-start: 2px; color: var(--muted); font-size: 11px; }
 .mono { font-family: var(--mono); }
@@ -302,6 +302,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
 .calllimit:hover { border-color: var(--accent); color: var(--accent); }
 .calllimit.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
+/* 颜色表示偏离自动值；虚线只表示继承 / 聚合，亲自修改始终实线。 */
+.chip.inherited, .scope.inherited, .calllimit.inherited, .real-model-chip.inherited { border-style: dashed; }
 .menu .it.disabled { opacity: .4; cursor: not-allowed; }
 .badge { display: inline-block; width: 4px; height: 4px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
 .badge.good { background: var(--good); }
@@ -765,7 +767,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"], .endurance-grid .thead > [role="columnheader"] { box-shadow: inset 1px 0 0 var(--line-2); text-align:left; justify-content:flex-start; align-items:flex-start; padding-inline:12px; }
 .endurance-grid .row > :first-child { box-shadow:none; }
 .endurance-grid .row .num, .endurance-grid .row .mono, .endurance-grid .row .scope, .endurance-grid .thead .h-rate { text-align:left; justify-content:flex-start; align-items:flex-start; }
-.real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--line-2); justify-content:space-between; }
+.endurance-grid .real-model-chip.manual { border-color:var(--warn); color:var(--warn); background:color-mix(in oklab,var(--warn) 10%,var(--card)); }
+.real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--accent); color:var(--accent); background:var(--accent-soft); justify-content:space-between; }
 .real-model-chip .txt { min-width:0; display:flex; flex-direction:column; gap:3px; }
 .real-model-chip .txt { flex: 1 1 auto; line-height: 1.4; }
 .real-model-chip .nm,.real-model-chip .id { display:block; width:100%; max-width:100%; height:1.4em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }

@@ -27,7 +27,7 @@ import { existsSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { collect, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
+import { collect, findQuota, readUsageIndex, flushUsageIndex, readJSON } from "./lib/endurance.mjs";
 import { normalizeSchemes, MAIN, SUB, TYPE_NAMES, RULE_COLUMNS } from "./lib/schemes.mjs";
 import { normalizeClassification } from "./lib/classification.mjs";
 import { ABILITY_SOURCES } from "./lib/ability-sources.mjs";
@@ -41,6 +41,7 @@ import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { orderNativeGroups } from "./lib/group-order.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { readNativeModelImages } from "./lib/native-image-catalog.mjs";
+import { emptyQuotaLearning, quotaUsageCounters, recordQuotaSnapshot, learnQuotaIntervals } from "./lib/quota-learning.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
@@ -82,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.2";
+const VERSION = "0.18.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -251,6 +252,8 @@ async function writeEstimates(estimates) {
       source: String(value.source || "measured"),
       rate: num(value.rate) || 0,
       at: num(value.at) || now,
+      unit: value.unit || "", type: value.type || "", scope: value.scope || "general",
+      quotaPool: value.quotaPool || "", from: value.from || null,
     };
   }
   if (prev && JSON.stringify(prev.models || {}) === JSON.stringify(models)) return;
@@ -956,6 +959,24 @@ async function refresh(options, reason, readOpts = {}) {
       typeOverrides, scopes, quotaPicks, perUnitDefaults, quotaFlips,
       estimateCache: estimateCache && typeof estimateCache.models === "object" ? estimateCache.models : null,
     });
+    const learning=st.quotaLearning?.version===1?structuredClone(st.quotaLearning):emptyQuotaLearning();
+    let recorded=false;
+    for(const row of data.rows){
+      const entry=findQuota(quota,row.providerId,row.account,""),q=entry?.quota;
+      const at=Date.parse(String(q?.readAt||q?.updatedAt||entry?.at||"").replace(/(\.\d{3})\d+/,"$1"));
+      if(!(at>0)||at>Date.now())continue;
+      const requests=quotaUsageCounters(ix,row.providerId,row.account,at);
+      for(const window of row.quotas||[]){
+        if(window.ratioAmbiguous||window.flipActive||window.isEst||!Number.isFinite(window.left))continue;
+        const raw=q?.windows?.[Number(String(window.id).replace(/^w/,""))];
+        const dirty=raw?.recharged===true||raw?.checkin===true||raw?.granted===true||q?.recharged===true;
+        const epoch=raw?.resetsAt||raw?.runsOutAt||null;
+        recorded=recordQuotaSnapshot(learning,{provider:row.providerId,account:row.account,window:window.name,unit:window.unit||row.unit,pool:window.id,at,balance:window.left,total:Number.isFinite(raw?.limit)&&raw.limit>0?window.total:null,epoch,dirty,requests,usageAt:Date.now()})||recorded;
+      }
+    }
+    if(recorded)await mutateState(s=>{s.quotaLearning=learning;});
+    const quotaLearningSamples=learnQuotaIntervals(learning);
+    if(quotaLearningSamples.length)data=collect({providersJson,pluginProviders,quota,quotaHistory,creditsDaily,settings,ix,typeOverrides,scopes,quotaPicks,perUnitDefaults,quotaFlips,quotaLearningSamples,estimateCache:estimateCache?.models||null});
   } catch (err) {
     log.error("collect failed", { msg: err?.message, stack: String(err?.stack || "").split("\n").slice(0, 4).join(" | ") });
     try {
@@ -1441,6 +1462,9 @@ async function manageModelLibrary(options, force, run) {
   if(job&&["ready","error"].includes(job.phase)){
     const current=job.token===requested || job.automatic&&!newManual;
     if(current){
+      // 下载完成即发布元数据；路由重算忙或失败不能隐藏 ready。
+      await updateJob("library",job);
+      await syncLibraryProgress(job);
       if(job.phase==="ready"&&st.lastLibraryApplied!==job.token){
         const result=await run("manual",{forceSave:true});
         const applied=await loadState(),meta=await readModelLibraryMeta(MODEL_LIBRARY);
@@ -1477,7 +1501,21 @@ async function manageModelLibrary(options, force, run) {
     await syncLibraryProgress(initial);
     await updateJob("library",initial);
     const {spawn}=await import("node:child_process");
-    const child=spawn(process.versions.bun?"node":process.execPath,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:"ignore"});
+    const runner=process.versions.bun?"node":process.execPath;
+    const stderrFile=join(DIR,".ir-library-worker-"+token+".log"),stderrHandle=await open(stderrFile,"a");
+    let child;
+    try{child=spawn(runner,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:["ignore","ignore",stderrHandle.fd]});}finally{await stderrHandle.close();}
+    log.info("library.spawn",{token,pid:child.pid||null,runner});
+    child.once("exit",(code,signal)=>{
+      void (async()=>{
+        const current=await readJSONFile(LIBRARY_JOB);
+        if(Number(current?.token)!==token||isLibraryTerminal(current))return;
+        // 保留真实退出原因，避免等待三分钟后仅报泛化超时。日志不回传任意文本/凭据。
+        const terminal=terminalLibraryJob(current,"error",{error:"模型库下载进程退出（code="+String(code)+", signal="+String(signal||"none")+"）；旧缓存保留",exitCode:code,exitSignal:signal||null,stderrFile:basename(stderrFile),downloaded:false});
+        if(!await writeLibraryJobIfAllowed(terminal))return;
+        await syncLibraryProgress(terminal);await updateJob("library",terminal);await releaseLibraryLock(LIBRARY_LOCK,token);
+      })().catch(()=>{});
+    });
     child.once("error",err=>{
       const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+err.message});
       void writeLibraryJobIfAllowed(terminal).then((wrote)=>{if(!wrote)return;return syncLibraryProgress(terminal).then(()=>updateJob("library",terminal)).then(()=>releaseLibraryLock(LIBRARY_LOCK,token));}).catch(()=>{});

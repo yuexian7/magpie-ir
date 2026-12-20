@@ -95,10 +95,7 @@ const daily = attributeDaily({
   days: oneDay(day("a", { reqs: 1, in: 100 }), day("b", { reqs: 1, in: 300 })),
   spend: new Map([[TODAY, 10]]),
 });
-near("日总额按成本权重分摊 A", daily.get("a").spend, 2.5);
-near("日总额按成本权重分摊 B", daily.get("b").spend, 7.5);
-eq("分摊样本有天数", daily.get("a").sampleDays, 1);
-eq("多模型日分摊标记 shared", daily.get("a").source, "shared");
+eq("多模型日总额不能唯一归属，不分摊伪造样本", daily.size, 0);
 
 // credits-daily 既支持 {days:{...}}，也支持直接日期映射；碎片窗口归并到正式窗口名。
 const directSpend = spendOf({ "p|a|通用": { [TODAY]: 4, [YESTERDAY]: 3 } }, "p", "a");
@@ -157,7 +154,7 @@ eq("完整日消耗参与换算", crossing.rows[0].models[0].perUnit, 100);
 
 // Loomy 型账本：没有 days，只有 last.used 的绝对累计用量。
 const lastOnly = spendOf({ "p|a|积分合计": { since: "2026-11-13", last: { used: 100, total: 1000, at: new Date(NOW).toISOString() } } }, "p", "a");
-eq("last.used 绝对值落到 last.at 当天", lastOnly.get("积分合计")?.get(TODAY), 100);
+eq("单次累计last.used不能冒充当天消耗", lastOnly.size, 0);
 eq("last.used 不冒充百分比", spendOf({ "p|a|积分合计": { last: { used: 100, total: 100, at: new Date(NOW).toISOString() } } }, "p", "a").size, 0);
 eq("多份碎片账本不猜 last.used", spendOf({
   "p|a|积分合计": { last: { used: 100, total: 1000, at: new Date(NOW).toISOString() } },
@@ -170,8 +167,8 @@ const loomyLike = collect(context({
   creditsDaily: { "p|a|积分合计": { since: "2026-11-13", last: { used: 100, total: 1000, at: new Date(NOW).toISOString() } } },
   ix: indexWith({ "p|a|m": cell({ reqs: 1, in: 10000 }) }),
 }));
-eq("Loomy 型账本能算出换算率", loomyLike.rows[0].models[0].perUnit, 100);
-ok("Loomy 型账本不是零来源", ["measured", "shared"].includes(loomyLike.rows[0].models[0].perUnitSource));
+eq("只有累计读数不能唯一归属，回退默认", loomyLike.rows[0].models[0].perUnit, 30000);
+eq("Loomy累计账本等待区间学习", loomyLike.rows[0].models[0].perUnitSource, "approx");
 
 // 手动基线是倍率 1 的每单位 token；其它倍率按 default / rate 派生。
 const manual = collect(context({

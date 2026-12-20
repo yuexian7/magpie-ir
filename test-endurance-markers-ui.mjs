@@ -16,7 +16,9 @@ for(const source of ['manual','approx']){const model=m(source);row.models=[model
 for(const peer of ['measured','inferred']) for(const source of ['manual','approx']){const model=m(source,{rate:0,perUnit:200});row.models=[m(peer),model];const out=ctx.perCell(row,model);assert.ok(out.includes('≈ 200')&&out.includes('（近似）'));}
 row.models=[m('measured'),m('manual')];assert.ok(ctx.perUnitControl(row).includes('（近似）'));row.models=[m('measured'),m('inferred')];assert.equal(ctx.perUnitControl(row),'');
 delete state.perUnitDefaults[row.key];row.models=[m('measured'),m('approx')];assert.ok(ctx.perUnitControl(row).includes('请选择近似值'));const manual=m('manual',{perUnit:200});row.models=[m('measured'),manual];assert.ok(ctx.perCell(row,manual).includes('（近似）'));
-const unknown=m('approx');row.models=[unknown];assert.equal(ctx.perCell(row,unknown),'未知');
+const unknown=m('approx');row.models=[unknown];assert.ok(ctx.perCell(row,unknown).includes('≈ 15000'));assert.ok(ctx.perUnitControl(row).includes('请选择近似值'));assert.ok(!ctx.perUnitControl(row).includes('30000'));
+assert.ok(!app.includes("const estimatedSpend ="),"样本消耗不由近似/倍率值反推");
+assert.ok(app.includes("未记录"));
 row.unit='token';const fixed=ctx.perCell(row,m('inferred'));assert.ok(!fixed.includes('manual-star')&&!fixed.includes('（近似）'));
 assert.ok(css.includes('sup.manual-star { align-self: flex-start'));
 assert.ok(app.includes(' token（近似）</span></button>'));

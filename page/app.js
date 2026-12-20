@@ -761,10 +761,32 @@
     { id: "timed", name: "限时额度", cls: "timed" },
     { id: "limited", name: "专属额度", cls: "limited" },
   ];
-  const accountOptionKey = (r) => r.providerId + "|" + r.account + "|@account";
+  // 账号默认只来自账号行亲自设置；聚合值永不写回这个稳定键。
+  const accountOptionKey = (r) => r.providerId + "|" + (r.account || "") + "|@account";
   const optionOf = (map, r, m) => map?.[modelKeyOf(r, m)] || map?.[accountOptionKey(r)] || null;
   const scopeOf = (r, m) => optionOf(state.scopes, r, m);
   const callLimitOf = (r, m) => optionOf(state.callLimits, r, m) || state.callLimits[r.providerId + "|" + (m.apiId || m.id)] || state.callLimits[r.providerId + "|" + m.id] || null;
+  function modelOptionStatus(r, m, mapName) {
+    const map = state[mapName] || {};
+    const own = map[modelKeyOf(r, m)] || (mapName === "callLimits" ? map[r.providerId + "|" + (m.apiId || m.id)] || map[r.providerId + "|" + m.id] : null);
+    const account = map[accountOptionKey(r)];
+    // 旧共享调用标记的优先级低于账号默认，和 callLimitOf 保持一致。
+    const direct = map[modelKeyOf(r, m)] || (!account ? own : null);
+    const cfg = mapName === "callLimits" ? callLimitOf(r, m) : optionOf(map, r, m);
+    const automatic = mapName === "typeOverrides" ? m.typeAuto || m.type : mapName === "callLimits" ? (m.callLimitAuto === "chat" ? "chat" : "none") : m.scopeAuto || "general";
+    let value = mapName === "typeOverrides" ? (cfg?.type && cfg.type !== "auto" ? cfg.type : automatic) : mapName === "callLimits" ? (cfg === "chat" || cfg?.limit === "chat" ? "chat" : "none") : cfg?.scope || automatic;
+    if (mapName === "scopes" && (value === "timed" && !(r.timedChoices || []).length || value === "limited" && !(r.limitedChoices || []).length)) value = "general";
+    const autoWindows = Array.isArray(m.scopeWindowsAuto) ? m.scopeWindowsAuto : null;
+    const windows = Array.isArray(cfg?.windows) ? cfg.windows : null;
+    const sameWindows = windows === null && autoWindows === null || windows !== null && autoWindows !== null && windows.length === autoWindows.length && windows.every(id => autoWindows.includes(id));
+    const manual = value !== automatic || (mapName === "scopes" && value !== "general" && !sameWindows);
+    const inherited = !!account && !direct && manual;
+    return { cfg, value, automatic, manual, inherited, direct: !!direct, account: !!account };
+  }
+  const modelOptionClass = (r, m, mapName) => {
+    const status = modelOptionStatus(r, m, mapName);
+    return (status.manual ? " manual" : "") + (status.inherited ? " inherited" : "");
+  };
 
   // num：数值格。未知值一律使用业务文案，绝不画占位横线。
   function cellNum(html, sub, subClass, align, extra = "", metric = "") {
@@ -1027,7 +1049,7 @@
     if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
-      return '<button class="perunit-choice on manual" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约合 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
+      return '<button class="perunit-choice on' + (chosen!==30000?" manual":"") + '" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约合 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
         "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token（近似）</span></button>';
     }
     return perUnitChooser(r, "请选择近似值");
@@ -1067,18 +1089,21 @@
   }
   function accountOptionSummary(r, mapName) {
     const models = r.models || [];
-    const configs = models.map(m => mapName === "callLimits" ? callLimitOf(r, m) : optionOf(state[mapName], r, m));
-    const values = models.map((m, i) => mapName === "typeOverrides" ? (configs[i]?.type && configs[i].type !== "auto" ? configs[i].type : m.typeAuto || m.type) : mapName === "callLimits" ? (configs[i]?.limit === "chat" || configs[i] === "chat" ? "chat" : "none") : (configs[i]?.scope === "timed" && !(r.timedChoices || []).length || configs[i]?.scope === "limited" && !(r.limitedChoices || []).length ? "general" : configs[i]?.scope || "general"));
+    const statuses = models.map(m => modelOptionStatus(r, m, mapName));
+    const values = statuses.map(s => s.value);
+    // 同一种额度下选了不同窗口也属于自定义，不能伪装成统一的账号默认。
+    const signatures = statuses.map(s => s.value + (mapName === "scopes" && s.value !== "general" ? "|" + (Array.isArray(s.cfg?.windows) ? s.cfg.windows.slice().sort().join("\u0001") : "@all") : ""));
     const fallback = state[mapName]?.[accountOptionKey(r)];
-    const value = values.length ? (values.every(v => v === values[0]) ? values[0] : "custom") : (mapName === "typeOverrides" ? fallback?.type || "auto" : mapName === "callLimits" ? fallback?.limit || "none" : fallback?.scope || "general");
-    const manual = configs.some(cfg => !!cfg && (mapName !== "typeOverrides" || cfg.type !== "auto")) || (!models.length && !!fallback && fallback.type !== "auto");
+    const value = values.length ? (signatures.every(v => v === signatures[0]) ? values[0] : "custom") : (mapName === "typeOverrides" ? fallback?.type || "auto" : mapName === "callLimits" ? fallback?.limit || "none" : fallback?.scope || "general");
+    const manual = statuses.some(s => s.manual) || (!models.length && !!fallback && (mapName === "typeOverrides" ? fallback.type !== "auto" : mapName === "callLimits" ? fallback.limit === "chat" : fallback.scope !== "general"));
+    const inherited = manual && value !== "custom" && !fallback;
     const label = value === "custom" ? "自定义" : mapName === "typeOverrides" ? (value === "auto" ? "自动" : typeName(value)) : mapName === "callLimits" ? (value === "chat" ? "仅聊天" : "无") : (SCOPES.find(s => s.id === value)?.name || "通用额度");
-    return { value, label, manual };
+    return { value, label, manual, inherited, direct: !!fallback };
   }
   function accountOptionChip(r, mapName) {
     const summary = accountOptionSummary(r, mapName);
     const cls = mapName === "typeOverrides" ? "chip" : mapName === "callLimits" ? "calllimit" : "scope";
-    return '<button type="button" class="' + cls + " account-option" + (summary.manual ? " manual" : "") + '" data-account-option="' + esc(encodeURIComponent(rowKeyOf(r)) + "|" + mapName) + '" title="选择后统一应用于该账号所有模型，包括未来新增模型；模型仍可单独修改">' + esc(summary.label) + "</button>";
+    return '<button type="button" class="' + cls + " account-option" + (summary.manual ? " manual" : "") + (summary.inherited ? " inherited" : "") + '" data-account-option="' + esc(encodeURIComponent(rowKeyOf(r)) + "|" + mapName) + '" title="' + (summary.inherited ? "当前模型聚合值（未设置账号默认）；" : "") + '选择后统一应用于该账号所有模型，包括未来新增模型；模型仍可单独修改">' + esc(summary.label) + "</button>";
   }
   function setAccountOption(r, mapName, value) {
     if (!["typeOverrides", "callLimits", "scopes"].includes(mapName)) return;
@@ -1098,7 +1123,7 @@
   function accountOptionMenu(anchor, r, mapName) {
     const summary = accountOptionSummary(r, mapName);
     const options = mapName === "typeOverrides" ? TYPE_ORDER.map(value => ({ value, label: typeName(value) })) : mapName === "callLimits" ? [{ value: "none", label: "无" }, { value: "chat", label: "仅聊天" }] : SCOPES.map(s => ({ value: s.id, label: s.name, disabled: s.id === "timed" ? !(r.timedChoices || []).length : s.id === "limited" ? !(r.limitedChoices || []).length : false }));
-    openMenu(anchor, [...options.map(o => ({ label: o.label, disabled: o.disabled, on: summary.value === o.value, pick: () => setAccountOption(r, mapName, o.value) })), { sep: true }, { label: "恢复自动默认", on: !summary.manual, pick: () => setAccountOption(r, mapName, null) }]);
+    openMenu(anchor, [...options.map(o => ({ label: o.label, disabled: o.disabled, on: summary.value === o.value, pick: () => setAccountOption(r, mapName, o.value) })), { sep: true }, { label: "恢复自动默认", on: !summary.direct, pick: () => setAccountOption(r, mapName, null) }]);
   }
   document.addEventListener("click", (e) => {
     const anchor = e.target.closest("[data-account-option]"); if (!anchor) return;
@@ -1117,9 +1142,10 @@
     // 按钮始终可点，用户不会再卡在改不动的状态里。
     const stale = s.id !== "general" && !pool(s.id).length;
     if (stale) s = SCOPES[0];
-    const manual = sc && sc.scope === s.id && s.id !== "general" ? manualStar("手动指定的适用额度") : "";
+    const status = modelOptionStatus(r, m, "scopes");
+    const manual = status.manual ? manualStar(status.inherited ? "继承账号指定的适用额度" : "手动指定的适用额度") : "";
     const note = stale ? "（原选额度已失效）" : "";
-    return '<button class="scope ' + s.cls + (sc ? " manual" : "") + (stale ? " stale-scope" : "") + '" type="button" data-scope="' + esc(modelDomValue(r, m)) + '"' +
+    return '<button class="scope ' + s.cls + modelOptionClass(r, m, "scopes") + (stale ? " stale-scope" : "") + '" type="button" data-scope="' + esc(modelDomValue(r, m)) + '"' +
       ' aria-label="适用额度：' + esc(s.name + note) + '，点击修改" title="' + esc("点击修改这个模型按哪一份额度估算" + note) + '">' +
       '<span class="dot" aria-hidden="true"></span>' + esc(s.name) + manual + "</button>";
   }
@@ -1147,8 +1173,8 @@
     if (!r || rowHasSample(r)) return null;
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) return chosen;
-    // 没样本也没手选就是估不出来：页面报「未知」，不再拿默认档冒充估算值。
-    return null;
+    // 默认近似只参与计算，选择框仍提示用户选择；样本和历史倍率优先。
+    return 30000;
   }
   function shownPerUnit(r, m) {
     if (!m || m.type === "free") return null;
@@ -1157,9 +1183,10 @@
     // 宿主已经给出最终来源：样本 / 缓存 / 折算 / 手动近似，页面只负责显示。
     // 只有宿主用兜底近似档（approx）时，才让用户在供应商行选近似值覆盖。
     if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);
-    if (m.perUnitSource === "approx") {
-      const base = Number(state.perUnitDefaults[r.key]);
-      if (finite(base) && base > 0) return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
+    if (m.perUnitSource === "approx" || !m.perUnitSource) {
+      const chosen = Number(state.perUnitDefaults[r.key]);
+      const base = finite(chosen) && chosen > 0 ? chosen : 30000;
+      return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
     }
     return null;
   }
@@ -1167,11 +1194,11 @@
     const fixed = fixedPerUnit(r, m);
     if (fixed != null) return "额度单位就是 token，固定按 1 额度 ≈ 1 token 计算";
     if (m.perUnitSource !== "approx") return perMixTitle(m);
-    const base = Number(state.perUnitDefaults[r.key]);
-    if (!(base > 0)) return perMixTitle(m);
+    const chosen = Number(state.perUnitDefaults[r.key]);
+    const base = finite(chosen) && chosen > 0 ? chosen : 30000;
     const rate = finite(m.rate) && m.rate > 0 ? "×" + (+m.rate.toFixed(3)) : "×1（没有倍率）";
     const kind = state.perUnitDefaults[r.key] > 0 ? "当前近似值" : "默认近似值";
-    return "按供应商基准 " + fmtTok(base, cnUnits()) + " token / 额度（" + kind + "）× 倍率 " + rate + " 换算" +
+    return "按供应商基准 " + fmtTok(base, cnUnits()) + " token / 额度（" + kind + "）÷ 倍率 " + rate + " 换算" +
       (samplePerUnit(m) ? "；该模型另有实测值 " + fmtTok(m.perUnit, cnUnits()) + " token" : "；没有可用样本");
   }
 
@@ -1198,7 +1225,7 @@
     const fixed = fixedPerUnit(r, m) != null;
     const chosen = Number(state.perUnitDefaults[r.key]);
     const hasChoice = finite(chosen) && chosen > 0;
-    if (!fixed && !samplePerUnit(m) && m.perUnitSource !== "manual" && !hasChoice) return UNESTIMABLE_ENDURANCE;
+    // 未选择也先用默认 3 万计算，不把近似档伪装成实测。
     const shown = shownPerUnit(r, m);
     if (!(shown > 0)) return UNESTIMABLE_ENDURANCE;
     const num = '<span class="mono" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shown, cnUnits())) + "</span>";
@@ -1282,11 +1309,12 @@
   }
 
   function typeChip(r, m) {
-    const manual = !!optionOf(state.typeOverrides, r, m)?.type && optionOf(state.typeOverrides, r, m).type !== "auto";
+    const status = modelOptionStatus(r, m, "typeOverrides");
+    const manual = status.manual;
     const cls = m.type === "free" ? " free" : "";
-    return '<button class="chip' + cls + (manual ? " manual" : "") + '" type="button" data-type="' +
+    return '<button class="chip' + cls + modelOptionClass(r, m, "typeOverrides") + '" type="button" data-type="' +
       esc(modelDomValue(r, m)) + '" aria-label="计费方式：' + esc(typeName(m.type)) + '，点击修改" title="' +
-      esc("消耗类型：" + typeName(m.type) + (manual ? "（手动指定）" : "（自动判断）")) + '，点击修改">' +
+      esc("消耗类型：" + typeName(m.type) + (manual ? status.inherited ? "（继承账号设置）" : "（手动指定）" : "（与自动判断一致）")) + '，点击修改">' +
       esc(typeName(m.type)) + "</button>";
   }
 
@@ -1296,7 +1324,7 @@
     const title = chat
       ? "仅聊天：配套实验网关在带工具请求中优先尝试同级的其他模型，失败时仍可尝试本模型；原版网关只保存标记"
       : "未设置仅聊天标记；是否可调用仍由 Magpie 路由与供应商能力决定";
-    return '<button class="calllimit' + (chat ? " chat" : "") + (callLimitOf(r, m) ? " manual" : "") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
+    return '<button class="calllimit' + (chat ? " chat" : "") + modelOptionClass(r, m, "callLimits") + '" type="button" data-calllimit="' + esc(modelDomValue(r, m)) + '"' +
       ' aria-label="调用限制：' + (chat ? "仅聊天" : "无") + '，点击修改" title="' + esc(title) + '">' +
       (chat ? "仅聊天" : "无") + "</button>";
   }
@@ -1336,11 +1364,16 @@
 
   function realModelKey(r,m) { return r.providerId + "||" + (m.apiId || m.id); }
   function realModelSelection(r,m) {
-    const manual = state.actualModels[realModelKey(r,m)] || state.actualModels[r.providerId+"||"+m.id] || state.actualModels[r.key+"|"+m.id];
+    const direct = state.actualModels[realModelKey(r,m)] || state.actualModels[r.providerId+"||"+m.id] || state.actualModels[r.key+"|"+m.id];
     const entries = state.data?.modelLibraryEntries || [];
+    const account = state.actualModels[accountOptionKey(r)];
+    // 账号继承只能指向仍合法的库条目；失效配置保留以便库恢复，但不应用。
+    const inheritedEntry = account?.id ? entries.find(x=>x.id===account.id||x.canonicalModelId===account.id) : null;
+    const manual = direct || (inheritedEntry ? account : null);
     const automatic = entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0])) || m.realModelAutomatic || null;
     const current = manual ? entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id) || manual : m.realModel || automatic;
-    return { manual, automatic, current };
+    const changed = !!manual && current?.id !== automatic?.id;
+    return { manual, automatic, current, changed, inherited: !direct && !!inheritedEntry && changed, direct: !!direct };
   }
   function realModelOptions(r,m) {
     const entries = state.data?.modelLibraryEntries || [], seen = new Set();
@@ -1350,19 +1383,20 @@
     return { candidates, ...realModelSelection(r,m) };
   }
   function realModelChip(r,m) {
-    const { manual } = realModelSelection(r,m);
+    const { changed, inherited } = realModelSelection(r,m);
     // 框外始终保留供应商身份；真实模型只用于框内勾选和能力/价格比较。
     const shownName = m.name || m.apiId || m.id;
     const shownId = m.apiId || m.id;
     const title = ["模型名称："+shownName, "模型 ID："+shownId, "点击选择用于后台比较的真实模型"].join(String.fromCharCode(10));
-    return '<button type="button" class="expiry-chip real-model-chip'+(manual?" manual":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
+    return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
     // 与 isRankingVariant 使用同一词边界；只看供应商原始身份，不能用自动候选洗掉变种标记。
     const isOriginalRankingVariant = model => [model?.name, model?.id, model?.apiId].some(name => /(?:^|[\s/_.()\[\]-])(?:fast|high[\s_-]*speed|ultra[\s_-]*speed|legal|health[\s_-]*care|medical|mopd)(?=$|[\s/_.()\[\]-])/i.test(String(name || "")));
     const entries=state.data?.modelLibraryEntries||[];
     for(const r of state.data?.rows||[])for(const m of r.models||[]) {
-      const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.providerId+"||"+m.id]||state.actualModels[r.key+"|"+m.id];
+      const account=state.actualModels[r.providerId+"|"+(r.account||"")+"|@account"];
+      const manual=state.actualModels[realModelKey(r,m)]||state.actualModels[r.providerId+"||"+m.id]||state.actualModels[r.key+"|"+m.id]||(account?.id&&entries.some(x=>x.id===account.id||x.canonicalModelId===account.id)?account:null);
       const automatic=entries.find(x=>x.id===(m.realModelAutomatic?.id||m.realModelCandidates?.[0]))||null;
       const manualEntry=manual?.id?entries.find(x=>x.id===manual.id||x.canonicalModelId===manual.id):null;
       const entry=manualEntry||automatic;
@@ -1436,10 +1470,9 @@
     const per = shownPerUnit(r, m);
     const poor = m.type !== "free" && !(per > 0);
     const poorFlag = poor ? '<span class="warnflag" title="没有可用的实际用量或近似值，无法计算 1 额度约合 token；请在供应商行选择近似值">数据不足</span>' : "";
-    const estimatedSpend = per > 0 && finite(m.tokens) && m.tokens > 0 && !(finite(m.spend) && m.spend !== 0) ? m.tokens / per : null;
+    // 样本耗额只报真实记录；换算率不能反推出并伪装成样本消耗。
     const spend = finite(m.spend) && m.spend !== 0 ? '<span class="mono">' + esc(fmtNum(m.spend, cn)) + "</span>"
-      : estimatedSpend != null ? '<span class="mono">≈ ' + esc(fmtNum(estimatedSpend, cn)) + manualStar("按消耗 token ÷ 1 额度约合 token 反推") + "</span>"
-      : per > 0 && finite(m.tokens) ? '<span class="mono">0</span>' : "";
+      : m.type === "free" || m.tokens === 0 ? '<span class="mono">0</span>' : '<span class="dim" title="请求未记录耗额，不能由换算率反推样本消耗">未记录</span>';
     const tok = per > 0 && finite(m.tokens) ? '<span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span>" : "";
     const tokSub = m.tokens > 0 && m.cacheHit != null ? esc("命中 " + fmtPct(m.cacheHit)) : "";
     const { total } = modelWindows(r, m, cn);
@@ -2217,6 +2250,8 @@
       const l = state.jobs?.library, lt = "l" + (l?.token || l?.fetchedAt || 0) + ":" + l?.phase;
       if (l && ["done","ready"].includes(l.phase) && !seenNotice(lt)) {
         toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型，" + libraryCountChange(l) + "）" : ""));
+        state.data={...state.data,modelLibrary:libraryDisplayMeta(state.data?.modelLibrary,l)};
+        if(state.tab==="settings")renderSettings();
         await pullData();
         if(state.tab==="settings")renderSettings();
       }
@@ -2653,15 +2688,14 @@
         // 与额度页同一算法：这一行只要有任何样本估算数据，就不再采用手选
         // 近似值或默认近似值；样本这次没读到，才回到近似值。
         const rowSample = !!(row && Array.isArray(row.models) && row.models.some((x) => usablePerUnit(x) && SAMPLE_SOURCES.includes(x.perUnitSource)));
-        const fixed = type === "paid" || tokenUnit(row) ? 1 : null;
-        const chosen = rowSample ? NaN : Number(overrides.perUnitDefaults?.[row.key]);
+        const fixed = tokenUnit(row) ? 1 : null;
+        const chosen = Number(overrides.perUnitDefaults?.[row.key]);
         const sample = usablePerUnit(model) ? model.perUnit : null;
         const sampleSource = model.perUnitSource || info.perUnitSource || "none";
         const keepSample = fixed == null && sample != null && SAMPLE_SOURCES.includes(sampleSource) && sampleSource !== "special";
         const baseline = fixed != null ? fixed
           : keepSample ? null
-            : rowSample ? null
-              : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
+            : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
         if (type !== "free" && fixed != null) {
           perUnit = fixed; perUnitMix = fixed;
           perSource = "fixed"; perUnitFrom = null;
@@ -4415,7 +4449,7 @@
     return !finite(delta)?"首次获取":delta===0?"与上次一致":delta>0?"比上次增加 "+delta+" 个":"比上次减少 "+Math.abs(delta)+" 个";
   }
   function libraryDisplayMeta(data, job) {
-    const newer=["ready","done"].includes(job?.phase)&&(job.fetchedAt||0)>(data?.fetchedAt||0);
+    const newer=["ready","done"].includes(job?.phase)&&(job.fetchedAt||0)>0&&(job.fetchedAt||0)>=(data?.fetchedAt||0);
     return newer?{...data,...job,dataDate:job.dataDate??data?.dataDate,updatedAt:job.updatedAtSource??data?.updatedAt}:data||{};
   }
   // 与宿主/worker 同一套单调规则：先比 updatedAt，再让终态优先。旧版只看

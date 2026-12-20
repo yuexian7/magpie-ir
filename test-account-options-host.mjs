@@ -28,6 +28,16 @@ rows = fixture(["existing", "future"], defaults);
 assert.equal(find(rows, "a", "future").type, "plan", "newly enabled models inherit without a per-model write");
 assert.equal(find(rows, "a", "future").scope, "timed");
 assert.deepEqual(find(rows, "a", "future").scopeWindows, ["w0"]);
+// 实际 collect fixture 完全替换启用模型，再重新启用原模型；默认键不依赖模型集合。
+for (const ids of [["renamed", "future-v2"], ["existing"], ["future-v2", "re-enabled"]]) {
+  const replaced = fixture(ids, JSON.parse(JSON.stringify(defaults)));
+  for (const id of ids) {
+    assert.equal(find(replaced, "a", id).type, "plan");
+    assert.equal(find(replaced, "a", id).scope, "timed");
+    assert.deepEqual(find(replaced, "a", id).scopeWindows, ["w0"]);
+    assert.equal(find(replaced, "b", id).type, "paid", "模型库变化不串账号");
+  }
+}
 const overrides = {
   typeOverrides: { ...defaults.typeOverrides, "p|a|existing": { type: "free" }, "p|a|future": { type: "auto" } },
   scopes: { ...defaults.scopes, "p|a|existing": { scope: "limited", windows: ["w1"] }, "p|a|future": { scope: "general" } },

@@ -40,6 +40,7 @@ assert.equal(ctx.libraryCountChange({countDelta:2}),"比上次增加 2 个");
 assert.equal(ctx.libraryCountChange({countDelta:-2}),"比上次减少 2 个");
 assert.equal(ctx.libraryDisplayMeta({fetchedAt:10,count:1},{phase:"ready",fetchedAt:20,count:2,countDelta:1,dataDate:"new"}).fetchedAt,20);
 assert.equal(ctx.libraryDisplayMeta({fetchedAt:10},{phase:"error",fetchedAt:20}).fetchedAt,10);
+assert.equal(ctx.libraryDisplayMeta({fetchedAt:20,count:2},{phase:"ready",fetchedAt:20,count:2,dataDate:"new"}).dataDate,"new","同获取时间回执立即补源日期");
 assert.equal(ctx.newerLibraryDisplayJob({phase:"downloading",token:1,updatedAt:100},{phase:"error",token:1,updatedAt:200}).phase,"error");
 assert.equal(ctx.newerLibraryDisplayJob({phase:"cancelled",token:1,updatedAt:300},{phase:"downloading",token:1,updatedAt:200}).phase,"cancelled");
 const m={id:"alias",apiId:"original",type:"paid",providerContext:50000,realModelAutomatic:{id:"new"},realModelCandidates:["old"]};
@@ -61,6 +62,7 @@ const manageCtx={libraryBusy:false,num:Number,loadState:async()=>managed,readJSO
   newerLibraryJob,isLibraryTerminal,terminalLibraryJob};
 vm.runInNewContext(manageSource,manageCtx);
 await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>null);assert.equal(managed.lastLibraryApplied,undefined);
+assert.equal(patches.at(-1).phase,"ready","重算忙不隐藏已下载的ready元数据");
 await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>{managed.libraryMeta=meta;return {};});assert.equal(managed.lastLibraryApplied,5);
 assert.equal(patches.at(-1).count,2);
 let runs=0;await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>{runs++;return {};});assert.equal(runs,0);
@@ -77,7 +79,7 @@ for(const phase of ["downloading","parsing"]){
   const retryState={lastLibraryToken:5},retryPatches=[],writes=[];
   const retryCtx={...manageCtx,loadState:async()=>retryState,readJSONFile:async()=>authoritative,
     writeLibraryJob:async(job)=>{writes.push(job);authoritative=job;},writeLibraryJobIfAllowed:async(job)=>{writes.push(job);authoritative=job;return true;},syncLibraryProgress:async()=>{},
-    updateJob:async(kind,p)=>retryPatches.push(p),mutateState:async fn=>fn(retryState),
+    updateJob:async(kind,p)=>retryPatches.push(p),mutateState:async fn=>fn(retryState),open:async()=>({fd:2,close:async()=>{}}),log:{info(){}},
     workerSpawner:{spawn:(exe,args)=>{spawned++;assert.equal(args[1],"6");return {once(){},unref(){}};}},process:{versions:{},execPath:"node"}};
   const retrySource=manageSource.replace('const {spawn}=await import("node:child_process");',"const {spawn}=workerSpawner;");
   vm.runInNewContext(retrySource,retryCtx);
