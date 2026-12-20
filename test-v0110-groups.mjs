@@ -9,7 +9,7 @@ import { reconcileSelectedModels } from "./lib/group-models.mjs";
 // members ∪ placed ∪ match 解析出真实成员写进 previewGroups/modelCount；0.10 原生编辑
 // 重写时页面只数 members ∪ placed，match 组全部变成 0。这里同时钉住：
 //   1) 共享解析对 match / 嵌套组 / placed 旧数据 / 别名 / free: / re: 的结果；
-//   2) 页面反推统一真实模型选择；IR- 保存重置 refs，非 IR 配置完全不改。
+//   2) 页面反推统一真实模型选择；ir- 保存重置 refs，非 IR 配置完全不改。
 
 const row = (pid, models) => ({ providerId: pid, providerName: pid.toUpperCase(), models });
 const rows = [
@@ -91,37 +91,37 @@ const viewById = new Map(groups.filter((g) => !g.hidden).map((g) => [g.id, draft
 assert.equal(viewById.get("select").refs.length, 5, "首次由宿主解析结果反推全部真实模型");
 assert.equal(viewById.get("easy").refs.length, 2, "match 组反推真实模型不再是 0");
 assert.equal(viewById.get("outer").refs.length, 2, "嵌套组反推统一选择");
-assert.ok(viewById.get("select").chips.every(c=>c.source==="picked"), "不再区分原生与新增的单独删除来源");
+assert.ok(viewById.get("select").chips.every(c=>c.source==="external"), "原生成员标记外部，只有IR新增才归IR拥有");
 assert.equal(ctx.canonical("p1/flash:high"), "p1/flash-id", "旧 API ID / effort 引用仍可解析成内部 ID");
 
 // 过滤作用于全部统一选择，不让原生/match 成员绕过限制。
 groupFilterDrafts.set("vision", {noChat:true});
-assert.deepEqual([...draft(groups.find(g=>g.id==="vision")).refs], ["p1/flash-id","p1/vision-id","p1/free-id","p2/gpt-id"]);
+assert.deepEqual([...draft(groups.find(g=>g.id==="vision")).refs], ["p1/flash-id","p1/chat-id","p1/vision-id","p1/free-id","p2/gpt-id"],"过滤仅影响IR新加成员，不清理外部聊天模型");
 rows[0].models.find(m=>m.id==="vision-id").magpieSupportsImage=true;
 rows[1].models[0].magpieSupportsImage=true;
-groupModelDrafts.set("IR-new",["lib-chat","lib-vision","lib-gpt","lib-free"]);
-groupFilterDrafts.set("IR-new",{noChat:true,imageOnly:true});
-assert.deepEqual([...draft({id:"IR-new",members:[]}).refs],["p1/vision-id","p2/gpt-id"],"只接受 magpie 图片能力，不借模型库输入能力");
-groupFilterDrafts.set("IR-new",{});
-assert.equal(draft({id:"IR-new",members:[]}).refs.length,4,"取消过滤立即恢复选择，不使用旧 excluded");
+groupModelDrafts.set("ir-new",["lib-chat","lib-vision","lib-gpt","lib-free"]);
+groupFilterDrafts.set("ir-new",{noChat:true,imageOnly:true});
+assert.deepEqual([...draft({id:"ir-new",members:[]}).refs],["p1/vision-id","p2/gpt-id"],"只接受 magpie 图片能力，不借模型库输入能力");
+groupFilterDrafts.set("ir-new",{});
+assert.equal(draft({id:"ir-new",members:[]}).refs.length,4,"取消过滤立即恢复选择，不使用旧 excluded");
 groupModelDrafts.set("select",[]);
-assert.deepEqual([...draft(groups[0]).refs],[],"取消统一勾选后 match 不能把模型加回来");
+assert.equal(draft(groups[0]).refs.length,5,"取消IR勾选不删除原生match成员");
 
-// ── 3. reconcile：严格 IR- 组统一重置；非 IR 原样保留。
+// ── 3. reconcile：严格 ir- 组统一重置；非 IR 原样保留。
 const reconcileBase = { groups: [
-  { id: "IR-g", members: ["p1/flash-id:high","group/inner","gone/stale"], placed: ["p1/chat"], match:["*"], off:["p1/vision"], fast:["p1/flash"], ultra:["p1/chat"], rules:[{compact:true,use:"p1/chat"}] },
+  { id: "ir-g", members: ["p1/flash-id:high","group/inner","gone/stale"], placed: ["p1/chat"], match:["*"], off:["p1/vision"], fast:["p1/flash"], ultra:["p1/chat"], rules:[{compact:true,use:"p1/chat"}] },
   { id: "g", members:["p1/chat"], placed:["gone/stale"], match:["*"], rules:[{use:"p1/chat"}] },
 ] };
 const frozen=JSON.stringify(reconcileBase);
-const filtered = reconcileSelectedModels(reconcileBase, { "IR-g": [] }, rows, {}, { "IR-g": { noChat: true, imageOnly: true } }, ["IR-g"]);
-assert.deepEqual(filtered.config.groups[0].members, [], "空统一选择清掉全部旧成员");
-assert.deepEqual(filtered.config.groups[0].placed, []);
-for(const key of ["match","off","fast","ultra"]) assert.deepEqual(filtered.config.groups[0][key],[], key+"不能重新加回未选模型");
+const filtered = reconcileSelectedModels(reconcileBase, { "ir-g": [] }, rows, {}, { "ir-g": { noChat: true, imageOnly: true } }, ["ir-g"]);
+assert.deepEqual(filtered.config.groups[0].members, reconcileBase.groups[0].members, "空IR选择保留全部外部成员");
+assert.deepEqual(filtered.config.groups[0].placed, reconcileBase.groups[0].placed);
+for(const key of ["match","off","fast","ultra"]) assert.deepEqual(filtered.config.groups[0][key],reconcileBase.groups[0][key], key+"保留原生配置");
 assert.deepEqual(filtered.config.groups[1],reconcileBase.groups[1],"非 IR 组完整不改");
-const picked = reconcileSelectedModels(reconcileBase, { "IR-g": ["lib-gpt","lib-vision","lib-chat"] }, rows, {}, { "IR-g": { noChat: true } }, ["IR-g"]);
-assert.deepEqual(picked.config.groups[0].members,["p1/vision-id","p2/gpt-id"],"真实模型统一映射原始 refs，聊天过滤生效");
-assert.deepEqual(picked.config.groups[0].placed,picked.config.groups[0].members);
-assert.deepEqual(picked.ownership["IR-g"],picked.config.groups[0].members,"所有权统一记录实际引用");
+const picked = reconcileSelectedModels(reconcileBase, { "ir-g": ["lib-gpt","lib-vision","lib-chat"] }, rows, {}, { "ir-g": { noChat: true } }, ["ir-g"]);
+assert.deepEqual(picked.config.groups[0].members,[...reconcileBase.groups[0].members,"p2/gpt-id"],"只新增未被原生off排除且未存在的 refs");
+assert.deepEqual(picked.config.groups[0].placed,[...reconcileBase.groups[0].placed,"p2/gpt-id"]);
+assert.deepEqual(picked.ownership["ir-g"],["p2/gpt-id"],"所有权只记录IR新增引用");
 assert.deepEqual(picked.config.groups[0].rules,reconcileBase.groups[0].rules,"无关规则覆盖保留");
 assert.equal(JSON.stringify(reconcileBase),frozen,"输入配置不改写");
 const skipped=reconcileSelectedModels(reconcileBase,{g:["lib-gpt"]},rows,{}, {}, ["g"]);
@@ -132,5 +132,5 @@ const host = readFileSync("host.js", "utf8");
 assert.equal(/savedFilters\[id\]=\{[^}]*excluded/.test(host),false,"不写自动 excluded");
 assert.ok(host.includes("不能把被过滤的模型写进持久排除表"));
 assert.ok(app.includes("groupResolvedView") && app.includes("previewGroups"));
-assert.ok(app.includes(".filter(isManagedGroup)"),"编辑卡片仅含严格 IR- 组");
+assert.ok(app.includes(".filter(isManagedGroup)"),"编辑卡片仅含严格 ir- 组");
 console.log("route group resolver and strict IR real-model selections PASS");

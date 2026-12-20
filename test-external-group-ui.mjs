@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+const app=readFileSync("page/app.js","utf8");
+const rows=[{providerId:"p",providerName:"P",models:[{id:"manual",realModel:{id:"lib/m"}},{id:"picked",realModel:{id:"lib/p"}},{id:"match",realModel:{id:"lib/x"}}]}];
+const group={id:"ir-g",members:["p/manual","p/picked"],match:["p/*"],off:[],redact:"keep"};
+const state={data:{rows,currentGroups:[group],previewGroups:[{id:"ir-g",models:[{placed:"p/manual"},{placed:"p/picked"},{placed:"p/match"}],staleMembers:[]}],groupModelOwnership:{"ir-g":["p/picked"]},groupModelSelections:{"ir-g":["lib/m","lib/p"]}}};
+const ctx={state,groupModelDrafts:new Map(),groupFilterDrafts:new Map(),groupProviderDrafts:new Map(),groupSettingDrafts:new Map(),groupSettingsOpen:new Set(),providerModelLabel:m=>m.id,groupBaseSelection:g=>state.data.groupModelSelections[g.id],isManagedGroup:g=>g.id.startsWith("ir-"),esc:String,groupSettingValue:(g,k)=>g[k],groupSchema:()=>[],groupSettingField:()=>"",pendingJobs:new Map()};
+vm.runInNewContext(app.slice(app.indexOf("  function groupResolvedView("),app.indexOf("  function groupModelReleasedAt("))+";this.view=groupDraftView;this.render=renderExistingGroups",ctx);
+const view=ctx.view(group);assert.deepEqual(Array.from(view.chips,c=>c.ref),["p/manual","p/match","p/picked"]);assert.equal(view.chips[0].source,"external");assert.equal(view.chips.length,3,"外部已经有的选择不重复");
+const box={innerHTML:""};ctx.render(box);assert.ok(box.innerHTML.includes('data-group-external-remove="p/manual"'));assert.ok(!box.innerHTML.includes('data-group-external-remove="p/picked"'));
+group.off=["p/match"];assert.ok(!ctx.view(group).chips.some(c=>c.ref==="p/match"));
+console.log("external model UI: pinned native members, independent deletion, dedupe and off synchronization PASS");

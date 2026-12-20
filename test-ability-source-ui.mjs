@@ -21,7 +21,7 @@ assert.deepEqual(Array.from(ctx.preview({...group,abilitySource:'abilityIndex'},
 assert.equal(info[0].intelligence,95);assert.equal(ctx.source({abilitySource:'bad'}),'abilityIndex');assert.equal(ctx.source({abilitySource:['coding']}),'abilityIndex');assert.equal(ctx.value(info[2],'software'),null);assert.equal(ctx.value(info[2],'coding'),3);
 const strong=ctx.preview(group,{...scheme,steps:[{billing:'any',account:'keepStrong',filter:'any',sort:'smartest'}]});assert.deepEqual(Array.from(strong.rules[0].selected).sort(),[0,1]);
 const representative=ctx.preview(group,{...scheme,steps:[{billing:'any',account:'accountSmartest',filter:'any',sort:'order'}]});assert.deepEqual(Array.from(representative.rules[0].selected),[1,2]);
-for(const key of Object.keys(ABILITY_SOURCES)){assert.equal(ctx.value(info[0],key),abilityRankValue(info[0],key));assert.equal(ctx.labels[key],ABILITY_SOURCES[key].name.replace(/排名$/, '')+'排名');}
+for(const key of Object.keys(ABILITY_SOURCES)){assert.equal(ctx.value(info[0],key),abilityRankValue(info[0],key));assert.equal(ctx.labels[key],ABILITY_SOURCES[key].name);}
 assert.equal(Object.keys(ctx.labels).length,15);
 assert.deepEqual(Array.from(ctx.preview(group,{...scheme,abilitySource:'coding'}).order),[1,0,2],'old scheme source ignored');
 assert.deepEqual(Array.from(ctx.preview({...group,abilitySource:undefined,routingData:{...group.routingData,groupAbilitySources:{'group/g':'coding'}}},scheme).order),[0,1,2],'routing data group source fallback');

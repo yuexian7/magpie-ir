@@ -27,31 +27,31 @@ assert.equal(isCompaction({ model: "p/m", messages: [{ role: "user", content: [{
 assert.equal(isCompaction({ model: "p/m", messages: [{ role: "user", content: [{ type: "tool_result", content: SYS }] }] }, {}), false, "工具结果里的提示词不算");
 
 // ---------- 2. 接管优先级 ----------
-const cfg = { enabled: true, group: "IR-compress", groupRules: ["g-user"], groups: { "g-user": "g-user", "用户组": "g-user" } };
+const cfg = { enabled: true, group: "ir-compress", groupRules: ["g-user"], groups: { "g-user": "g-user", "用户组": "g-user" } };
 const body = { model: "group/g-user", system: SYS, messages: [{ role: "user", content: "x" }] };
 assert.equal(compactTarget(body, {}, cfg), "", "组级规则优先");
 body.model = "group/g-user:high";
 assert.equal(compactTarget(body, {}, cfg), "", "组级规则优先（带推理档后缀）");
 body.model = "group/g-old";
-assert.equal(compactTarget(body, {}, cfg), "group/IR-compress", "没有组级规则时接管");
+assert.equal(compactTarget(body, {}, cfg), "group/ir-compress", "没有组级规则时接管");
 body.model = "p/m";
-assert.equal(compactTarget({ ...body, model: "p/m" }, {}, cfg), "group/IR-compress", "provider/model 也接管");
+assert.equal(compactTarget({ ...body, model: "p/m" }, {}, cfg), "group/ir-compress", "provider/model 也接管");
 assert.equal(compactTarget({ model: "p/m", messages: [] }, {}, cfg), "", "普通请求不改");
 assert.equal(compactTarget({ model: "p/m", system: SYS }, {}, { ...cfg, enabled: false }), "", "关闭不接管");
-assert.equal(compactTarget({ model: "group/IR-compress", system: SYS }, {}, cfg), "", "不自己套自己");
+assert.equal(compactTarget({ model: "group/ir-compress", system: SYS }, {}, cfg), "", "不自己套自己");
 const ctx = { state: {} };
 const out = { model: "p/m", system: SYS };
 const target = compactTarget(out, ctx, cfg);
-assert.equal(target, "group/IR-compress");
+assert.equal(target, "group/ir-compress");
 ctx.state.irCompactAsked = out.model;
 out.model = target;
-restoreAskedModel({ message: { model: "group/IR-compress" } }, ctx);
+restoreAskedModel({ message: { model: "group/ir-compress" } }, ctx);
 assert.equal(ctx.state.irCompactAsked, "p/m");
 
 // ---------- 3. 续航排序 ----------
 const DATA = {
   providers: {},
-  pools: { "group/IR-compress": {
+  pools: { "group/ir-compress": {
     pa: { type: "paid", totalTokens: 100, left: 100 },
     pb: { type: "free", totalTokens: 10, left: 10 },
     pc: { type: "paid", totalTokens: 1000, left: 1000 },
@@ -61,7 +61,7 @@ const DATA = {
 };
 const S = make(DATA);
 assert.equal(typeof S.IRCompact, "function");
-assert.deepEqual(S.IRCompact("group/IR-compress", [{ key: "pa" }, { key: "pb" }, { key: "pc" }, { key: "pd" }]), [1, 2, 0, 3]);
+assert.deepEqual(S.IRCompact("group/ir-compress", [{ key: "pa" }, { key: "pb" }, { key: "pc" }, { key: "pd" }]), [1, 2, 0, 3]);
 assert.equal(Object.keys(S).includes("IRCompact"), true, "magpie 必须能枚举到压缩策略");
 
 // ---------- 4. 宿主保存 ----------
@@ -119,9 +119,9 @@ await waitFor(() => existsSync(join(WORK, "routing.mjs")), "boot routing");
 const token = Date.now() + 1;
 Object.assign(options, { irCompressRule: { token, enabled: true, models: ["p/m", "p/m2"] } });
 publish();
-await waitFor(() => (providers().groups || []).some((g) => g.id === "IR-compress"), "compress group");
+await waitFor(() => (providers().groups || []).some((g) => g.id === "ir-compress"), "compress group");
 const after = providers();
-const group = after.groups.find((g) => g.id === "IR-compress");
+const group = after.groups.find((g) => g.id === "ir-compress");
 assert.deepEqual(group.members, ["p/m", "p/m2"]);
 assert.deepEqual(group.placed, ["p/m", "p/m2"]);
 assert.equal(group.routing, basename(WORK) + "/IRCompact", "压缩组用实际插件目录前缀");
@@ -130,14 +130,14 @@ assert.equal((group.rules || []).length, 0);
 assert.equal(after.groups.find((g) => g.id === "g-old").rules.length, 0, "撤掉 0.7.5 写的旧规则");
 assert.equal(after.groups.find((g) => g.id === "g-user").rules.length, 1, "用户规则不动");
 
-await waitFor(() => readFileSync(join(WORK, "routing.mjs"), "utf8").includes('"group":"IR-compress"'), "compact routing data");
+await waitFor(() => readFileSync(join(WORK, "routing.mjs"), "utf8").includes('"group":"ir-compress"'), "compact routing data");
 const generated = await import(pathToFileURL(join(WORK, "routing.mjs")).href + "?v=" + Date.now());
 const made = { model: "p/other", system: SYS };
 const c = { state: {} };
 assert.equal(generated.onRequest(made, c), made);
-assert.equal(made.model, "group/IR-compress");
+assert.equal(made.model, "group/ir-compress");
 assert.equal(c.state.irCompactAsked, "p/other");
-const ev = generated.onEvent({ message: { model: "group/IR-compress" } }, c);
+const ev = generated.onEvent({ message: { model: "group/ir-compress" } }, c);
 assert.equal(ev.message.model, "p/other", "回复模型还原成 agent 原请求");
 assert.equal(generated.onEvent({ message: { model: "p/other" } }, { state: {} }), undefined, "普通事件仍交给上游检测");
 const userGroup = { model: "group/g-user", system: SYS };
@@ -145,6 +145,6 @@ assert.equal(generated.onRequest(userGroup, { state: {} }), undefined);
 assert.equal(userGroup.model, "group/g-user", "组级规则优先");
 const oldGroup = { model: "group/g-old", system: SYS };
 generated.onRequest(oldGroup, { state: {} });
-assert.equal(oldGroup.model, "group/IR-compress", "旧规则撤掉后由插件接管");
+assert.equal(oldGroup.model, "group/ir-compress", "旧规则撤掉后由插件接管");
 
 console.log("v0.7.6 compact regressions ok");

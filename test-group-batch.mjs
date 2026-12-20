@@ -38,7 +38,7 @@ assert.throws(()=>ctx.groupBatchPatch({firstToken:"-2"},schema),/有效数值/);
 assert.ok(app.includes("__ir_no_change__"),"select controls use a dedicated no-change sentinel");
 assert.ok(app.includes("JSON.parse(field.value)"),"select values retain their type including empty strings");
 const renderStart=app.indexOf("  function renderCurrentGroups("),renderEnd=app.indexOf("  function groupBatchPatch(",renderStart);
-Object.assign(ctx,{state:{data:{currentGroups:[{id:"IR-new1"},{id:"foreign"}],routingPrefix:"magpie-intelligent-routing"},groupSelected:new Set(),batchEdit:{routing:"",noReroute:false},schemes:[{slug:"smart",name:"Smart",enabled:true}]},schemeRoutingId:s=>"magpie-intelligent-routing/"+s,isIRGroupId:id=>id.startsWith("IR-"),isManagedGroup:g=>g&&g.id&&g.id.startsWith("IR-")&&g.hidden!==true,groupSchema:()=>schema,esc:s=>String(s).replaceAll('"','&quot;'),routeDisplay:()=>"",affinityLabel:()=>""});
+Object.assign(ctx,{state:{data:{currentGroups:[{id:"ir-new1"},{id:"foreign"}],routingPrefix:"magpie-intelligent-routing"},groupSelected:new Set(),batchEdit:{routing:"",noReroute:false},schemes:[{slug:"smart",name:"Smart",enabled:true}]},schemeRoutingId:s=>"magpie-intelligent-routing/"+s,isIRGroupId:id=>id.startsWith("ir-"),isManagedGroup:g=>g&&g.id&&g.id.startsWith("ir-")&&g.hidden!==true,groupSchema:()=>schema,esc:s=>String(s).replaceAll('"','&quot;'),routeDisplay:()=>"",affinityLabel:()=>""});
 vm.runInNewContext(app.slice(renderStart,renderEnd)+";this.render=renderCurrentGroups",ctx);
 const box={innerHTML:""};ctx.render(box);
 assert.ok(!box.innerHTML.includes('data-group-pick="foreign"'));

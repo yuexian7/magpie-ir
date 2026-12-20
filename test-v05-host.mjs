@@ -14,7 +14,7 @@ for (const d of ["lib", "page"]) cpSync(join(SRC, d), join(WORK, d), { recursive
 const write = (name, value) => writeFileSync(join(CFG, name), JSON.stringify(value, null, 2));
 write("providers.json", {
   providers: [{ id: "p", models: ["m", "m2"] }],
-  groups: [{ id: "g1", name: "现有组", routing: "IR/smart", placed: ["p/m", "p/m2"], members: [] }],
+  groups: [{ id: "g1", name: "现有组", routing: "IR/smart", placed: ["p/m", "p/m2"], members: ["p/m", "p/m2"] }],
   groupOrder: ["g1"],
 });
 write("plugin-providers.json", [{ id: "p", name: "Provider", accounts: [{ accountId: "a" }], models: [
@@ -117,14 +117,14 @@ options = { ...options, irGroupCommit: { token, plans: [] } };
 publish();
 await new Promise((r) => setTimeout(r, 600));
 const providers = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
-ok("旧批量方案不会改写 providers", JSON.stringify(providers.groups) === JSON.stringify([{ id: "g1", name: "现有组", routing: "IR/smart", placed: ["p/m", "p/m2"], members: [] }]));
+ok("旧批量方案不会改写 providers", JSON.stringify(providers.groups) === JSON.stringify([{ id: "g1", name: "现有组", routing: "IR/smart", placed: ["p/m", "p/m2"], members: ["p/m", "p/m2"] }]));
 const created = Date.now() + 1;
 options = { ...options, irGroupEdit: { token: created, create: true, ids: [], patch: {} } };
 publish();
 await waitFor(() => { const j = JSON.parse(readFileSync(join(WORK, ".ir-jobs.json"), "utf8")); return j.groupsEdit?.phase === "done" && j.groupsEdit?.token === created; }, "IR group create");
 const afterCreate = JSON.parse(readFileSync(join(CFG, "providers.json"), "utf8"));
-const made = afterCreate.groups.find((g) => /^IR-new[0-9]+$/.test(g.id));
-ok("新建 IR- 路由组已写入", !!made);
+const made = afterCreate.groups.find((g) => /^ir-new[0-9]+$/.test(g.id));
+ok("新建 ir- 路由组已写入", !!made);
 ok("组顺序已写入", made && afterCreate.groupOrder.includes(made.id));
 ok("写入前备份存在", readdirSync(join(WORK, "backups")).some((x) => x.startsWith("providers-") && x.endsWith(".json")));
 ok("页面有当前组数据", readFileSync(join(WORK, "page", "data.js"), "utf8").includes('"currentGroups"'));

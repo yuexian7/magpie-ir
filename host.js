@@ -39,9 +39,9 @@ import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRA
 import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockActive, newerLibraryJob, readLibraryLock, releaseLibraryLock, terminalLibraryJob, withLibraryGuard } from "./lib/library-job.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
-import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync } from "./lib/group-models.mjs";
+import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
-import {renameIRGroup,renameGroupState} from "./lib/group-id.mjs";
+import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoid, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -80,7 +80,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.17.3";
+const VERSION = "0.18.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -837,7 +837,7 @@ async function recordActivity({ cfg, stored, chatOnlyByGroup, force=false }) {
       latest: true,
       settings: (stored && stored.settings) || {},
       chatOnlyByGroup,
-      compressGroup: String((stored && stored.compressGroup) || "IR-compress"),
+      compressGroup: String((stored && stored.compressGroup) || "ir-compress"),
     });
     for (const ev of res.events) {
       log.op("activity." + ev.feature, {
@@ -883,7 +883,7 @@ async function refresh(options, reason, readOpts = {}) {
   }
 
   const settings = (await readJSONFile(join(cfg, "settings.json"))) || {};
-  const providersJson = (await readJSONFile(join(cfg, "providers.json"))) || { providers: [], groups: [] };
+  let providersJson = (await readJSONFile(join(cfg, "providers.json"))) || { providers: [], groups: [] };
   const pluginProviders = registeredProviderCatalog((await readJSONFile(join(cfg, "plugin-providers.json"))) || [], await readJSONFile(join(cfg, "plugins.json")));
   const quota = (await readJSONFile(join(cfg, "quotas.json"))) || {};
   const quotaHistory = (await readJSONFile(join(cfg, "quota-history.json"))) || {};
@@ -909,7 +909,18 @@ async function refresh(options, reason, readOpts = {}) {
   ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, quota, creditsDaily, ix);
   applyLibraryRates(pluginProviders, modelLibrary);
 
-  const st = await loadState();
+  let st = await loadState();
+  const migration=migrateLegacyIRGroupIds(providersJson,st);
+  if(migration.changed){
+    const file=join(cfg,"providers.json"),original=await readFile(file,"utf8");
+    if(migration.configChanged){
+      if(JSON.stringify(JSON.parse(original))!==JSON.stringify(providersJson))throw new Error("路由组迁移时配置已变化，请刷新后重试");
+      const backup=join(DIR,"backups");await mkdir(backup,{recursive:true});await writeFile(join(backup,"providers-lowercase-"+Date.now()+".json"),original,"utf8");
+      await writeAtomic(file,JSON.stringify(migration.config,null,2)+"\n");clearFileCache(file);
+    }
+    await mutateState(s=>{for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupAbilitySources","groupModelAbilitySources","compressGroup"])if(Object.hasOwn(migration.state,key))s[key]=migration.state[key];});
+    providersJson=migration.config;st=migration.state;
+  }
   const stored = options || {};
   const token = num(stored.irRefreshAt) || 0;
   if (token > (num(st.lastRefreshAt) || 0)) {
@@ -986,7 +997,7 @@ async function refresh(options, reason, readOpts = {}) {
   }
   enrichClassificationRows(data.rows, stored, modelLibrary, abilityScores);
   // 组过滤只使用续航调用限制和 Magpie 原始模型能力摘要。
-  enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders });
+  enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders, modelImages: settings.modelImages || {} });
   const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // Ability selection belongs to plugin state, never to a native Magpie group or scheme.
   const groupAbilitySources = Object.fromEntries(visibleGroups.filter(g => isIRGroupId(g.id) && g.hidden !== true).map(g => {
@@ -999,7 +1010,7 @@ async function refresh(options, reason, readOpts = {}) {
     stored.settings?.routeScopes?.chatLimit === "ir" ? "ir" : "all");
   // 模型数必须按 magpie 的真实成员算：members 点名 + match 规则匹配，
   // 不能只数 placed。placed 只是顺序；match 组以前全被显示成 0。
-  const resolvedPreview = previewGroups(visibleGroups, data.rows)
+  const resolvedPreview = previewGroups(visibleGroups, data.rows, {nativeMembers:true})
     .map((g) => ({ ...g, modelCount: (g.models || []).length }));
   const countByGroup = new Map(resolvedPreview.map((g) => [String(g.id), g.modelCount]));
   const publicGroups = visibleGroups.filter(g => g.hidden !== true).map((g) => ({
@@ -1489,7 +1500,7 @@ async function manageGroupCommit(options, run) {
   if (groupBusy) return;
   groupBusy = true;
   try {
-    throw new Error("旧批量创建方案已停用；请新建 IR- 路由组并按真实模型统一选择成员");
+    throw new Error("旧批量创建方案已停用；请新建 ir- 路由组并按真实模型统一选择成员");
   } catch (err) {
     st.lastGroupCommit = token;
     await mutateState((s) => { s.lastGroupCommit = token; });
@@ -1534,17 +1545,16 @@ async function syncGroupModels(options, run, explicit=false) {
     if(currentRefs.some(ref=>!snapshotRefs.has(ref)))throw new Error("模型快照不完整，保留原路由组，请刷新数据");
     // Without a library every selection would be filtered away; wait for it.
     if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
-    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows)});
+    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows),resolvedGroupRefs:Object.fromEntries(previewGroups(before.groups||[],data?.rows||[],{nativeMembers:true}).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]))});
     const clean=result.selections,advanced={providers:result.providers};
     let compressId=st.compressGroup,compressModels=st.compressModels;
     const compress=result.config.groups?.find(g=>g.id===st.compressGroup&&g.note===COMPRESS_MARK);
     if(compress&&Array.isArray(data?.rows)){
-      if(!isIRGroupId(compress.id)){let candidate="IR-compress",n=0;while(result.config.groups.some(g=>g!==compress&&g.id===candidate))candidate="IR-compress-"+(++n);result.config=renameIRGroup(result.config,compress.id,candidate,true);compressId=candidate;}
+      if(!isIRGroupId(compress.id)){let candidate="ir-compress",n=0;while(result.config.groups.some(g=>g!==compress&&g.id===candidate))candidate="ir-compress-"+(++n);result.config=renameIRGroup(result.config,compress.id,candidate,true);compressId=candidate;}
       const live=new Set((data.rows||[]).flatMap(r=>(r.models||[]).map(m=>r.providerId+"/"+m.id)));
       compressModels=normalizeCompressRefs(st.compressModels||compress.members,data.rows).filter(ref=>live.has(ref));
       const group=result.config.groups.find(g=>g.id===compressId);group.members=compressModels.slice();group.placed=compressModels.slice();
     }
-    for(const g of result.config.groups||[])if(isIRGroupId(g.id)&&!g.context)g.context=272000;
     const changed=JSON.stringify(result.config)!==JSON.stringify(before);
     if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
@@ -1582,6 +1592,8 @@ async function manageGroupEdit(options, run) {
       throw new Error("未知的能力来源：" + String(abilitySource));
     }
     assertGroupSettingsPatch(patch);
+    const editable=new Set((typeof GROUP_SETTINGS!=="undefined"?GROUP_SETTINGS:[]).map(s=>s.key).concat(["disabled","sink","noSink"]));
+    if(typeof GROUP_SETTINGS!=="undefined"){const unknown=Object.keys(patch).find(key=>!editable.has(key));if(unknown)throw new Error("插件未展示的原生设置不允许修改："+unknown);}
     const requestedIds = Array.isArray(req.ids) ? req.ids.map(String) : [];
     assertIRGroupIds(requestedIds);
     for(const map of [req.selections,req.filters,req.providers])if(map&&typeof map==="object"&&!Array.isArray(map))assertIRGroupIds(Object.keys(map));
@@ -1593,7 +1605,18 @@ async function manageGroupEdit(options, run) {
     const renameFrom=requestedIds[0],renameTo=req.renameTo;
     if(renameTo && (req.create||req.delete||requestedIds.length!==1))throw new Error("修改 ID 只能操作一个现有路由组");
     if (!ids.size) throw new Error("没有选中路由组");
-    if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 IR- 路由组已隐藏或删除");
+    if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 ir- 路由组已隐藏或删除");
+    if(req.removeExternal!=null){
+      if(req.create||req.delete||renameTo||requestedIds.length!==1||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("删除外部模型不接受其它设置操作");
+      const script=await readFile(DATA_JS,"utf8"),data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
+      const refs=Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]));
+      const target=normalizeModelRefs([String(req.removeExternal)],data.rows||[])[0];
+      if((st.groupModelOwnership?.[requestedIds[0]]||[]).some(ref=>normalizeModelRefs([ref],data.rows||[])[0]===target))throw new Error("插件添加的模型请在添加模型中取消勾选");
+      if(before.groups?.find(g=>g.id===requestedIds[0])?.note===COMPRESS_MARK)throw new Error("压缩组请在压缩模型设置中管理");
+      const removal=removeExternalGroupModel(before,requestedIds[0],String(req.removeExternal),data.rows||[],refs);
+      if(!removal.removed)throw new Error("此模型已不在路由组中，请刷新数据");
+      before=removal.config;
+    }
     if(req.delete===true){
       if(req.create||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("删除路由组不接受其它设置或成员操作");
       before=deleteIRGroups(before,[...ids]);
@@ -1615,7 +1638,7 @@ async function manageGroupEdit(options, run) {
           g[field] = clean;
         } else if (GROUP_INT_FIELDS.has(field)) {
           const n = num(value);
-          if (n == null || n < (["firstToken","patience"].includes(field)?-1:0)) continue;
+          if (n == null || n < (["context","firstToken","patience"].includes(field)?-1:0)) continue;
           g[field] = Math.round(n);
         } else if (GROUP_BOOL_FIELDS.has(field)) {
           const on = value === true || value === "true";
@@ -1681,7 +1704,7 @@ async function manageGroupEdit(options, run) {
         savedFilters[id]={noChat:raw.noChat===true,imageOnly:raw.imageOnly===true,filter:raw.filter===true,...(raw.months!=null&&Number.isFinite(months)&&months>0?{months:Math.min(100,Math.max(1,Math.trunc(months)))}:{})};
       }
       const entries=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
-      const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries);
+      const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries,Date.now(),Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }
     if(renameTo){
@@ -2076,7 +2099,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "lo
   }
   let group = old;
   if (!group) {
-      let base = "IR-compress", n = 0, candidate = base;
+      let base = "ir-compress", n = 0, candidate = base;
     while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
     let name = "IR 压缩模型", k = 2;
     while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
@@ -2087,7 +2110,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "lo
   group.hidden = false;
   group.disabled = false;
   group.note = COMPRESS_MARK;
-  if(!isIRGroupId(group.id)){let candidate="IR-compress",n=0;while(groups.some(g=>g!==group&&g.id===candidate))candidate="IR-compress-"+(++n);group.id=candidate;}
+  if(!isIRGroupId(group.id)){let candidate="ir-compress",n=0;while(groups.some(g=>g!==group&&g.id===candidate))candidate="ir-compress-"+(++n);group.id=candidate;}
   // 专用组只保留身份；其它原生选项省略，让 Magpie 使用默认值。
   for (const key of Object.keys(group)) if (!["id", "name", "note", "hidden", "disabled", "context", "members", "placed", "match", "routing", "effort", "levels", "affinity", "rules"].includes(key)) delete group[key];
   group.context = 0; // Magpie：最大模型的
@@ -2165,7 +2188,7 @@ async function manageCompressRule(options, run) {
     let removedRules = dropOursRules(fresh.groups);
     const previousCompressId=freshGroup?.id;
     if(previousCompressId&&!isIRGroupId(previousCompressId)){
-      let candidate="IR-compress",n=0;while(fresh.groups.some(g=>g!==freshGroup&&g.id===candidate))candidate="IR-compress-"+(++n);
+      let candidate="ir-compress",n=0;while(fresh.groups.some(g=>g!==freshGroup&&g.id===candidate))candidate="ir-compress-"+(++n);
       Object.assign(fresh,renameIRGroup(fresh,previousCompressId,candidate,true));
     }
     const result = applyCompressGroup(fresh.groups, String(st.compressGroup || ""), findOurGroup(fresh.groups), on, keptModels, effort);

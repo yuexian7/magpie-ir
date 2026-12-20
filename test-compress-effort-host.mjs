@@ -30,8 +30,8 @@ function fixture(state = {}, groups = []) {
   };
   return box;
 }
-const group = effort => ({ id: "IR-compress", name: "IR 压缩模型", note: MARK, hidden: false, disabled: false, context: 0, members: ["p/m"], placed: ["p/m"], match: [], routing: "plugin/IRCompact", affinity: "off", rules: [], effort: "", ...(effort === undefined ? {} : { levels: [effort] }) });
-const state = effort => ({ compressOn: true, compressGroup: "IR-compress", compressModels: ["p/m"], ...(effort === undefined ? {} : { compressEffort: effort }) });
+const group = effort => ({ id: "ir-compress", name: "IR 压缩模型", note: MARK, hidden: false, disabled: false, context: 0, members: ["p/m"], placed: ["p/m"], match: [], routing: "plugin/IRCompact", affinity: "off", rules: [], effort: "", ...(effort === undefined ? {} : { levels: [effort] }) });
+const state = effort => ({ compressOn: true, compressGroup: "ir-compress", compressModels: ["p/m"], ...(effort === undefined ? {} : { compressEffort: effort }) });
 
 const legacy = fixture(state(), [group()]);
 assert.equal(legacy.saved().effort, "low", "old state reads low");

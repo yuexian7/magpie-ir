@@ -31,7 +31,7 @@ try {
   for(const d of ["lib","page"])cpSync(d,join(work,d),{recursive:true});
   for(const f of ["data.js","data-version.js"])rmSync(join(work,"page",f),{force:true});
   const user={id:"user",name:"Keep",members:["qoder-cn-plugin/transport/path"],placed:["qoder-cn-plugin/transport/path"],rules:[{compact:true,use:"unrelated/model"}]};
-  const owned={id:"IR-compress",name:"IR 压缩模型",note:"IR 插件：上下文压缩模型（自动维护）",members:["qoder-cn-plugin/transport/path"],placed:["qoder-cn-plugin/transport/path"]};
+  const owned={id:"ir-compress",name:"IR 压缩模型",note:"IR 插件：上下文压缩模型（自动维护）",members:["qoder-cn-plugin/transport/path"],placed:["qoder-cn-plugin/transport/path"]};
   const write=(name,obj)=>writeFileSync(join(cfg,name),JSON.stringify(obj));
   write("providers.json",{...config,groups:[user,owned]});write("plugin-providers.json",catalog);
   for(const f of ["quotas.json","quota-history.json","credits-daily.json","settings.json"])write(f,{});writeFileSync(join(cfg,"usage.jsonl"),"");
@@ -48,7 +48,7 @@ try {
   assert.equal(data.compressSaved.group,false,"旧引用或非插件组要显示保存修复入口");
   assert.deepEqual(JSON.parse(readFileSync(join(cfg,"providers.json"),"utf8")).groups,[user,owned],"refresh must not auto-write user config");
   options.irCompressRule={token:Date.now(),enabled:true,models:["qoder-cn-plugin/transport/path"]};publish();
-  await wait(()=>JSON.parse(readFileSync(join(cfg,"providers.json"),"utf8")).groups.find(g=>g.id==="IR-compress").members[0]==="qoder-cn-plugin/internal");
+  await wait(()=>JSON.parse(readFileSync(join(cfg,"providers.json"),"utf8")).groups.find(g=>g.id==="ir-compress").members[0]==="qoder-cn-plugin/internal");
   await wait(()=>{try{return JSON.parse(readFileSync(join(work,".ir-jobs.json"),"utf8")).compress?.phase==="done";}catch{return false;}});
   const after=JSON.parse(readFileSync(join(cfg,"providers.json"),"utf8"));
   assert.deepEqual(after.groups[0],user,"user group and compact rule untouched");

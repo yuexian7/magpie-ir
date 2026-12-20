@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+import {GROUP_SETTINGS} from "./lib/group-settings.mjs";
+import {isIRGroupId,assertIRGroupIds,assertGroupSettingsPatch} from "./lib/group-policy.mjs";
+import {removeExternalGroupModel} from "./lib/group-models.mjs";
+import {normalizeModelRefs} from "./lib/model-refs.mjs";
+import {previewGroups} from "./lib/route-preview.mjs";
+const host=readFileSync("host.js","utf8"),rows=[{providerId:"p",models:[{id:"a"},{id:"b"}]}];
+let cfg={groups:[{id:"ir-g",members:["p/a"],match:["p/*"],accounts:["p/account"],redact:"keep",rules:[{target:"p/b"}]}]},text=JSON.stringify(cfg),job,state={};
+const ctx={GROUP_SETTINGS,num:Number,isIRGroupId,assertIRGroupIds,assertGroupSettingsPatch,removeExternalGroupModel,normalizeModelRefs,previewGroups,COMPRESS_MARK:"IR 插件：上下文压缩模型（自动维护）",groupModelsBusy:false,compressBusy:false,groupEditBusy:false,loadState:async()=>state,updateJob:async(_k,j)=>job={...job,...j},join:(...a)=>a.join("/"),readFile:async f=>f==="data"?"window.__IR_DATA__ = "+JSON.stringify({rows})+";":text,mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(_f,t)=>text=t,mutateState:async fn=>fn(state),clearFileCache:()=>{},DIR:"fixture",DATA_JS:"data",GROUP_EDIT_FIELDS:[]};
+vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),host.indexOf("// ---------------------------------------------------------------- 模型指纹"))+";this.save=manageGroupEdit",ctx);
+await ctx.save({configDir:"fixture",irGroupEdit:{token:1,ids:["ir-g"],patch:{},removeExternal:"p/b"}},async()=>{});assert.equal(job.phase,"done",job.error);
+const changed=JSON.parse(text).groups[0];assert.deepEqual(changed.off,["p/b"]);for(const k of ["members","match","accounts","redact","rules"])assert.deepEqual(changed[k],cfg.groups[0][k]);
+state.groupModelOwnership={"ir-g":["p/a"]};await ctx.save({configDir:"fixture",irGroupEdit:{token:2,ids:["ir-g"],patch:{},removeExternal:"p/a"}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/取消勾选/);
+console.log("external host: explicit matched deletion, ownership protection and opaque native settings PASS");

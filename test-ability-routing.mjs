@@ -65,13 +65,13 @@ const root = resolve("."), work = mkdtempSync(join(tmpdir(), "ir-ability-routing
 mkdirSync(cfg); mkdirSync(join(work, "page"));
 for (const name of ["host.js", "routing-core.mjs", "package.json", "lib"]) cpSync(join(root, name), join(work, name), { recursive: true });
 const write = (name, data) => writeFileSync(join(cfg, name), JSON.stringify(data));
-write("providers.json", { providers: [{ id: "p", models: ["m"] }, { id: "q", models: ["n"] }, ...["r", "s"].map(id => ({ id, models: ["gpt-5-fast"] }))], groups: [{ id: "IR-g", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "IR-total", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "IR-variants", placed: ["r/gpt-5-fast", "s/gpt-5-fast"], members: ["r/gpt-5-fast", "s/gpt-5-fast"] }] });
+write("providers.json", { providers: [{ id: "p", models: ["m"] }, { id: "q", models: ["n"] }, ...["r", "s"].map(id => ({ id, models: ["gpt-5-fast"] }))], groups: [{ id: "ir-g", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "ir-total", placed: ["p/m", "q/n"], members: ["p/m", "q/n"] }, { id: "ir-variants", placed: ["r/gpt-5-fast", "s/gpt-5-fast"], members: ["r/gpt-5-fast", "s/gpt-5-fast"] }] });
 write("plugin-providers.json", [{ id: "p", accounts: [{ accountId: "a" }], models: [{ id: "m", name: "m", rate: 1 }] }, { id: "q", accounts: [{ accountId: "a" }], models: [{ id: "n", name: "n", rate: 1 }] }, ...["r", "s"].map(id => ({ id, accounts: [{ accountId: "a" }], models: [{ id: "gpt-5-fast", name: "GPT 5 Fast", rate: 1 }] }))]);
 for (const name of ["quotas.json", "quota-history.json", "credits-daily.json", "settings.json"]) write(name, {});
 writeFileSync(join(cfg, "usage.jsonl"), "");
 writeFileSync(join(work, ".ir-model-library.json"), JSON.stringify({ fetchedAt: Date.now(), models: [{ id: "m", abilityIndex: 90, intelligenceScore: 80, productivityScore: 70, dimensions: { intellect: { coding: 10 } } }, { id: "n", abilityIndex: 20, dimensions: { intellect: { coding: 95 } } }, { id: "gpt-5", name: "GPT 5", abilityIndex: 0 }] }));
 const options = { disableModelLibrary: true, schemes: [{ id: "code", name: "code", enabled: true, abilitySource: "coding", steps: [step()] }, { id: "total", name: "total", enabled: true, steps: [step()] }], abilityScores: { "p|m": { value: 100 }, "q|n": { value: 0 } }, actualModels: { "s||gpt-5-fast": { id: "gpt-5", name: "GPT 5" } } };
-writeFileSync(join(work, ".ir-state.json"), JSON.stringify({ groupAbilitySources: { "IR-g": "coding" } }));
+writeFileSync(join(work, ".ir-state.json"), JSON.stringify({ groupAbilitySources: { "ir-g": "coding" } }));
 write("plugins.json", { plugins: [{ spec: work, options }] });
 const app = (await import(pathToFileURL(join(work, "host.js")))).default({ directory: cfg }, options);
 try {
@@ -82,8 +82,8 @@ try {
   assert.deepEqual(data.abilitySources, ABILITY_SOURCES);
   assert.ok(data.routingData.schemes.every(s => !Object.hasOwn(s, "abilitySource")), "serialized schemes never carry ability source");
   assert.ok(data.schemes.every(s => !Object.hasOwn(s, "abilitySource")), "public schemes drop old source too");
-  assert.deepEqual(data.routingData.groupAbilitySources, { "group/IR-g": "coding", "group/IR-total": "abilityIndex", "group/IR-variants": "abilityIndex" });
-  for (const info of [data.routingData.modelInfo["p|m"], data.routingData.pools["group/IR-g"].p, data.routingData.providers.p]) {
+  assert.deepEqual(data.routingData.groupAbilitySources, { "group/ir-g": "coding", "group/ir-total": "abilityIndex", "group/ir-variants": "abilityIndex" });
+  for (const info of [data.routingData.modelInfo["p|m"], data.routingData.pools["group/ir-g"].p, data.routingData.providers.p]) {
     assert.equal(info.abilityScores.coding, 10);
     assert.equal(Object.keys(info.abilityScores).length, 15);
     assert.equal(info.intelligence, 100, "manual score remains available for display and endurance");
@@ -98,15 +98,15 @@ try {
   assert.equal(automaticVariant.realModel.id, "gpt-5");
   assert.deepEqual(automaticVariant.abilityRanks, {}, "host automatic raw variant must not borrow base rank");
   assert.equal(automaticVariant.intelligence, 0, "host preserves zero endurance index");
-  for (const info of [data.routingData.modelInfo["r|gpt-5-fast"], data.routingData.pools["group/IR-variants"].r, data.routingData.providers.r]) assert.deepEqual(info.abilityRanks, {});
-  for (const info of [data.routingData.modelInfo["s|gpt-5-fast"], data.routingData.pools["group/IR-variants"].s, data.routingData.providers.s]) assert.equal(info.abilityRanks.abilityIndex, 3, "serialized explicit actual base rank");
+  for (const info of [data.routingData.modelInfo["r|gpt-5-fast"], data.routingData.pools["group/ir-variants"].r, data.routingData.providers.r]) assert.deepEqual(info.abilityRanks, {});
+  for (const info of [data.routingData.modelInfo["s|gpt-5-fast"], data.routingData.pools["group/ir-variants"].s, data.routingData.providers.s]) assert.equal(info.abilityRanks.abilityIndex, 3, "serialized explicit actual base rank");
   assert.deepEqual(await auditTree({ root: work, entry: join(work, "routing.mjs"), readFile: file => readFileSync(file, "utf8") }), []);
   const generated = await import(pathToFileURL(join(work, "routing.mjs")));
   for (const slug of ["code", "total"]) {
-    assert.deepEqual(generated.strategies[slug]("group/IR-g", [{ key: "p" }, { key: "q" }]), [1, 0]);
-    assert.deepEqual(generated.strategies[slug]("group/IR-total", [{ key: "p" }, { key: "q" }]), [0, 1]);
+    assert.deepEqual(generated.strategies[slug]("group/ir-g", [{ key: "p" }, { key: "q" }]), [1, 0]);
+    assert.deepEqual(generated.strategies[slug]("group/ir-total", [{ key: "p" }, { key: "q" }]), [0, 1]);
   }
-  assert.deepEqual(generated.strategies.total("group/IR-variants", [{ key: "r" }, { key: "s" }]), [1, 0]);
+  assert.deepEqual(generated.strategies.total("group/ir-variants", [{ key: "r" }, { key: "s" }]), [1, 0]);
 } finally {
   await app.dispose();
   assert.ok(work.startsWith(join(tmpdir(), "ir-ability-routing-")));

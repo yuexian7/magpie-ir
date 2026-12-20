@@ -44,6 +44,19 @@ assert.equal(supportsImage(m("p1","internal-c")),true);
 assert.equal(supportsImage(m("p1","internal-a")),false,"magpieSupportsImage=false 直接返回 false，不回落 m.input");
 assert.equal(magpieCapabilityOf({input:["image"],image:false}).supportsImage,false);
 assert.equal(magpieCapabilityOf({name:"x",apiKey:"secret"}),null,"非能力字段不摘要");
+assert.equal(magpieCapabilityOf({images:true,ownImages:false}).supportsImage,true,"native effective images wins over vendor reset value");
+assert.equal(magpieCapabilityOf({images:false,ownImages:true,input:["image"],image:true}).supportsImage,false,"native effective false is authoritative");
+assert.equal(magpieCapabilityOf({image:false,vision:true}).supportsImage,false,"legacy explicit false blocks contradictory hints");
+assert.equal(magpieCapabilityOf({ownImages:true}),null,"vendor reset default alone is not an effective answer");
+assert.deepEqual(magpieCapabilityOf({images:true,apiKey:"secret"}),{images:true,supportsImage:true},"only capability fields are emitted");
+const nativeRows=[{providerId:"native",models:[{id:"internal",apiId:"api",realModel:{input:["image"]}},{id:"off"},{id:"unknown"}]}];
+const nativeProviders={providers:[{id:"native",models:[{id:"api",images:true},{id:"off",images:false}]}]};
+enrichGroupFilterRows(nativeRows,{providersJson:nativeProviders});
+assert.deepEqual(nativeRows[0].models.map(m=>m.magpieSupportsImage),[true,false,false],"actual native plural images field");
+enrichGroupFilterRows(nativeRows,{providersJson:nativeProviders,modelImages:{"native/api":false,"native/off":true,"native/unknown":true}});
+assert.deepEqual(nativeRows[0].models.map(m=>m.magpieSupportsImage),[false,true,true],"native settings overrides in both directions including unknown models");
+enrichGroupFilterRows(nativeRows,{providersJson:nativeProviders,modelImages:{"native/internal":false}});
+assert.deepEqual(nativeRows[0].models.map(m=>m.magpieSupportsImage),[false,false,false],"internal id fallback and cleared override remove stale capability");
 
 // 3. 同一真实模型（同 realModel.id）映射出多个 ref：聊天/图片不同，只加合法 refs。
 const shared=["lib-shared"];
