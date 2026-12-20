@@ -66,4 +66,18 @@ assert.deepEqual(selectedOriginalRefs(shared,rows,{imageOnly:true}),["p1/interna
 assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:true,imageOnly:true}),["p1/internal-c"]);
 assert.deepEqual(selectedOriginalRefs(shared,rows,{}).sort(),["p1/internal-a","p1/internal-b","p1/internal-c"],"取消过滤立即恢复，没有持久排除");
 assert.deepEqual(selectedOriginalRefs(shared,rows,{noChat:false,imageOnly:false}).sort(),["p1/internal-a","p1/internal-b","p1/internal-c"],"显式 false 等同不过滤");
+// Real config shape: providers.json string members must retain plugin metadata.
+const stringRows=[{providerId:"cache",models:[{id:"internal",apiId:"api"},{id:"off"},{id:"unknown",realModel:{input:["image"]}}]}];
+const stringProviders={providers:[{id:"cache",models:["internal","off","unknown"]}]};
+const stringPlugins=[{id:"cache",models:[{id:"internal",apiId:"api",image:true,imageSaid:true,input:1,inputs:["text","image"]},{id:"off",image:false,imageSaid:true},{id:"unknown",image:false,imageSaid:false}]}];
+enrichGroupFilterRows(stringRows,{providersJson:stringProviders,pluginProviders:stringPlugins});
+assert.deepEqual(stringRows[0].models.map(m=>m.magpieSupportsImage),[true,false,false],"string membership retains vendor true, explicit false and unknown");
+enrichGroupFilterRows(stringRows,{providersJson:{providers:[{id:"cache",models:[{id:"internal",images:false}]}]},pluginProviders:stringPlugins});
+assert.equal(stringRows[0].models[0].magpieSupportsImage,false,"effective object false overrides vendor true");
+enrichGroupFilterRows(stringRows,{providersJson:stringProviders,pluginProviders:stringPlugins,nativeModelImages:{"cache/api":false,"cache/unknown":true},modelImages:{"cache/api":true}});
+assert.deepEqual(stringRows[0].models.map(m=>m.magpieSupportsImage),[true,false,true],"settings wins over native effective images; native includes catalog defaults for unknown vendor");
+enrichGroupFilterRows(stringRows,{providersJson:stringProviders,pluginProviders:stringPlugins});
+assert.deepEqual(stringRows[0].models.map(m=>m.magpieSupportsImage),[true,false,false],"removed native/settings values do not leave stale image flags");
+assert.equal(magpieCapabilityOf({image:false,imageSaid:false}),null,"cache default false is not a vendor answer");
+assert.equal(magpieCapabilityOf({image:true,imageSaid:false}).supportsImage,true,"native pluginCatalog retains positive image hint when not explicit");
 console.log("group filter enrich: callLimits + Magpie-only image PASS");

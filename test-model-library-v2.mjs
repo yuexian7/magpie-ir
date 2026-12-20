@@ -10,6 +10,7 @@ const payload = {
   modelUpdatedAt: "2026-12-19T16:07:48.515Z",
   scoreDataDate: "2026-12-20",
   scoreUpdatedAt: "2026-12-19T19:49:54.114Z",
+  algorithmVersion: "1.5.2", method: "authority-points-v152",
   count: 1,
   models: [{
     main: {name: "Gemini Helium", id: "gemini-helium", releaseDate: "2026-12-18"},
@@ -32,6 +33,15 @@ const lib = normalizeModelLibrary(payload, 123);
 assert.equal(lib.count, 1);
 assert.equal(lib.dataDate, "2026-12-20");
 assert.equal(lib.updatedAt, "2026-12-19T19:49:54.114Z");
+assert.equal(lib.format, "deepsuck-models-main-info-index-v1");
+assert.equal(lib.sourceUrl, "https://deepsuck.icu/api/llm-ranking/models?date=all&info=1&index=1");
+assert.equal(lib.modelDataDate, "2026-12-19");
+assert.equal(lib.scoreDataDate, "2026-12-20");
+assert.equal(lib.algorithmVersion, "1.5.2");
+assert.equal(lib.method, "authority-points-v152");
+const fallback = normalizeModelLibrary({...payload, updatedAt: null, dataDate: null});
+assert.equal(fallback.dataDate, "2026-12-20");
+assert.equal(fallback.updatedAt, "2026-12-19T19:49:54.114Z");
 const model = lib.models[0];
 assert.equal(model.id, "gemini-helium");
 assert.equal(model.canonicalModelId, "google/gemini-helium");

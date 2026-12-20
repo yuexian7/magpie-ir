@@ -2146,7 +2146,7 @@
     const g = j.groups;
     if (g && (g.phase === "done" || g.phase === "error")) add("g" + g.token);
     const l = j.library;
-    if (l && ["done","ready","error","cancelled"].includes(l.phase)) add("l" + (l.fetchedAt || l.count || l.phase));
+    if (l && ["done","ready","error","cancelled"].includes(l.phase)) add("l" + (l.token || l.fetchedAt || 0) + ":" + l.phase);
     const ge = j.groupsEdit;
     if (ge && (ge.phase === "done" || ge.phase === "error")) add("ge" + (ge.token || 0) + (ge.phase || ""));
     const f = j.fingerprint;
@@ -2214,7 +2214,7 @@
       const g = state.jobs?.groups;
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
-      const l = state.jobs?.library, lt = "l" + (l?.fetchedAt || l?.count || l?.phase);
+      const l = state.jobs?.library, lt = "l" + (l?.token || l?.fetchedAt || 0) + ":" + l?.phase;
       if (l && ["done","ready"].includes(l.phase) && !seenNotice(lt)) {
         toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型，" + libraryCountChange(l) + "）" : ""));
         await pullData();

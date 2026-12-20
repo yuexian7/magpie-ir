@@ -38,6 +38,7 @@ import { scanActivity, readActivityCursor, writeActivityCursor, ACTIVITY_FEATURE
 import { ensureModelLibrary, readModelLibrary, readModelLibraryMeta, MODEL_LIBRARY_TTL, createModelIndex, modelMetrics, applyLibraryRates, resolveRealModel } from "./lib/model-library.mjs";
 import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockActive, newerLibraryJob, readLibraryLock, releaseLibraryLock, terminalLibraryJob, withLibraryGuard } from "./lib/library-job.mjs";
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
+import { orderNativeGroups } from "./lib/group-order.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
@@ -80,7 +81,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.0";
+const VERSION = "0.18.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -998,7 +999,7 @@ async function refresh(options, reason, readOpts = {}) {
   enrichClassificationRows(data.rows, stored, modelLibrary, abilityScores);
   // 组过滤只使用续航调用限制和 Magpie 原始模型能力摘要。
   enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders, modelImages: settings.modelImages || {} });
-  const visibleGroups = (providersJson.groups || []).filter(g=>g.note!=="ir-chat-tools-managed");
+  const visibleGroups = orderNativeGroups(providersJson.groups || [], providersJson.groupOrder || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // Ability selection belongs to plugin state, never to a native Magpie group or scheme.
   const groupAbilitySources = Object.fromEntries(visibleGroups.filter(g => isIRGroupId(g.id) && g.hidden !== true).map(g => {
     const source = st.groupAbilitySources?.[g.id];
@@ -1423,7 +1424,9 @@ async function manageModelLibrary(options, force, run) {
     return;
   }
   if(job&&["downloading","parsing"].includes(job.phase)){
-    if(now-(job.updatedAt||0)<90000){await updateJob("library",job);return;}
+    const workerLock=await readLibraryLock(LIBRARY_LOCK);
+    const workerAlive=workerLock&&Number(workerLock.token)===Number(job.token)&&libraryLockActive(workerLock,now);
+    if(workerAlive||now-(job.updatedAt||0)<180000){await updateJob("library",job);return;}
     if(job.token)await writeLibraryCancelMarker(job.token,now);
     const terminal=terminalLibraryJob(job,"error",{error:"下载进程中断或超时；旧缓存保留，请手动重试",downloaded:false});
     // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。

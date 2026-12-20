@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
+import {orderNativeGroups} from "./lib/group-order.mjs";
 import {ABILITY_SOURCES} from './lib/ability-sources.mjs';
 import {GROUP_SETTINGS} from './lib/group-settings.mjs';
 import {GROUP_MEMBER_FIELDS,assertIRGroupIds,assertGroupSettingsPatch,createIRGroup,deleteIRGroups,isIRGroupId} from './lib/group-policy.mjs';
@@ -45,7 +46,7 @@ for(const failAt of [2,3]){f=fixture();let reads=0;f.ctx.readFile=async()=>++rea
 for(const step of ['writeFile','writeAtomic']){f=fixture();f.ctx[step]=async()=>{throw new Error('disk failure');};await f.edit({token:1,ids:['ir-one'],patch:{abilitySource:'visual'}});assert.equal(f.job.phase,'error');assert.equal(f.state.groupAbilitySources['ir-one'],'coding');}
 f=fixture();f.ctx.groupModelsBusy=true;await f.edit({token:1,ids:['ir-one'],patch:{abilitySource:'visual'}});assert.equal(f.writes,0);assert.equal(f.state.groupAbilitySources['ir-one'],'coding');
 const groups=[...base.groups,{id:'ir-compress',note:'IR 插件：上下文压缩模型（自动维护）'},{id:'ir-chat',note:'ir-chat-tools-managed'},{id:'ir-invalid'}];
-const dataCtx={ABILITY_SOURCES,isIRGroupId,providersJson:{groups},st:{groupAbilitySources:{'ir-one':'visual','ir-two':'__proto__',foreign:'coding','ir-hidden':'coding','ir-deleted':'coding','ir-invalid':1}},previewGroups:()=>[],data:{rows:[]},buildChatOnlyByGroup:()=>({}),stored:{},callLimits:{}};
+const dataCtx={orderNativeGroups,ABILITY_SOURCES,isIRGroupId,providersJson:{groups},st:{groupAbilitySources:{'ir-one':'visual','ir-two':'__proto__',foreign:'coding','ir-hidden':'coding','ir-deleted':'coding','ir-invalid':1}},previewGroups:()=>[],data:{rows:[]},buildChatOnlyByGroup:()=>({}),stored:{},callLimits:{}};
 vm.runInNewContext(host.slice(host.indexOf('  const visibleGroups ='),host.indexOf('  const toolView='))+';this.sources=groupAbilitySources;this.publicGroups=publicGroups',dataCtx);
 assert.deepEqual(plain(dataCtx.sources),{'group/ir-one':'visual','group/ir-two':'abilityIndex','group/ir-compress':'abilityIndex','group/ir-invalid':'abilityIndex'});
 assert.equal(dataCtx.publicGroups.find(g=>g.id==='foreign').abilitySource,'abilityIndex','foreign state source never leaks');assert.equal(dataCtx.publicGroups.find(g=>g.id==='ir-one').abilitySource,'visual');

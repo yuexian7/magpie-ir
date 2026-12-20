@@ -1,0 +1,11 @@
+import assert from "node:assert/strict";
+import {orderNativeGroups} from "./lib/group-order.mjs";
+import {readFileSync} from "node:fs";
+const groups=[{id:"ir-code"},{id:"ir-vision"},{id:"ir-design"},{id:"ir-compress"}];
+assert.deepEqual(orderNativeGroups(groups,["missing","ir-code","ir-design","ir-vision"]).map(g=>g.id),["ir-code","ir-design","ir-vision","ir-compress"]);
+assert.deepEqual(groups.map(g=>g.id),["ir-code","ir-vision","ir-design","ir-compress"]);
+assert.deepEqual(orderNativeGroups(groups,["ir-vision","ir-vision"]).map(g=>g.id),["ir-vision","ir-code","ir-design","ir-compress"]);
+assert.deepEqual(orderNativeGroups(groups,[]),groups);
+const host=readFileSync("host.js","utf8");
+assert.ok(host.includes("orderNativeGroups(providersJson.groups || [], providersJson.groupOrder || [])"));
+console.log("native group order: authoritative order, missing/duplicate IDs, stable remainder and no mutation PASS");

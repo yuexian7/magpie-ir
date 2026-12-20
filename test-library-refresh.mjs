@@ -15,6 +15,10 @@ try {
   assert.equal(added.data.previousCount,1);assert.equal(added.data.countDelta,1);assert.equal(added.data.dataDate,"2026-12-14");
   const same=await ensureModelLibrary({file,force:true,now:300,fetchImpl:response([model("a"),model("b")])});
   assert.equal(same.data.countDelta,0);assert.equal((await readModelLibraryMeta(file)).fetchedAt,300);
+  const sourceMeta=await readModelLibraryMeta(file);
+  assert.equal(sourceMeta.dataDate,"2026-12-14");assert.equal(sourceMeta.updatedAt,"2026-12-15");
+  assert.equal(sourceMeta.format,"deepsuck-models-main-info-index-v1");
+  assert.equal(sourceMeta.sourceUrl,"https://deepsuck.icu/api/llm-ranking/models?date=all&info=1&index=1");
   const removed=await ensureModelLibrary({file,force:true,now:400,fetchImpl:response([model("a")])});assert.equal(removed.data.countDelta,-1);
   const failure=await ensureModelLibrary({file,force:true,now:500,fetchImpl:async()=>{throw new Error("offline");}});
   assert.equal(failure.data.fetchedAt,400);assert.equal(failure.data.countDelta,-1);assert.equal(failure.downloaded,false);
@@ -46,6 +50,7 @@ vm.runInNewContext(feedback,feedbackCtx);feedbackCtx.applyRealModelFeedback();as
 feedbackCtx.chooseRealModel(r,m,null);assert.equal(Object.keys(state.actualModels).length,0);assert.equal(m.realModel.id,"new");assert.equal(m.intelligence,90);assert.equal(m.context,50000);
 assert.ok(app.includes("await pullData();"));assert.ok(app.includes('if(state.tab==="settings")renderSettings();'));
 assert.ok(app.includes("数据截止"));assert.ok(host.includes("s.libraryMeta = modelLibraryMeta"));
+assert.ok(app.includes('lt = "l" + (l?.token || l?.fetchedAt || 0) + ":" + l?.phase'),"每次手动任务单独显示失败或成功，不能被旧相同phase吞掉");
 const manageSource=host.slice(host.indexOf("async function manageModelLibrary("),host.indexOf("let groupBusy",host.indexOf("async function manageModelLibrary(")));
 const managed={lastLibraryToken:5},meta={mtimeMs:7,size:20,fetchedAt:Date.now()},patches=[];
 const manageCtx={libraryBusy:false,num:Number,loadState:async()=>managed,readJSONFile:async()=>({token:5,phase:"ready",fetchedAt:meta.fetchedAt,count:2}),readModelLibraryMeta:async()=>meta,
@@ -59,9 +64,16 @@ await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>null);as
 await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>{managed.libraryMeta=meta;return {};});assert.equal(managed.lastLibraryApplied,5);
 assert.equal(patches.at(-1).count,2);
 let runs=0;await manageCtx.manageModelLibrary({irLibraryRefreshAt:5},true,async()=>{runs++;return {};});assert.equal(runs,0);
+// A living worker lock beats stale byte progress; do not cancel it at 90 seconds.
+{
+  const active={token:5,phase:"downloading",updatedAt:Date.now()-200000},livePatches=[];
+  const liveCtx={...manageCtx,readJSONFile:async()=>active,readLibraryLock:async()=>({token:5,pid:123,beatAt:Date.now()}),libraryLockActive:()=>true,updateJob:async(_k,p)=>livePatches.push(p),writeLibraryCancelMarker:async()=>{throw Error("must not kill living worker");}};
+  vm.runInNewContext(manageSource,liveCtx);await liveCtx.manageModelLibrary({irLibraryRefreshAt:6},true,async()=>null);
+  assert.equal(livePatches.at(-1).phase,"downloading");
+}
 // Expired worker state must become terminal in the authoritative file so a new token can retry.
 for(const phase of ["downloading","parsing"]){
-  let authoritative={token:5,phase,updatedAt:Date.now()-100000},spawned=0;
+  let authoritative={token:5,phase,updatedAt:Date.now()-200000},spawned=0;
   const retryState={lastLibraryToken:5},retryPatches=[],writes=[];
   const retryCtx={...manageCtx,loadState:async()=>retryState,readJSONFile:async()=>authoritative,
     writeLibraryJob:async(job)=>{writes.push(job);authoritative=job;},writeLibraryJobIfAllowed:async(job)=>{writes.push(job);authoritative=job;return true;},syncLibraryProgress:async()=>{},
