@@ -2238,7 +2238,7 @@
           for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"]){
             state.data[key]={...(state.data[key]||{})};for(const id of deleted)delete state.data[key][id];
           }
-          for(const id of deleted){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
+          for(const id of deleted){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);}
         };
         removeDeleted();
         if(created && isManagedGroup(created)){
@@ -2248,7 +2248,7 @@
         }
         toast(deleted.length?"已删除 "+deleted.length+" 个路由组":created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
         if (state.tab === "groups") renderGroups();
-        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);}
+        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);}
         await pullData();
         applyRename();
         removeDeleted();
@@ -3229,6 +3229,7 @@
   const GROUP_NUMBER_KEYS = new Set(["context","firstToken","patience","compact"]);
   const GROUP_BOOL_KEYS = new Set(["unlists","hidden","sink","noSink","classifyImage","disabled"]);
   const groupFilterDrafts=new Map();
+  const groupMemberRefsDrafts=new Map();
   const isIRGroupId=id=>typeof id==="string"&&id.startsWith("ir-");
   // 压缩组由「压缩模型设置」维护，不在路由组页出现，避免两条写入口互相覆盖。
   const COMPRESS_NOTE="IR 插件：上下文压缩模型（自动维护）";
@@ -3283,20 +3284,21 @@
     const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)&&(filters.filter!==true||ageAllowed.has(x.m.realModel?.id||x.m.libraryId))).map(x=>x.ref));
     const owned=new Set((state.data?.groupModelOwnership?.[id]||[]).map(groupCanonicalRef)),off=new Set((g.off||[]).map(groupCanonicalRef));
     const resolved=groupResolvedView(g),external=[...new Set(resolved.models.map(x=>groupCanonicalRef(x.placed)).concat((resolved.staleMembers||[]).map(x=>groupCanonicalRef(typeof x==="string"?x:x.placed||x.ref||x.id))).filter(ref=>ref&&!owned.has(ref)&&!off.has(ref)))];
-    const chips=external.map(ref=>({ref,source:"external"})).concat([...picked].filter(ref=>!external.includes(ref)&&!off.has(ref)).map(ref=>({ref,source:"picked"})));
+    let chips=external.map(ref=>({ref,source:"external"})).concat([...picked].filter(ref=>!external.includes(ref)&&!off.has(ref)).map(ref=>({ref,source:"picked"})));
+    const memberDraft=groupMemberRefsDrafts.get(id);if(memberDraft){const keep=new Set(memberDraft);chips=chips.filter(c=>keep.has(c.ref));}
     const stale=[...resolved.staleMembers,...resolved.models.filter(x=>!byRef.get(groupCanonicalRef(x.placed))?.m?.realModel?.id&&!byRef.get(groupCanonicalRef(x.placed))?.m?.libraryId)];
     return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,stale};
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=groupBaseSelection(g);
-    return JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
+    return groupMemberRefsDrafts.has(id)||JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
   }
   function renderExistingGroups(box) {
     for(const details of box.querySelectorAll?.("details[data-group-settings]")||[]){const id=details.dataset.groupSettings;if(details.open)groupSettingsOpen.add(id);else groupSettingsOpen.delete(id);}
     const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
       const chips=v.chips.map(c=>'<span class="group-chip'+(c.source==="external"?" external":"")+'" title="'+(c.source==="external"?"Magpie 添加的模型；不会因插件选择不匹配而删除":"在添加模型中取消勾选真实模型")+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.source==="external"?'<button type="button" data-group-external-remove="'+esc(c.ref)+'" data-group-id="'+esc(v.id)+'" aria-label="删除模型 '+esc(c.ref)+'">✕</button>':"")+'</span>').join("");
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到；保存不会自动删除 Magpie 添加的成员":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button><button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'"><div class="card-head"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到；保存不会自动删除 Magpie 添加的成员":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+((v.chips.some(c=>c.source==="external")||groupMemberRefsDrafts.has(v.id))?'<button type="button" class="btn danger-text" data-group-clear-models="'+esc(v.id)+'">删除所有模型</button>':"")+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div><div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">还没有可见的 ir- 路由组</div>';
   }
   function groupModelReleasedAt(model) {
@@ -3360,7 +3362,7 @@
     const providerKeyOf=m=>m.providerId||m.providerName||"unknown";
     const providerModelsOf=provider=>allEntries.filter(m=>providerKeyOf(m)===provider);
     const visibleEntries=()=>groupPickerModels(allEntries,input.value.trim(),Date.now(),{filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});
-    const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);updateGroupSave(id);};
+    const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);if(typeof groupMemberRefsDrafts!=="undefined"&&groupMemberRefsDrafts.has(id)){const rows=state.data?.rows||[],owned=new Set(state.data?.groupModelOwnership?.[id]||[]),retained=groupMemberRefsDrafts.get(id).filter(ref=>!owned.has(ref)||rows.some(r=>(r.models||[]).some(m=>r.providerId+"/"+m.id===ref&&picked.has(m.realModel?.id||m.libraryId)))),refs=rows.flatMap(r=>(r.models||[]).filter(m=>picked.has(m.realModel?.id||m.libraryId)&&!m.off&&!m.disabled).map(m=>r.providerId+"/"+m.id));groupMemberRefsDrafts.set(id,[...new Set(retained.concat(refs))]);}updateGroupSave(id);};
     const rememberFilters=()=>{groupFilterDrafts.set(id,{...savedFilters,filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});updateGroupSave(id);};
     const syncSelectAll=()=>{const visible=visibleEntries(),count=visible.filter(m=>picked.has(m.id)).length;allCheck.disabled=visible.length===0;allCheck.checked=visible.length>0&&count===visible.length;allCheck.indeterminate=count>0&&count<visible.length;};
     const draw=(keepViewport=false)=>{const scrollTop=list.scrollTop||0,menuTop=menu.style?.top,menuLeft=menu.style?.left;list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
@@ -3387,7 +3389,7 @@
   }
   async function saveGroupPatch(id,patch,selections,filters,providers,nextId) {
     if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return false;}
-    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(nextId?{renameTo:nextId}:{}),...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(nextId?{renameTo:nextId}:{}),...(groupMemberRefsDrafts.has(id)?{modelRefs:{[id]:groupMemberRefsDrafts.get(id)}}:{}),...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
     if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("保存失败，请重试","bad");return false;}pollJobs();return true;
   }
   $("#groupPlans").addEventListener("input",e=>{
@@ -3399,7 +3401,7 @@
     const ctl=e.target.closest("[data-group-filter]");if(!ctl)return;const id=ctl.dataset.groupId;groupFilterDrafts.set(id,{...(groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{}),[ctl.dataset.groupFilter]:ctl.checked});renderGroups();
   });
   $("#groupPlans").addEventListener("click",async e=>{
-    const external=e.target.closest("[data-group-external-remove]");if(external){const id=external.dataset.groupId,ref=external.dataset.groupExternalRemove;if(pendingJobs.has("groupsEdit"))return;const ok=await confirmAction({title:"删除模型",body:"从此路由组删除 Magpie 添加的模型「"+ref+"」？模式匹配的成员将设为本组停用，避免下次匹配恢复。不会删除供应商模型。",confirmLabel:"删除模型",focus:"cancel"});if(!ok)return;const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch:{},removeExternal:ref}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("删除保存失败，请重试","bad");return;}pollJobs();return;}
+    const external=e.target.closest("[data-group-external-remove]"),clearModels=e.target.closest("[data-group-clear-models]");if(external||clearModels){const id=external?.dataset.groupId||clearModels.dataset.groupClearModels,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g||pendingJobs.has("groupsEdit"))return;const refs=groupDraftView(g).refs;groupMemberRefsDrafts.set(id,clearModels?[]:refs.filter(ref=>ref!==external.dataset.groupExternalRemove));if(clearModels){groupModelDrafts.set(id,[]);const subs=groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{};groupProviderDrafts.set(id,Object.fromEntries(Object.entries(subs).map(([key,value])=>[key,{...value,enabled:false}])));}renderGroups();return;}
     const first=e.target.closest("[data-group-first]");if(first){const id=first.dataset.groupId,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const value=first.dataset.groupFirst,old=Number(groupSettingValue(g,"firstToken"));groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),firstToken:value==="custom"?(old>0&&![30,60,120].includes(old)?old:300):Number(value)});renderGroups();return;}
     const context=e.target.closest("[data-group-context]");if(context){const id=context.dataset.groupId,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g)return;const mode=context.dataset.groupContext,old=Number(groupSettingValue(g,"context"));groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),context:mode==="largest"?0:mode==="smallest"?-1:old>0?old:200000});renderGroups();return;}
     const remove=e.target.closest("[data-group-delete]");if(remove){await deleteRouteGroups([remove.dataset.groupDelete]);return;}

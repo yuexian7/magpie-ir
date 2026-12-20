@@ -28,7 +28,7 @@ pendingJobs.clear();const failure=handler();release(false);await failure;assert.
 // Exact production job result block: immediate saved-group display even if data refresh has not finished.
 const block=app.slice(app.indexOf("      const ge = state.jobs?.groupsEdit, get ="),app.indexOf("      // 指纹测试：跑的时候"));
 const result={id:"ir-new3",members:[],placed:[]};
-Object.assign(ui,{isIRGroupId,isManagedGroup:g=>isIRGroupId(g.id),seenNotice:()=>false,groupSettingDrafts:new Map(),groupModelDrafts:new Map(),groupProviderDrafts:new Map(),groupFilterDrafts:new Map(),pullData:async()=>{assert.equal(ui.state.data.currentGroups.at(-1).id,"ir-new3");ui.state.data.currentGroups=[];},state:{...ui.state,tab:"groups",data:{currentGroups:[original.groups[0]]},jobs:{groupsEdit:{phase:"done",token:3,createdGroup:result,count:1}}}});
+Object.assign(ui,{isIRGroupId,isManagedGroup:g=>isIRGroupId(g.id),seenNotice:()=>false,groupSettingDrafts:new Map(),groupModelDrafts:new Map(),groupProviderDrafts:new Map(),groupFilterDrafts:new Map(),groupMemberRefsDrafts:new Map(),pullData:async()=>{assert.equal(ui.state.data.currentGroups.at(-1).id,"ir-new3");ui.state.data.currentGroups=[];},state:{...ui.state,tab:"groups",data:{currentGroups:[original.groups[0]]},jobs:{groupsEdit:{phase:"done",token:3,createdGroup:result,count:1}}}});
 await vm.runInNewContext("(async()=>{"+block+"})()",ui);assert.match(notices.at(-1)[0],/已新建.*ir-new3/);assert.equal(ui.state.data.currentGroups.at(-1).id,"ir-new3","older data hash cannot erase confirmed creation");
 ui.state.jobs.groupsEdit={phase:"timeout",token:4,error:"后台没有回应"};await vm.runInNewContext("(async()=>{"+block+"})()",ui);assert.equal(notices.at(-1)[0],"后台没有回应");
 assert.ok(app.includes('["saving","running"].includes(ge?.phase)'));

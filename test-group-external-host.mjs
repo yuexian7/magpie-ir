@@ -13,4 +13,7 @@ vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),ho
 await ctx.save({configDir:"fixture",irGroupEdit:{token:1,ids:["ir-g"],patch:{},removeExternal:"p/b"}},async()=>{});assert.equal(job.phase,"done",job.error);
 const changed=JSON.parse(text).groups[0];assert.deepEqual(changed.off,["p/b"]);for(const k of ["members","match","accounts","redact","rules"])assert.deepEqual(changed[k],cfg.groups[0][k]);
 state.groupModelOwnership={"ir-g":["p/a"]};await ctx.save({configDir:"fixture",irGroupEdit:{token:2,ids:["ir-g"],patch:{},removeExternal:"p/a"}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/取消勾选/);
+await ctx.save({configDir:"fixture",irGroupEdit:{token:3,ids:["ir-g"],patch:{},modelRefs:{"ir-g":["p/a"]}}},async()=>{});assert.equal(job.phase,"done",job.error);
+const saved=JSON.parse(text).groups[0];assert.deepEqual(saved.members,["p/a"]);assert.deepEqual(saved.placed,["p/a"]);assert.deepEqual(saved.match,[]);for(const key of ["accounts","redact","rules"])assert.deepEqual(saved[key],cfg.groups[0][key]);
+await ctx.save({configDir:"fixture",irGroupEdit:{token:4,ids:["ir-g"],patch:{},modelRefs:{"ir-g":[]}}},async()=>{});assert.equal(job.phase,"done",job.error);assert.deepEqual(JSON.parse(text).groups[0].members,[]);
 console.log("external host: explicit matched deletion, ownership protection and opaque native settings PASS");

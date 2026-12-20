@@ -21,7 +21,7 @@ const ui={state:{options:{},data:{currentGroups:original.groups},jobs:{}},pendin
 vm.runInNewContext(app.slice(app.indexOf("  async function deleteRouteGroups("),app.indexOf("  function savePlanDraft("))+";this.remove=deleteRouteGroups",ui);
 await ui.remove(["ir-new2"]);assert.equal(flushes,0,"cancel has no save");
 confirm=true;await ui.remove(["foreign"]);assert.equal(flushes,0);await ui.remove(["ir-new2"]);assert.equal(flushes,1);assert.equal(ui.state.options.irGroupEdit.delete,true);await ui.remove(["ir-new2"]);assert.equal(flushes,1,"duplicate is blocked");
-pendingJobs.clear();Object.assign(ui,{seenNotice:()=>false,groupSettingDrafts:new Map([["ir-new2",{}]]),groupModelDrafts:new Map(),groupProviderDrafts:new Map(),groupFilterDrafts:new Map(),pullData:async()=>{assert.equal(ui.state.data.currentGroups.some(g=>g.id==="ir-new2"),false);ui.state.data.currentGroups=structuredClone(original.groups);}});
+pendingJobs.clear();Object.assign(ui,{seenNotice:()=>false,groupSettingDrafts:new Map([["ir-new2",{}]]),groupModelDrafts:new Map(),groupProviderDrafts:new Map(),groupFilterDrafts:new Map(),groupMemberRefsDrafts:new Map(),pullData:async()=>{assert.equal(ui.state.data.currentGroups.some(g=>g.id==="ir-new2"),false);ui.state.data.currentGroups=structuredClone(original.groups);}});
 ui.state.tab="groups";ui.state.jobs.groupsEdit={phase:"done",token:3,deletedIds:["ir-new2"]};
 const block=app.slice(app.indexOf("      const ge = state.jobs?.groupsEdit, get ="),app.indexOf("      // 指纹测试：跑的时候"));await vm.runInNewContext("(async()=>{"+block+"})()",ui);
 assert.equal(ui.state.data.currentGroups.some(g=>g.id==="ir-new2"),false,"old hash cannot revive deleted group");assert.equal(ui.groupSettingDrafts.has("ir-new2"),false);assert.match(notices.at(-1)[0],/已删除/);
@@ -36,7 +36,7 @@ assert.throws(()=>deleteIRGroups(dependent,["ir-new2","foreign"]),/ir-/);
 text=JSON.stringify(original);let reads=0;ctx.readFile=async()=>++reads===1?text:text+" ";
 await ctx.manage({configDir:"fixture",irGroupEdit:{token:4,delete:true,ids:["ir-new2"],patch:{}}},async()=>{});assert.equal(job.phase,"error");assert.match(job.error,/变化/);assert.equal(writes,1);
 // Execute the real card renderer: only visible managed groups get delete controls.
-const box={innerHTML:""};Object.assign(ui,{groupSettingsOpen:new Set(),esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],stale:[],refs:[],filters:{},byRef:new Map()})});
+const box={innerHTML:""};Object.assign(ui,{groupSettingsOpen:new Set(),groupMemberRefsDrafts:new Map(),esc:String,groupSettingValue:(g,k)=>g[k],groupChanged:()=>false,groupSchema:()=>[],groupSettingField:()=>"",groupDraftView:g=>({id:g.id,chips:[],stale:[],refs:[],filters:{},byRef:new Map()})});
 vm.runInNewContext(app.slice(app.indexOf("  function renderExistingGroups("),app.indexOf("  function groupModelReleasedAt("))+";this.render=renderExistingGroups",ui);ui.render(box);
 assert.ok(box.innerHTML.includes('data-group-delete="ir-new2"'));assert.ok(!box.innerHTML.includes('data-group-delete="foreign"'));
 assert.ok(app.includes("data-batch-delete"));

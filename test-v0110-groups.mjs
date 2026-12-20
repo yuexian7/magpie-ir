@@ -83,7 +83,7 @@ const baseBlock = app.slice(app.indexOf("  function groupBaseSelection("), app.i
 assert.equal(block.includes("groupKeptRefs"), false, "不再维护单独原生成员保留/删除路径");
 const groupModelDrafts = new Map(), groupFilterDrafts = new Map();
 const pageState = { data: { rows, currentGroups: [], previewGroups: resolved, groupModelSelections: {}, groupModelFilters: {} }, schemes: [] };
-const ctx = { state: pageState, groupModelDrafts, groupFilterDrafts, console };
+const ctx = { state: pageState, groupModelDrafts, groupFilterDrafts, groupMemberRefsDrafts: new Map(), console };
 const labelBlock = app.slice(app.indexOf("  function providerModelLabel("), app.indexOf("  async function loadFingerprints("));
 vm.runInNewContext(labelBlock + baseBlock + block + ";this.draft=groupDraftView;this.canonical=groupCanonicalRef;", ctx);
 const draft = (g) => ctx.draft(g);

@@ -40,6 +40,7 @@ import { acceptLibraryJob, acquireLibraryLock, isLibraryTerminal, libraryLockAct
 import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { orderNativeGroups } from "./lib/group-order.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
+import { readNativeModelImages } from "./lib/native-image-catalog.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
@@ -81,7 +82,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.1";
+const VERSION = "0.18.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -998,7 +999,8 @@ async function refresh(options, reason, readOpts = {}) {
   }
   enrichClassificationRows(data.rows, stored, modelLibrary, abilityScores);
   // 组过滤只使用续航调用限制和 Magpie 原始模型能力摘要。
-  enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders, modelImages: settings.modelImages || {} });
+  const nativeModelImages=await readNativeModelImages(data.rows,{providersJson,pluginProviders,modelImages:settings.modelImages||{}});
+  enrichGroupFilterRows(data.rows, { callLimits, providersJson, pluginProviders, modelImages: settings.modelImages || {}, nativeModelImages });
   const visibleGroups = orderNativeGroups(providersJson.groups || [], providersJson.groupOrder || []).filter(g=>g.note!=="ir-chat-tools-managed");
   // Ability selection belongs to plugin state, never to a native Magpie group or scheme.
   const groupAbilitySources = Object.fromEntries(visibleGroups.filter(g => isIRGroupId(g.id) && g.hidden !== true).map(g => {
@@ -1709,6 +1711,20 @@ async function manageGroupEdit(options, run) {
       const entries=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
       const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries,Date.now(),Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
       before.groups=result.config.groups;savedOwnership=result.ownership;
+    }
+    if(req.modelRefs!=null){
+      if(req.create||req.delete||requestedIds.length!==1||Object.keys(req.modelRefs||{}).some(key=>key!==requestedIds[0])||!req.modelRefs||typeof req.modelRefs!=="object"||!Array.isArray(req.modelRefs[requestedIds[0]]))throw new Error("模型列表草稿格式无效");
+      const id=requestedIds[0],g=before.groups.find(g=>g.id===id);
+      if(g.note===COMPRESS_MARK)throw new Error("压缩组请在压缩模型设置中管理");
+      const script=await readFile(DATA_JS,"utf8"),data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
+      const original=JSON.parse(beforeText),old=original.groups.find(g=>g.id===id),resolved=typeof previewGroups==="function"?previewGroups(original.groups||[],data.rows||[],{nativeMembers:true}).find(g=>g.id===id):null;
+      const permitted=new Set(normalizeModelRefs([...(old.members||[]),...(resolved?.models||[]).map(m=>m.placed),...(g.members||[])],data.rows||[]));
+      const refs=[...new Set(normalizeModelRefs(req.modelRefs[id].map(String),data.rows||[]))];
+      if(refs.some(ref=>!permitted.has(ref)||ref.startsWith("group/")))throw new Error("模型列表包含未核实的引用，请刷新后重试");
+      g.members=refs;g.placed=refs.slice();g.match=[];
+      savedOwnership={...(savedOwnership||st.groupModelOwnership||{}),[id]:(savedOwnership?.[id]||st.groupModelOwnership?.[id]||[]).filter(ref=>refs.includes(ref))};
+      const selectedIds=new Set((data.rows||[]).flatMap(r=>(r.models||[]).filter(m=>refs.includes(r.providerId+"/"+m.id)).map(m=>m.realModel?.id||m.libraryId).filter(Boolean)));
+      savedSelections={...(savedSelections||st.groupModelSelections||{}),[id]:(savedSelections?.[id]||st.groupModelSelections?.[id]||[]).filter(model=>selectedIds.has(model))};
     }
     if(renameTo){
       before=renameIRGroup(before,renameFrom,renameTo);
