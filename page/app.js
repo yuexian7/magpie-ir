@@ -352,6 +352,7 @@
     if (!menu.el) return;
     menu.el.hidden = true;
     menu.el.classList.remove("group-model-picker", "real-model-picker");
+    menu.el.style.maxHeight="";menu.el.style.bottom="auto";
     if (menu.owner) menu.owner.classList.remove("on");
     menu.el = null;
     menu.owner = null;
@@ -413,6 +414,17 @@
     if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 4);
     el.style.left = left + "px";
     el.style.top = top + "px";
+  }
+  function positionPersistentMenu(anchor,el) {
+    const r=anchor.getBoundingClientRect(),cap=Math.min(600,innerHeight*0.7);
+    const below=Math.max(0,innerHeight-r.bottom-4),above=Math.max(0,r.top-4);
+    const openAbove=Math.min(cap,above)>Math.min(cap,below),room=Math.max(120,Math.min(cap,openAbove?above:below));
+    el.style.maxHeight=room+"px";
+    el.style.top=openAbove?"auto":(r.bottom+4)+"px";
+    el.style.bottom=openAbove?(innerHeight-r.top+4)+"px":"auto";
+    let left=r.left;const w=el.offsetWidth;
+    if(left+w>innerWidth-8)left=Math.max(8,innerWidth-w-8);
+    el.style.left=left+"px";
   }
   addEventListener("click", (e) => { if (menu.el && !menu.el.contains(e.target)) closeMenu(); }, true);
   addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
@@ -3475,7 +3487,8 @@
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);if(typeof groupMemberRefsDrafts!=="undefined"&&groupMemberRefsDrafts.has(id)){const rows=state.data?.rows||[],owned=new Set(state.data?.groupModelOwnership?.[id]||[]),retained=groupMemberRefsDrafts.get(id).filter(ref=>!owned.has(ref)||rows.some(r=>(r.models||[]).some(m=>r.providerId+"/"+m.id===ref&&picked.has(m.realModel?.id||m.libraryId)))),refs=rows.flatMap(r=>(r.models||[]).filter(m=>picked.has(m.realModel?.id||m.libraryId)&&!m.off&&!m.disabled).map(m=>r.providerId+"/"+m.id));groupMemberRefsDrafts.set(id,[...new Set(retained.concat(refs))]);}updateGroupSave(id);};
     const rememberFilters=()=>{groupFilterDrafts.set(id,{...savedFilters,filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});updateGroupSave(id);};
     const syncSelectAll=()=>{const visible=visibleEntries(),count=visible.filter(m=>picked.has(m.id)).length;allCheck.disabled=visible.length===0;allCheck.checked=visible.length>0&&count===visible.length;allCheck.indeterminate=count>0&&count<visible.length;};
-    const draw=(keepViewport=false)=>{const scrollTop=list.scrollTop||0,menuTop=menu.style?.top,menuLeft=menu.style?.left;list.replaceChildren();const q=input.value.trim().toLowerCase();let entries=visibleEntries();
+    let positioned=false;
+    const draw=()=>{const scrollTop=list.scrollTop||0;const staging=document.createElement("div");const q=input.value.trim().toLowerCase();let entries=visibleEntries();
       // 渲染、计数与批量选择共用过滤结果；隐藏选择保留但不参与当前操作。
       for(const g of groupProviderBuckets(entries)){
         const section=document.createElement("section"),heading=document.createElement("div"),check=document.createElement("input"),toggle=document.createElement("button"),autoLabel=document.createElement("label"),auto=document.createElement("input");
@@ -3483,7 +3496,7 @@
         const providerModels=g.models,count=providerModels.filter(m=>picked.has(m.id)).length;
         check.type="checkbox";check.checked=count===providerModels.length&&count>0;check.indeterminate=count>0&&count<providerModels.length;check.setAttribute("aria-label","全选或取消 "+g.name+" 的所有模型");
         check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModelsOf(g.id));remember();draw();});
-        toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw(true);});
+        toggle.type="button";toggle.addEventListener("mousedown",e=>e.preventDefault());toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw();});
         auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModelsOf(g.id));remember();draw();});
         autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
         if(expanded.has(g.id)||q)for(const series of g.series){
@@ -3492,14 +3505,17 @@
           const seriesModels=series.models,seriesCount=seriesModels.filter(m=>picked.has(m.id)).length,seriesStateKey=g.id+"\u0000"+series.id,seriesOpen=!!q||!collapsedSeries.has(seriesStateKey),subKey=g.id+"|"+series.id;
           seriesCheck.type="checkbox";seriesCheck.checked=seriesCount===seriesModels.length&&seriesCount>0;seriesCheck.indeterminate=seriesCount>0&&seriesCount<seriesModels.length;seriesCheck.setAttribute("aria-label","全选或取消 "+series.label+" 的所有模型");
           seriesCheck.addEventListener("change",()=>{const next=groupSelectProvider(picked,seriesModels,seriesCheck.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesCheck.checked,seriesModelsOf(g.id,series.id));remember();draw();});
-          seriesToggle.type="button";seriesToggle.className="group-series-toggle";seriesToggle.textContent=(seriesOpen?"▾ ":"▸ ")+series.label+" · "+seriesCount+"/"+seriesModels.length;seriesToggle.setAttribute("aria-expanded",String(seriesOpen));seriesToggle.addEventListener("click",()=>{if(collapsedSeries.has(seriesStateKey))collapsedSeries.delete(seriesStateKey);else collapsedSeries.add(seriesStateKey);draw(true);});
+          seriesToggle.type="button";seriesToggle.addEventListener("mousedown",e=>e.preventDefault());seriesToggle.className="group-series-toggle";seriesToggle.textContent=(seriesOpen?"▾ ":"▸ ")+series.label+" · "+seriesCount+"/"+seriesModels.length;seriesToggle.setAttribute("aria-expanded",String(seriesOpen));seriesToggle.addEventListener("click",()=>{if(collapsedSeries.has(seriesStateKey))collapsedSeries.delete(seriesStateKey);else collapsedSeries.add(seriesStateKey);draw();});
           seriesAuto.type="checkbox";seriesAuto.checked=subscriptions[subKey]?.enabled===true;seriesAuto.addEventListener("change",()=>{subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesAuto.checked,seriesModelsOf(g.id,series.id));remember();draw();});
           seriesAutoLabel.className="group-provider-auto group-series-auto";seriesAutoLabel.title="保存后，下次刷新自动添加该系列新增的真实模型；仍遵循路由组过滤规则";seriesAutoLabel.append(seriesAuto,document.createTextNode("自动添加新发布模型"));seriesHeading.append(seriesCheck,seriesToggle,seriesAutoLabel);seriesSection.append(seriesHeading);section.append(seriesSection);
           if(seriesOpen)for(const m of series.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);seriesSection.append(row);}
         }
-        list.append(section);
-      }if(!list.children.length)list.textContent=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";syncSelectAll();positionMenu(anchor,menu);
-      if(keepViewport){list.scrollTop=scrollTop;if(menu.style&&menuTop!=null){menu.style.top=menuTop;menu.style.left=menuLeft;}}
+        staging.append(section);
+      }const empty=!staging.children.length,emptyText=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";
+      if(empty)staging.textContent=emptyText;
+      // 一次性换上完整列表并保留同一像素视角；不重算菜单锚点、不聚焦新节点。
+      list.replaceChildren(...staging.children);if(empty)list.textContent=emptyText;list.scrollTop=scrollTop;syncSelectAll();
+      if(!positioned){positionPersistentMenu(anchor,menu);positioned=true;}
     };
     filterCheck.addEventListener("change",()=>{if(filterCheck.checked)monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
     monthsInput.addEventListener("input",()=>{rememberFilters();draw();});
