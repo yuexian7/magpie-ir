@@ -11,7 +11,7 @@ vm.runInNewContext(block("  const accountOptionKey =","  // num：")+block("  fu
 vm.runInNewContext("this.callLimitOf=callLimitOf;this.scopeOf=scopeOf;this.accountOptionKey=accountOptionKey;",ctx);
 const summary=map=>ctx.accountOptionSummary(row,map);
 assert.equal(summary("typeOverrides").value,"plan");assert.equal(summary("typeOverrides").manual,false);
-row.models[1].typeAuto="paid";assert.equal(summary("typeOverrides").label,"自定义");assert.equal(summary("typeOverrides").manual,false,"默认自动不同也是主题色");
+row.models[1].typeAuto="paid";assert.equal(summary("typeOverrides").label,"自定义");assert.equal(summary("typeOverrides").manual,false,"默认自动不同也是主题色");assert.ok(!ctx.accountOptionChip(row,"typeOverrides").includes(" manual"),"自动不同的自定义蓝实线");
 state.typeOverrides["p|a|x"]={type:"plan"};assert.equal(summary("typeOverrides").manual,false,"手动同自动值仍蓝色实线");
 assert.equal(ctx.modelOptionStatus(row,row.models[0],"typeOverrides").direct,true);
 ctx.setAccountOption(row,"typeOverrides","free");assert.equal(saves,1);assert.equal(state.typeOverrides["p|a|@account"].type,"free");assert.equal(state.typeOverrides["p|a|x"],undefined);assert.equal(summary("typeOverrides").value,"free");assert.equal(summary("typeOverrides").manual,true);
@@ -39,7 +39,7 @@ assert.equal(summary("typeOverrides").value,"free");assert.equal(summary("typeOv
 assert.ok(ctx.accountOptionChip(row,"typeOverrides").includes(" manual inherited"));
 assert.equal(state.typeOverrides["p|a|@account"],undefined,"聚合绝不持久化账号默认");
 row.models.push({id:"new-after-all-manual",typeAuto:"paid"});
-assert.equal(summary("typeOverrides").value,"custom");assert.equal(summary("typeOverrides").manual,true);assert.equal(summary("typeOverrides").inherited,false,"混合自定义实线");
+assert.equal(summary("typeOverrides").value,"custom");assert.equal(summary("typeOverrides").manual,true);assert.equal(summary("typeOverrides").inherited,true,"混合自定义只读金虚线");
 assert.equal(ctx.modelOptionStatus(row,row.models.at(-1),"typeOverrides").value,"paid","新模型不继承聚合值");
 state.typeOverrides={"p|a|@account":{type:"paid"}};row.models.forEach(m=>m.typeAuto="paid");
 assert.equal(summary("typeOverrides").manual,false,"账号同自动值蓝实线");assert.equal(summary("typeOverrides").direct,true);
@@ -62,7 +62,16 @@ assert.equal(ctx.accountOptionKey({...row,models:[]}),ctx.accountOptionKey(repla
 state.scopes={"p|a|x":{scope:"timed",windows:["one"]},"p|a|y":{scope:"timed",windows:["two"]}};
 const windowsRow={...row,models:row.models.slice(0,2),timedChoices:[{id:"one"},{id:"two"}]};
 assert.equal(ctx.accountOptionSummary(windowsRow,"scopes").value,"custom","同额度类型不同窗口仍是自定义");
-assert.equal(ctx.accountOptionSummary(windowsRow,"scopes").inherited,false);
+assert.equal(ctx.accountOptionSummary(windowsRow,"scopes").inherited,true,"同类型不同窗口的自定义也只读金虚线");
+assert.ok(ctx.accountOptionChip(windowsRow,"scopes").includes(" manual inherited"));
+// 自定义没有账号菜单选项，只能来自下面模型聚合，永远只读（金虚线）。
+state.typeOverrides={"p|a|x":{type:"free"},"p|a|y":{type:"plan"},"p|a|@account":{type:"paid"}};
+assert.equal(summary("typeOverrides").value,"custom");
+assert.equal(summary("typeOverrides").inherited,true,"自定义聚合必为金虚线");
+assert.ok(ctx.accountOptionChip(row,"typeOverrides").includes(" manual inherited"),"自定义聚合不出现黄实线");
+state.typeOverrides={"p|a|@account":{type:"free"}};row.models.forEach(m=>m.typeAuto="plan");
+assert.equal(summary("typeOverrides").manual,true);
+assert.equal(summary("typeOverrides").inherited,false,"账号亲自设置的非自定义仍黄实线");
 windowsRow.models[0].scopeAuto="timed";windowsRow.models[0].scopeWindowsAuto=["one"];
 assert.equal(ctx.modelOptionStatus(windowsRow,windowsRow.models[0],"scopes").manual,false,"同自动窗口选择仍蓝实线");
 console.log("PASS account aggregate labels/manual colors, inherited future models, explicit exceptions, persisted maps, reset isolation and all three controls");

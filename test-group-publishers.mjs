@@ -54,7 +54,7 @@ assert.ok(rec.config.groups[0].members.includes("acc-a/orig-img"),"图片模型�
 assert.ok(rec.config.groups[1].members.includes("acc-a/orig-img"));
 assert.ok(!rec.config.groups[1].members.includes("acc-a/orig-old"),"仅图片组不加纯文本模型");
 assert.equal(rec.config.groups[0].members.includes("acc-a/orig-gone"),false,"取消勾选的原有自动模型被移除");
-assert.equal(rec.config.groups[0].members.includes("keep/native"),true,"IR 撤选不清理外部原生成员");
+assert.equal(rec.config.groups[0].members.includes("keep/native"),false,"IR 刷新清理目录已不存在的外部原生成员");
 assert.deepEqual(rec.ownership["ir-g1"],["acc-a/orig-old","acc-a/orig-new","acc-a/orig-img"],"记录统一选择的实际成员");
 assert.deepEqual(rec.config.groups[2],native,"非 IR 组完整保留");
 const rerun=reconcileSelectedModels(rec.config,reconciledSelections,rows,rec.ownership,{"ir-g1":{noChat:true},"ir-g2":{imageOnly:true}});
@@ -198,24 +198,40 @@ assert.equal(menu.children[0].children[1].children[2].value,"6","旧组用户主
 assert.equal(filterDrafts.get("ir-legacy").months,6);
 // Execute host sync with in-memory files to verify persisted state/config and no-op refresh.
 let stored={groupModelSelections:{"ir-g":["pub-a/old"]},groupModelProviders:{"ir-g":{"pub-a":{enabled:true,known:["pub-a/old"]}}},groupModelOwnership:{"ir-g":[]},groupModelFilters:{"ir-g":{noChat:true}}};
-let configText=JSON.stringify({groups:[{id:"ir-g",members:["native/keep"],placed:["native/keep"]}]});
+let configText=JSON.stringify({providers:[{id:"local",models:["old","new","chat","decision-only"]},{id:"qoder-old",models:["retired-model"]}],groups:[{id:"ir-g",members:["native/keep"],placed:["native/keep"]}]});
 let configWrites=0;
 const hostRows={rows:[{providerId:"local",models:[{id:"old",realModel:{id:"pub-a/old"}},{id:"new",realModel:{id:"pub-a/new"}},{id:"chat",callLimit:"chat",realModel:{id:"pub-a/chat"}}]}]};
 const sandbox={previewGroups,groupEditBusy:false,compressBusy:false,isIRGroupId:id=>id.startsWith("ir-"),advanceProviderSelections,reconcileSelectedModels,planGroupModelSync,normalizeModelRefs,JSON,Date,num:x=>Number(x)||0,loadState:async()=>stored,mutateState:async fn=>fn(stored),join:(...parts)=>parts.join("/"),DIR:"plugin",DATA_JS:"page/data.js",MODEL_LIBRARY:"library",readFile:async path=>path==="page/data.js"?"window.__IR_DATA__ = "+JSON.stringify(hostRows)+";":configText,readModelLibrary:async()=>({models:entriesLater}),mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(path,text)=>{configText=text;configWrites++;},clearFileCache:()=>{},updateJob:async()=>{},log:{warn:()=>{},op:()=>{}}};
 const syncStart=hostText.indexOf("let groupModelsBusy=false;");
 vm.runInNewContext(hostText.slice(syncStart,hostText.indexOf("async function manageGroupEdit(",syncStart))+";this.sync=syncGroupModels;",sandbox);
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),true,"刷新同步写入新模型");
-assert.deepEqual(JSON.parse(configText).groups[0].members,["native/keep","local/old","local/new"],"保留外部本地 refs 并遵循禁止聊天规则");
+assert.deepEqual(JSON.parse(configText).groups[0].members,["local/old","local/new"],"清理不存在外部 refs 并遵循禁止聊天规则");
 assert.ok(stored.groupModelSelections["ir-g"].includes("pub-a/new"),"自动新 ID 保存到状态");
 assert.ok(stored.groupModelProviders["ir-g"]["pub-a"].known.includes("pub-a/new"),"新 ID 保存到快照");
 assert.deepEqual([...stored.groupModelOwnership["ir-g"]],["local/old","local/new"],"ownership 跨刷新保存");
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),false,"第二次刷新不写入");
 assert.equal(configWrites,1,"幂等只写一次配置");
 configText=JSON.stringify({providers:[{id:"local",models:["new"]},{id:"hidden",hidden:true,models:["missing"]},{id:"none",noModels:true,models:["missing"]}],groups:[{id:"ir-g",members:["local/new"],placed:["local/new"]}]});
-sandbox.readFile=async path=>path==="page/data.js"?'window.__IR_DATA__ = {"rows":[{"providerId":"local","models":[{"id":"old","realModel":{"id":"pub-a/old"}}]}]};':configText;
+sandbox.providerSigOf=async()=>"fresh";
+sandbox.readFile=async path=>path==="page/data.js"?'window.__IR_DATA__ = {"providerSig":"stale","rows":[{"providerId":"local","models":[{"id":"old","realModel":{"id":"pub-a/old"}}]}]};':configText;
 const beforeWrites=configWrites;await sandbox.sync({configDir:"cfg"},async()=>{});assert.equal(configWrites,beforeWrites,"stale/missing current model snapshot never writes");
 sandbox.readFile=async path=>path==="page/data.js"?'window.__IR_DATA__ = {"rows":[{"providerId":"local","models":[{"id":"internal","apiId":"new","realModel":{"id":"pub-a/new"}}]}]};':configText;
 stored.groupModelSelections={"ir-g":["pub-a/new"]};stored.groupModelProviders={};
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),true,"string models, hidden/noModels exclusion and apiId normalization permit valid sync");
 assert.equal(JSON.parse(configText).groups[0].members[0],"local/new","native alias representation remains intact while canonical identity deduplicates");
+// Changes between the snapshot read, backup and final write must never overwrite native edits.
+const stableConfig=JSON.stringify({groups:[{id:"ir-g",members:["missing/external"],placed:["missing/external"]}]});
+const readyData='window.__IR_DATA__ = {"providerSig":"fresh","rows":[{"providerId":"local","models":[{"id":"internal","apiId":"new","realModel":{"id":"pub-a/new"}}]}]};';
+for(const changeAt of [2,3]){
+  configText=stableConfig;let reads=0,backups=0;const writesBefore=configWrites;
+  sandbox.readFile=async path=>path==="page/data.js"?readyData:(++reads>=changeAt?stableConfig+" ":stableConfig);
+  sandbox.writeFile=async()=>{backups++;};
+  await sandbox.sync({configDir:"cfg"},async()=>{});
+  assert.equal(configWrites,writesBefore,"concurrent native edits never overwritten at read "+changeAt);
+  assert.equal(backups,changeAt===2?0:1,"backup precedes only the final safety read");
+}
+configText=stableConfig;sandbox.readFile=async path=>path==="page/data.js"?readyData:configText;
+sandbox.writeFile=async()=>{throw new Error("backup denied");};
+const backupWrites=configWrites;await sandbox.sync({configDir:"cfg"},async()=>{});
+assert.equal(configWrites,backupWrites,"failed backup prevents configuration write");
 console.log("group publisher picker, select-all, auto-add snapshot and filters PASS");

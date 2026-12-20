@@ -827,9 +827,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-head-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .group-head-tools { gap:12px; }
 /* 模型列表常显全部已启用模型，按状态分色：本组添加的与 magpie 添加的蓝色、 */
-/* 添加了但不可用黄色、没添加的默认色、被两个勾选项过滤的红色外框。 */
+/* 没添加的默认色、被两个勾选项过滤的红色外框；停用/不存在的模型不显示。 */
 .group-chip.picked, .group-chip.external { background:var(--accent-soft); color:var(--accent); }
-.group-chip.unavailable { background:color-mix(in oklab, var(--warn) 16%, var(--card)); color:var(--warn); }
 .group-chip.idle { color:var(--muted); }
 .group-chip.filtered { background:none; box-shadow:inset 0 0 0 1px var(--bad); color:var(--muted); }
 .native-settings-panel { margin-top:16px; border:1px solid var(--line); border-radius:12px; overflow:hidden; }

@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.7";
+const VERSION = "0.18.8";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1604,9 +1604,8 @@ async function syncGroupModels(options, run, explicit=false) {
     const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
     const library=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
     if(data.providerSig && data.providerSig!==await providerSigOf(options.configDir))throw new Error("模型目录已变化，请先刷新数据再同步路由组");
-    const snapshotRefs=new Set((data.rows||[]).flatMap(r=>(r.models||[]).map(m=>r.providerId+"/"+m.id)));
-    const currentRefs=normalizeModelRefs((before.providers||[]).filter(p=>!p.disabled&&!p.off&&!p.hidden&&!p.noModels).flatMap(p=>(p.models||[]).filter(m=>typeof m==="string"||!m.disabled&&!m.off).map(m=>p.id+"/"+(typeof m==="string"?m:m.id))),data.rows||[]);
-    if(currentRefs.some(ref=>!snapshotRefs.has(ref)))throw new Error("模型快照不完整，保留原路由组，请刷新数据");
+    // rows 是成功收集后的有效聊天模型快照；原配置还含决策/非聊天与旧插件模型，
+    // 不能要求原配置的每个模型都出现在 rows。providerSig 检查保证快照未跨目录变更。
     // Without a library every selection would be filtered away; wait for it.
     if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
     const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows),resolvedGroupRefs:Object.fromEntries(previewGroups(before.groups||[],data?.rows||[],{nativeMembers:true}).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]))});
@@ -2001,14 +2000,19 @@ function otherHostAlive() {
   } catch {}
   return false;
 }
-// 这个实例是 options 写入之后才创建的（也就是替换后的新宿主），而且没有别的活实例：
-// 宿主替换已经结束，不必再等满 35 秒的保护窗口。旧宿主实例（写入前就在）仍等满窗口。
+// 仅离线 Node 生命周期可用此快捷判定。生产 Bun 共享进程可能继续替换，
+// plugins.json 时间与本插件实例心跳不足以证明上游供应商已经稳定。
 function startupReplacementSettled(configDir) {
   try {
     const st = statSync(join(configDir, "plugins.json"));
     if (!(instanceBornAt >= st.mtimeMs)) return false;
   } catch { return false; }
   return !otherHostAlive();
+}
+// 生产的放行证据必须是完整等待 + 配置连续稳定；新实例并非网关稳定证明。
+export function fingerprintStartupReady(now, deadline, optionsChangedAt, bun, replacementSettled = false) {
+  if (bun) return Number.isFinite(optionsChangedAt) && now >= deadline && now - optionsChangedAt >= 35_000;
+  return now >= deadline || replacementSettled;
 }
 async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = false) {
   const request = options?.irFingerprint, token = num(request?.token) || 0;
@@ -2035,7 +2039,13 @@ async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = 
             if (!mine || Number(mine.irFingerprint?.token) !== token) return;
             // 取消、到点或替换已结束都交给下面的常规路径：取消在那边只收尾成「已取消」，不建请求也不发题。
             const cancelled = num(mine.irFingerprintCancel?.of) === token;
-            if (cancelled || Date.now() >= deadline || startupReplacementSettled(options.configDir)) {
+            // Bun 可能在新实例出现后仍重启整个共享进程；实例文件不能证明计费请求安全。
+            // 生产必须经过完整保护窗口，不能用「新实例」提前放行。
+            let changedAt = NaN;
+            try { changedAt = statSync(join(options.configDir, "plugins.json")).mtimeMs; } catch {}
+            const ready = fingerprintStartupReady(Date.now(), deadline, changedAt, !!process.versions.bun,
+              !process.versions.bun && startupReplacementSettled(options.configDir));
+            if (cancelled || ready) {
               await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
               return;
             }

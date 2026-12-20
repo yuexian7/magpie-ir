@@ -831,7 +831,7 @@
     return str.slice(0, n) + "…" + str.slice(-n);
   }
 
-  // ∞ 只用于免费模型或供应商根本没有额度数据；有额度但换算率未知时写「未知」。
+  // ∞ 只用于免费模型；收费模型没有余额数据时不能假装无限。
   const INFINITE_ENDURANCE = '<span class="unknown-endurance">∞（无限多）</span>';
   const UNESTIMABLE_ENDURANCE = '<span class="dim">未知</span>';
   // 样本、缓存都没有时后台按这一档继续算；页面上仍写「请选择近似值」。
@@ -866,7 +866,7 @@
   function modelEndurance(r, m) {
     if (!m || m.type === "free") return INFINITE_ENDURANCE;
     const quota = finite(m.quotaLeft) ? m.quotaLeft : finite(r?.totalLeft) ? r.totalLeft : null;
-    if (quota == null && !hasQuotaData(r)) return INFINITE_ENDURANCE;
+    if (quota == null && !hasQuotaData(r)) return UNESTIMABLE_ENDURANCE;
     // 余额真的是 0 时续航就是 0；模型自己的专属额度不为 0 时按专属额度算，
     // 这条已经在 m.quotaLeft 里（recomputeScope 按适用额度重算过）。
     const per = shownPerUnit(r, m);
@@ -1092,7 +1092,7 @@
     const total = quotaChip(r) ||
       (finite(r.totalLeft)
         ? '<span class="mono amount"><b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (r.unit ? '<span class="amt-unit">' + esc(r.unit) + "</span>" : "") + "</span>"
-        : hasQuotaData(r) ? UNESTIMABLE_ENDURANCE : INFINITE_ENDURANCE);
+        : !hasQuotaData(r) && (r.models || []).length > 0 && r.models.every(m => m.type === "free") ? INFINITE_ENDURANCE : UNESTIMABLE_ENDURANCE);
     const quota = null;
     const perUnit = perUnitControl(r);
     return (
@@ -1124,7 +1124,8 @@
     const fallback = state[mapName]?.[accountOptionKey(r)];
     const value = values.length ? (signatures.every(v => v === signatures[0]) ? values[0] : "custom") : (mapName === "typeOverrides" ? fallback?.type || "auto" : mapName === "callLimits" ? fallback?.limit || "none" : fallback?.scope || "general");
     const manual = statuses.some(s => s.manual) || (!models.length && !!fallback && (mapName === "typeOverrides" ? fallback.type !== "auto" : mapName === "callLimits" ? fallback.limit === "chat" : fallback.scope !== "general"));
-    const inherited = manual && value !== "custom" && !fallback;
+    // 自定义只能来自模型聚合，不能在账号菜单中亲自选中：偏离自动时始终是金虚线。
+    const inherited = manual && (value === "custom" || !fallback);
     const label = value === "custom" ? "自定义" : mapName === "typeOverrides" ? (value === "auto" ? "自动" : typeName(value)) : mapName === "callLimits" ? (value === "chat" ? "仅聊天" : "无") : (SCOPES.find(s => s.id === value)?.name || "通用额度");
     return { value, label, manual, inherited, direct: !!fallback };
   }
@@ -3391,38 +3392,30 @@
   }
   function groupDraftView(g) {
     const id=String(g.id),selected=groupModelDrafts.get(id)||groupBaseSelection(g),filters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
-    const models=(state.data?.rows||[]).flatMap(r=>(r.models||[]).map(m=>({ref:r.providerId+"/"+(m.id||m.apiId),display:providerModelLabel(m)+" · "+(r.providerName||r.providerId),m})));
+    const models=(state.data?.rows||[]).filter(r=>!r.off&&!r.disabled).flatMap(r=>(r.models||[]).filter(m=>!m.off&&!m.disabled).map(m=>({ref:r.providerId+"/"+(m.id||m.apiId),display:providerModelLabel(m)+" · "+(r.providerName||r.providerId),m})));
     const byRef=new Map();for(const x of models)if(!byRef.has(x.ref))byRef.set(x.ref,x);
     const allowed=m=>!m.off&&!m.disabled&&!(filters.noChat&&m.callLimit==="chat")&&!(filters.imageOnly&&m.magpieSupportsImage!==true);
     const ageAllowed=filters.filter===true?new Set(groupPickerModels(state.data?.modelLibraryEntries||[],"",Date.now(),{filter:true,months:filters.months}).map(m=>m.id)):null;
     const picked=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)&&allowed(x.m)&&(filters.filter!==true||ageAllowed.has(x.m.realModel?.id||x.m.libraryId))).map(x=>x.ref));
     const owned=new Set((state.data?.groupModelOwnership?.[id]||[]).map(groupCanonicalRef)),off=new Set((g.off||[]).map(groupCanonicalRef));
-    const resolved=groupResolvedView(g),external=[...new Set(resolved.models.map(x=>groupCanonicalRef(x.placed)).concat((resolved.staleMembers||[]).map(x=>groupCanonicalRef(typeof x==="string"?x:x.placed||x.ref||x.id))).filter(ref=>ref&&!owned.has(ref)&&!off.has(ref)))];
+    const resolved=groupResolvedView(g),external=[...new Set(resolved.models.map(x=>groupCanonicalRef(x.placed)).filter(ref=>ref&&byRef.has(ref)&&!owned.has(ref)&&!off.has(ref)))];
     let chips=external.map(ref=>({ref,source:"external"})).concat([...picked].filter(ref=>!external.includes(ref)&&!off.has(ref)).map(ref=>({ref,source:"picked"})));
     const memberDraft=groupMemberRefsDrafts.get(id);if(memberDraft){const keep=new Set(memberDraft);chips=chips.filter(c=>keep.has(c.ref));}
-    const stale=[...resolved.staleMembers,...resolved.models.filter(x=>!byRef.get(groupCanonicalRef(x.placed))?.m?.realModel?.id&&!byRef.get(groupCanonicalRef(x.placed))?.m?.libraryId)];
-    // 页面列表永远列出所有已启用模型，并按要求分色排序：
-    // 本组添加的（蓝）→ 添加了但不可用（黄）→ magpie 添加的（蓝，带删除）→ 没添加的 → 被两个勾选项过滤的（红框，最后）。
+    // 有效模型常显：本组/原生添加蓝色，未添加随后，被过滤的红框并排最后。
     const externalRefs=new Set(chips.filter(c=>c.source==="external").map(c=>c.ref));
     const pickedRefs=new Set(chips.filter(c=>c.source==="picked").map(c=>c.ref));
-    const selectedRefs=new Set(models.filter(x=>selected.includes(x.m.realModel?.id||x.m.libraryId)).map(x=>x.ref));
     const filteredOut=m=>(filters.noChat&&m.callLimit==="chat")||(filters.imageOnly&&m.magpieSupportsImage!==true);
-    const inCatalog=new Set(models.map(x=>x.ref));
     const list=[],seen=new Set();
     const add=(ref,state)=>{if(seen.has(ref))return;seen.add(ref);list.push({ref,state});};
     for(const x of models){
-      if(externalRefs.has(x.ref))add(x.ref,"external");
-      else if(filteredOut(x.m))add(x.ref,"filtered");
-      else if(pickedRefs.has(x.ref))add(x.ref,"picked");
-      else if(selectedRefs.has(x.ref)||off.has(x.ref))add(x.ref,"unavailable");
+      if(filteredOut(x.m))add(x.ref,"filtered");
+      else if(externalRefs.has(x.ref))add(x.ref,"external");
+      else if(pickedRefs.has(x.ref)&&!off.has(x.ref))add(x.ref,"picked");
       else add(x.ref,"idle");
     }
-    // 目录里已经找不到的成员（magpie 侧仍在组里）同样算「添加了但不可用」。
-    const memberRefs=[...new Set(resolved.models.map(x=>groupCanonicalRef(x.placed)).concat((resolved.staleMembers||[]).map(x=>groupCanonicalRef(typeof x==="string"?x:x.placed||x.ref||x.id))))].filter(Boolean);
-    for(const ref of memberRefs)if(!inCatalog.has(ref))add(ref,"unavailable");
-    const order={picked:0,unavailable:1,external:2,idle:3,filtered:4};
+    const order={picked:0,external:1,idle:2,filtered:3};
     list.sort((a,b)=>order[a.state]-order[b.state]);
-    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,stale,list};
+    return {id,selected,filters,models,byRef,refs:chips.map(c=>c.ref),chips,picked,list};
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=groupBaseSelection(g);
@@ -3448,10 +3441,10 @@
     for(const details of box.querySelectorAll?.("details[data-group-settings]")||[]){const id=details.dataset.groupSettings;if(details.open)groupSettingsOpen.add(id);else groupSettingsOpen.delete(id);}
     const groups=(state.data?.currentGroups||[]).filter(isManagedGroup);
     box.innerHTML=groups.map(g=>{const v=groupDraftView(g),disabled=groupSettingDrafts.get(v.id)?.disabled??g.disabled;
-      const chipTitle={picked:"在「添加模型」里勾选并加入本组的模型；取消勾选请点「添加模型」",unavailable:"已在本组但当前不可用：模型已停用、被过滤，或在目录里找不到；保存后不会加入",external:"Magpie 添加的模型；不会因插件选择不匹配而删除",idle:"已启用但还没加进本组的模型",filtered:"被「禁止添加仅聊天模型」或「仅添加支持图片输入的模型」过滤，不会加入本组"};
+      const chipTitle={picked:"在「添加模型」里勾选并加入本组的模型；取消勾选请点「添加模型」",external:"Magpie 添加的模型；不会因插件选择不匹配而删除",idle:"已启用但还没加进本组的模型",filtered:"被「禁止添加仅聊天模型」或「仅添加支持图片输入的模型」过滤，不会加入本组"};
       const chips=v.list.map(c=>'<span class="group-chip '+c.state+'" title="'+esc(chipTitle[c.state]||"")+'">'+esc(v.byRef.get(c.ref)?.display||c.ref)+(c.state==="external"?'<button type="button" data-group-external-remove="'+esc(c.ref)+'" data-group-id="'+esc(v.id)+'" aria-label="删除模型 '+esc(c.ref)+'">✕</button>':"")+'</span>').join("");
       const clearModels=(v.chips.some(c=>c.source==="external")||groupMemberRefsDrafts.has(v.id))?'<button type="button" class="btn danger-text" data-group-clear-models="'+esc(v.id)+'">删除所有模型</button>':"";
-      const head='<div class="card-head group-head"><div class="group-head-row"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim" title="'+esc(v.stale.length?"另有成员在模型目录里找不到；保存不会自动删除 Magpie 添加的成员":"")+'">'+v.refs.length+' 个模型'+(v.stale.length?"（另有 "+v.stale.length+" 个成员当前不可用）":"")+'</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+clearModels+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div>'+
+      const head='<div class="card-head group-head"><div class="group-head-row"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim">'+v.refs.length+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+clearModels+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div>'+
         '<div class="group-head-row group-head-tools"><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button type="button" class="btn" data-group-preview="'+esc(v.id)+'">预览路由顺序</button></div></div>';
       return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'">'+head+'<div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">还没有可见的 ir- 路由组</div>';

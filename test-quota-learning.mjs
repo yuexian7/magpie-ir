@@ -57,4 +57,31 @@ assert.equal(collect(ctx).rows[0].models[0].perUnit,10);
 ctx.quotaLearningSamples=[]; ctx.ix.days["2026-12-19"]={"p|a|B":partial};
 const direct=collect(ctx).rows[0].models[0];
 assert.equal(direct.perUnit,10); assert.equal(direct.spend,10);
-console.log("quota snapshot and partial-credit learning regression passed");
+// Real provider readAt changes, not host refreshes, generate new observations.
+const reads=emptyQuotaLearning();
+const readOne=t+10000,readTwo=t+20000;
+const observationIx={version:3,recentFloor:null,untimed:[],all:{"p|a|B":{reqs:3,in:600,out:0,cr:0,cw:0,last:readTwo}},recent:[[readOne,"p|a|B",100,0,0,0],[readOne+5000,"p|a|B",200,0,0,0],[readTwo,"p|a|B",300,0,0,0]]};
+const firstRequests=quotaUsageCounters(observationIx,"p","a",readOne);
+const nextRequests=quotaUsageCounters(observationIx,"p","a",readTwo);
+assert.equal(recordQuotaSnapshot(reads,snapshot(readOne,100,firstRequests,{usageAt:readTwo+1000})),true);
+assert.equal(recordQuotaSnapshot(reads,snapshot(readOne,100,firstRequests,{usageAt:readTwo+2000})),false,"same native readAt must not append another sample");
+assert.equal(recordQuotaSnapshot(reads,snapshot(readTwo,95,nextRequests,{usageAt:readTwo+3000})),true);
+const observed=learnQuotaIntervals(reads);
+assert.equal(observed.length,1);assert.equal(observed[0].tokens,500);assert.equal(observed[0].credits,5);assert.equal(observed[0].reqs,2);
+// No request credits: interval learning must reach the table spend and measured rate.
+ctx.nowMs=readTwo+3000;ctx.quotaLearningSamples=observed;
+ctx.ix.days["2026-12-19"]={"p|a|B":{in:600,out:0,cr:0,cw:0,reqs:3,hitReqs:0}};
+const intervalOnly=collect(ctx).rows[0].models[0];
+assert.equal(intervalOnly.tokens,600,"table consumption is actual request tokens, not invented from credits");
+assert.equal(intervalOnly.spend,5,"observed quota decrease enters table spend");
+assert.equal(intervalOnly.perUnit,100);assert.equal(intervalOnly.perUnitSource,"measured");
+// Direct request credits outrank overlapping interval observations; never add both.
+ctx.ix.days["2026-12-19"]={"p|a|B":partial};
+const overlap=collect(ctx).rows[0].models[0];
+assert.equal(overlap.tokens,10100);assert.equal(overlap.spend,10);assert.equal(overlap.perUnit,10);
+// Two active models between quota reads cannot be divided proportionally.
+const mixed=emptyQuotaLearning();
+recordQuotaSnapshot(mixed,snapshot(readOne,100,{A:usage(0,0,readOne),B:usage(0,0,readOne)}));
+recordQuotaSnapshot(mixed,snapshot(readTwo,90,{A:usage(1,100,readTwo),B:usage(1,300,readTwo)}));
+assert.equal(learnQuotaIntervals(mixed).length,0,"multi-model balance decrease has no unique attribution");
+console.log("quota snapshot, readAt alignment, table sample and partial-credit learning regression passed");

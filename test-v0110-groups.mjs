@@ -114,12 +114,12 @@ const reconcileBase = { groups: [
 ] };
 const frozen=JSON.stringify(reconcileBase);
 const filtered = reconcileSelectedModels(reconcileBase, { "ir-g": [] }, rows, {}, { "ir-g": { noChat: true, imageOnly: true } }, ["ir-g"]);
-assert.deepEqual(filtered.config.groups[0].members, reconcileBase.groups[0].members, "空IR选择保留全部外部成员");
+assert.deepEqual(filtered.config.groups[0].members, ["p1/flash-id:high","group/inner"], "空IR选择保留有效外部成员并清理已不存在成员");
 assert.deepEqual(filtered.config.groups[0].placed, reconcileBase.groups[0].placed);
 for(const key of ["match","off","fast","ultra"]) assert.deepEqual(filtered.config.groups[0][key],reconcileBase.groups[0][key], key+"保留原生配置");
 assert.deepEqual(filtered.config.groups[1],reconcileBase.groups[1],"非 IR 组完整不改");
 const picked = reconcileSelectedModels(reconcileBase, { "ir-g": ["lib-gpt","lib-vision","lib-chat"] }, rows, {}, { "ir-g": { noChat: true } }, ["ir-g"]);
-assert.deepEqual(picked.config.groups[0].members,[...reconcileBase.groups[0].members,"p2/gpt-id"],"只新增未被原生off排除且未存在的 refs");
+assert.deepEqual(picked.config.groups[0].members,["p1/flash-id:high","group/inner","p2/gpt-id"],"清理已不存在成员且只新增未被原生off排除的 refs");
 assert.deepEqual(picked.config.groups[0].placed,[...reconcileBase.groups[0].placed,"p2/gpt-id"]);
 assert.deepEqual(picked.ownership["ir-g"],["p2/gpt-id"],"所有权只记录IR新增引用");
 assert.deepEqual(picked.config.groups[0].rules,reconcileBase.groups[0].rules,"无关规则覆盖保留");

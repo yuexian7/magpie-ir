@@ -26,10 +26,12 @@ const ctx = {
 vm.runInNewContext(block("  function groupDraftView(g) {", "  // 路由组页的「预览路由顺序」：组和路由方式都已确定，只画这个组的详情。") + ";this.view=groupDraftView;this.changed=groupChanged;", ctx);
 const v = ctx.view(g);
 assert.equal(JSON.stringify(v.list.map((c) => c.ref + ":" + c.state)), JSON.stringify([
-  "p/blue:picked", "p/yellow:unavailable", "p/ghost:unavailable", "p/ext:external", "p/idle:idle", "p/chat:filtered", "p/noimg:filtered",
-]), "本组添加蓝 → 添加了不可用黄 → magpie 添加蓝 → 没添加 → 过滤最后");
-assert.equal(JSON.stringify(Array.from(v.refs)), JSON.stringify(["p/ext", "p/ghost", "p/blue"]), "保存仍只写已添加的模型（含 magpie 侧成员）");
+  "p/blue:picked", "p/ext:external", "p/idle:idle", "p/chat:filtered", "p/noimg:filtered",
+]), "本组添加蓝 → magpie 添加蓝 → 没添加 → 过滤最后，停用与不存在不显示");
+assert.equal(JSON.stringify(Array.from(v.refs)), JSON.stringify(["p/ext", "p/blue"]), "只显示有效已添加模型，已不存在的 magpie 成员不显示");
 assert.ok(v.chips.every((c) => c.source === "external" || c.source === "picked"));
+assert.ok(!v.list.some(c=>c.ref==="p/yellow"||c.ref==="p/ghost"),"停用和不存在成员不显示");
+assert.ok(!app.includes("成员当前不可用")&&!css.includes(".group-chip.unavailable"),"不再渲染黄色态或不可用计数");
 ctx.groupFilterDrafts.set("ir-g", { noChat: false, imageOnly: true });
 const relaxed = ctx.view(g);
 assert.equal(relaxed.list.find((c) => c.ref === "p/chat").state, "picked", "取消禁止仅聊天后，已勾选的仅聊天模型回到已添加");
@@ -39,7 +41,7 @@ assert.ok(app.includes("group-head-row group-head-tools") && app.includes("data-
 const head = app.slice(app.indexOf("const head='<div class=\"card-head group-head\">"), app.indexOf("return '<section class=\"card existing-group\""));
 for (const part of ["添加模型", "data-group-model-save", "data-group-clear-models", "data-group-delete", "data-group-enable", "data-group-filter=\"noChat\"", "data-group-filter=\"imageOnly\"", "data-group-preview"]) assert.ok(head.includes(part) || part === "data-group-clear-models" && app.includes("clearModels="), part + " 缺失");
 assert.ok(app.includes("class=\"group-chip '+c.state+'\""), "胶囊按状态带类名");
-for (const sel of [".group-chip.picked, .group-chip.external", ".group-chip.unavailable", ".group-chip.filtered", ".group-chip.idle", ".existing-group .group-head { flex-direction:column", ".dialog.rp-locked .rp-list { display: none; }"]) assert.ok(css.includes(sel), sel + " 样式缺失");
+for (const sel of [".group-chip.picked, .group-chip.external", ".group-chip.filtered", ".group-chip.idle", ".existing-group .group-head { flex-direction:column", ".dialog.rp-locked .rp-list { display: none; }"]) assert.ok(css.includes(sel), sel + " 样式缺失");
 assert.ok(css.includes(".group-preview { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; max-height: 180px; overflow: auto; }"), "模型列表高度保持 180px");
 assert.ok(app.includes("function openGroupRoutePreview(id)") && app.includes("openRoutePreview(scheme, { group: id, draft: {") && app.includes("previewState.locked = o.group != null"), "路由组页预览锁定当前组");
 console.log("group models UI: all enabled models listed, colored order, two-row header, locked preview entry PASS");

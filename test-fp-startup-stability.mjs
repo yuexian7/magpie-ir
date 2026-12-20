@@ -1,0 +1,10 @@
+import assert from "node:assert/strict";
+import { fingerprintStartupReady } from "./host.js";
+const t=100000;
+assert.equal(fingerprintStartupReady(t+1000,t+35000,t,true,true),false,"新 Bun 实例不能提前发计费请求");
+assert.equal(fingerprintStartupReady(t+35000,t+35000,t,true),true);
+assert.equal(fingerprintStartupReady(t+35000,t+35000,t+20000,true),false,"另一个插件写选项后重新等待稳定");
+assert.equal(fingerprintStartupReady(t+55000,t+35000,t+20000,true),true);
+assert.equal(fingerprintStartupReady(t+99000,t+35000,NaN,true),false,"无法读取配置时间不能放行");
+assert.equal(fingerprintStartupReady(t+1000,t+6000,t,false,true),true,"仅离线 Node 保留提前接管");
+console.log("fingerprint production stable gate PASS");

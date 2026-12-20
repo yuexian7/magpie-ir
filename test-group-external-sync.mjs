@@ -8,12 +8,13 @@ const args={config:{groups:[native,{id:"native",members:["keep/x"]}]},rows,entri
 let out=planGroupModelSync(args);
 assert.deepEqual(out.selections["ir-g"],[],"no bootstrap of native refs");
 assert.deepEqual(out.ownership["ir-g"],[],"native refs not owned");
-assert.deepEqual(out.config.groups[0],{...native,members:["magpie/p/alias:high","unknown/native"]},"deduplicate explicit aliases but preserve all native settings");
-assert.deepEqual(externalGroupModelRefs(out.config,out.ownership,rows,resolvedGroupRefs)["ir-g"],["p/old","unknown/native","p/external"]);
+assert.deepEqual(out.config.groups[0],{...native,members:["magpie/p/alias:high"]},"deduplicate aliases and remove missing external refs while preserving native settings");
+assert.deepEqual(out.config.groups[1],args.config.groups[1],"non-IR missing refs remain untouched");
+assert.deepEqual(externalGroupModelRefs(out.config,out.ownership,rows,resolvedGroupRefs)["ir-g"],["p/old","p/external"]);
 out=planGroupModelSync({...args,selections:{"ir-g":["pub/old","pub/new"]}});
 assert.deepEqual(out.ownership["ir-g"],["p/new"],"only actual additions owned; matched/explicit old remains external");
 const cleared=planGroupModelSync({...args,config:out.config,ownership:out.ownership,selections:{"ir-g":[]}});
-assert.ok(cleared.config.groups[0].members.includes("unknown/native"));
+assert.ok(!cleared.config.groups[0].members.includes("unknown/native"),"missing external refs stay removed");
 assert.ok(!cleared.config.groups[0].members.includes("p/new"));
 for(const key of ["match","off","fast","ultra","pick","review","rules","context","unshown"])assert.deepEqual(cleared.config.groups[0][key],native[key],key+" remains opaque");
 const deletedConfig={groups:[{...out.config.groups[0],members:out.config.groups[0].members.filter(r=>r!=="p/new"),placed:["p/old","p/new"]}]};

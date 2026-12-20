@@ -12,6 +12,17 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-21：余额、自动同步与指纹499反馈（0.18.8）
+
+用户反馈：按量付费DeepSeek有余额不要∞；供应商自定义不应黄实线；询问两次刷新额度变化是否记录；hiyo换6.2sol后组未更新，缺失成员应自动删除、取消黄色态；指纹刚请求即499。
+- 真实安装0.18.7只读确认DeepSeek余额¥4.64、Zhipu¥0.00，原parseBalance数字开头与left>0同时漏读。修货币前缀与零值，收费未知改未知，免费语义保留。
+- accountOptionSummary custom+manual 一律 inherited 黄虚线，auto custom蓝实线；非custom亲设仍保留黄实线。
+- 原syncGroupModels全providers模型对rows检查，9个非聊天/旧插件refs被错误算缺失，使所有同步失败。删除误检查，保留providerSig与两次并发检查/备份。完整快照清理失效literal成员（含external、新授权），不动���套group/与非IR组；UI移除unavailable黄态与不可用计数，停用/缺失隐藏，过滤红框。
+- 真实只读plan试算added14 removed27 skipped[]，ir-design/code/vision/all均+hiyo-free/gpt-6.2-sol -hiyo-free/gpt-6.1-sol；未修改用户配置。
+- 学习实际194快照、13有效区间：loomy7 officeace3 raccoon2 sensenova1；84可桥接中64无下降7多活模型，不能伪造单模型扣额。既有真正readAt记录正确；learned补pReqs/pDays，专项证明表格耗额与直接credits优先不重复。
+- 指纹实际worker在选项保存后约2秒启动且随后中断；新实例mtime/心跳无法证明Bun整个共享进程稳定。生产撤回提前放行，完整35秒+plugins.json连续35秒稳定，保留初始job/5秒心跳、取消与不重放门禁；仅Node离线可提前。新增纯生产门禁测试，避免用Node快速启动测试冒充生产稳定。
+- fp-service保留第一条失败，不让并发停止后的499覆盖真实上游400/403等。未执行真实计费轮次，不声称所有499已根治。
+
 ## 2026-12-21：路由组模型列表、预览排队尾原因与指纹启动（0.18.7）
 
 用户要求（原话要点）：

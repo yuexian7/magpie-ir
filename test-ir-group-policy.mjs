@@ -15,10 +15,10 @@ const created=createIRGroup(config);assert.equal(created.id,"ir-new4");assert.de
 assert.equal(JSON.stringify(config),original);assert.deepEqual(created.config.providers,config.providers);
 let result=reconcileSelectedModels(config,{"ir-new1":["real-a"],"foreign-compress":[]},rows);
 assert.deepEqual(result.config.groups[0],foreign);assert.deepEqual(result.config.providers,config.providers);
-assert.deepEqual(result.config.groups[1].members,["p/one","old/native","group/other"]);assert.deepEqual(result.config.groups[1].placed,["q/two"]);
+assert.deepEqual(result.config.groups[1].members,["p/one","group/other"],"IR removes missing external member but retains nested group");assert.deepEqual(result.config.groups[1].placed,["q/two"]);
 assert.deepEqual(result.config.groups[1].match,["*"]);assert.deepEqual(result.config.groups[1].off,["q/two"]);
 result=reconcileSelectedModels(result.config,{"ir-new1":[]},rows,result.ownership);
-assert.deepEqual(result.config.groups[1].members,config.groups[1].members);assert.deepEqual(result.config.groups[1].placed,config.groups[1].placed);assert.deepEqual(result.config.groups[0],foreign);
+assert.deepEqual(result.config.groups[1].members,["p/one","group/other"],"live external and nested group survive empty selection");assert.deepEqual(result.config.groups[1].placed,config.groups[1].placed);assert.deepEqual(result.config.groups[0],foreign);
 const ui=readFileSync(new URL("./page/app.js",import.meta.url),"utf8"),host=readFileSync(new URL("./host.js",import.meta.url),"utf8");
 assert(!ui.includes("data-group-remove-ref"));assert(!ui.includes("patch.members="));assert(!ui.includes("groupNativeRemoved"));
 assert(ui.includes("create:true,ids:[],patch:{}"));assert(host.includes("assertIRGroupIds(requestedIds)"));assert(host.includes("assertGroupSettingsPatch(patch)"));
