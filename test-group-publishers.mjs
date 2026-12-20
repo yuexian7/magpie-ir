@@ -109,7 +109,7 @@ assert.equal(list.scrollTop,180,"展开另一个供应商保留滚动位置");
 assert.equal(menu.style.top,"90px","展开时菜单不突然重新定位");
 assert.equal(list.children[0].children.length,2,"前面供应商仍展开");
 assert.equal(list.children[1].children.length,2,"新的供应商正常展开");
-const one=list.children[0].children[1].children[0];one.checked=false;one.handlers.change();
+const one=list.children[0].children[1].children[1].children[0];one.checked=false;one.handlers.change();
 assert.equal(providerRow().children[0].checked,false,"单模型取消更新供应商未选状态");
 const autoInput=providerRow().children[2].children[0];autoInput.checked=true;autoInput.handlers.change();
 assert.equal(providerDrafts.get("ir-g")["pub-a"].enabled,true,"开关进入待保存草稿");
@@ -134,7 +134,7 @@ assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,true,"全选自动勾�
 assert.equal(providerDrafts.get("ir-g2")["pub-b"].enabled,true);
 assert.ok(providerDrafts.get("ir-g2")["pub-a"].known.includes("pub-a/old"),"自动添加快照仍记录该供应商全部现有模型");
 menu.children[1].children[0].children[0].children[1].handlers.click();
-assert.equal(menu.children[1].children[0].children.slice(1).some(row=>row.children[1].textContent.includes("pub-a/old")),false,"全选后过滤仍隐藏未选中的旧模型");
+assert.equal(menu.children[1].children[0].children[1].children[1].children[1].textContent.includes("pub-a/old"),false,"全选后过滤仍隐藏未选中的旧模型");
 allCheck.checked=false;allCheck.handlers.change();
 assert.equal(drafts.get("ir-g2").length,0,"取消全选清空所有模型");
 assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,false,"取消全选同时取消自动添加");

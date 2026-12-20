@@ -72,6 +72,7 @@
             <button class="btn primary" id="addGroupPlan" type="button">新建路由组</button>
           </div>
           <div id="groupPlans" class="cards"></div>
+          <p class="group-page-note">模型命名提示：通常模型名最多有 5 个单词。第一个单词（GPT、Gemini、Qwen、Grok 等）是厂商标识；厂商标识后出现的第一个纯数字或字母数字相连的词是版本号，版本号可能与任意单词相连，如 qwen4。版本号前、厂商标识后的单词一般是系列名，如 opus、ember、code、thinking、large、mini、small、medium。型号和后缀位于版本号之后，顺序可能互换：型号如 luna、Astra、Neon、pro、Flash、Lite、max、ultra、mini、plus、turbo；后缀如 health、preview、日期、prime、next、legal、latest、fast、ultraspeed、mopd、VL、omni、instruct、vision。数字与 B/T 相连的词如 2.4T、35B 是本地开源模型型号，其后的 A3b、a95b 等是后缀。模型名中的标点按空格处理。先确定版本号；没有版本号时，厂商标识后面的第一个单词就是系列名。系列组最多区分到型号，不同后缀归入同一型号；只有系列名或只有型号时显示“X系列”，两者都有时分开显示，都没有时显示“标准系列”。</p>
         </section>
 
         <section class="page" id="page-fingerprint" role="tabpanel">

@@ -801,7 +801,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-provider-row { display:flex; align-items:center; gap:8px; min-height:38px; padding:4px; flex-wrap:wrap; }
 .group-provider-toggle { flex:1; min-width:100px; text-align:left; color:var(--fg); background:transparent; border:0; font:inherit; font-weight:600; cursor:pointer; padding:6px 0; }
 .group-provider-auto { display:flex; align-items:center; gap:5px; font-size:11px; color:var(--muted); cursor:pointer; }
+.group-series-section { border-top:1px solid var(--line); margin-left:28px; }
+.group-series-row { display:flex; align-items:center; gap:8px; min-height:34px; padding:4px 4px 4px 0; flex-wrap:wrap; }
+.group-series-toggle { flex:1; min-width:100px; text-align:left; color:var(--fg); background:transparent; border:0; font:inherit; font-weight:600; cursor:pointer; padding:6px 0; }
 .group-provider-section .group-model-option { padding-left:28px; font-size:12px; }
+.group-series-section .group-model-option { padding-left:28px; }
+.group-page-note { margin:16px 0 4px; color:var(--muted); font-size:12px; line-height:1.8; text-align:left; }
 .group-settings label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
 .group-settings input, .group-settings select, .group-settings textarea { width:100%; min-width:0; box-sizing:border-box; color:var(--fg); background:var(--card); border:1px solid var(--line-2); border-radius:5px; padding:7px; }
 .group-settings textarea { min-height:64px; resize:vertical; }

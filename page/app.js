@@ -3369,15 +3369,90 @@
       return released!=null&&released>=cutoff&&released<=now;
     });
   }
+  function modelSeriesInfo(model) {
+    const suffixWords = new Set(["health", "healthcare", "preview", "priview", "prime", "next", "legal", "latest", "fast", "ultraspeed", "mopd", "vl", "omni", "instruct", "vision", "highspeed", "full", "open", "chat", "audio", "image", "multimodal", "search", "research", "tools", "tool"]);
+    const tierWords = new Set(["luna", "astra", "neon", "pro", "flash", "lite", "max", "ultra", "mini", "plus", "turbo", "turbol", "sol", "terra", "small", "medium", "large", "air", "bolt", "super", "nano", "spark", "cyber"]);
+    const text = typeof model === "string" ? model : String(model?.name || model?.id || model?.canonicalModelId || "");
+    const tokens = text.replace(/[^\p{L}\p{N}.]+/gu, " ").split(/\s+/).map((token) => token.replace(/^\.+|\.+$/g, "")).filter(Boolean);
+    const standard = { vendor: null, version: null, series: null, tier: null, label: "标准系列", key: "standard" };
+    if (!tokens.length) return standard;
+    const wordKey = (token) => String(token || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const isParamTier = (token) => /^\d+(?:\.\d+)?[bt]$/i.test(token);
+    const isArchSuffix = (token) => /^[a-z]\d+[a-z]*[bt]$/i.test(token) || /^\d+[a-z]\d+[bt]$/i.test(token);
+    const isVersionToken = (token) => {
+      if (isParamTier(token) || isArchSuffix(token)) return false;
+      return /^v?\d+(?:\.\d+)?$/i.test(token) || /^v\d+[a-z0-9.]*$/i.test(token) || /^[a-z]+\d+(?:\.\d+)?[a-z]*$/i.test(token) || /^\d+[a-z][a-z0-9.]*$/i.test(token);
+    };
+    const splitVersionToken = (token) => {
+      const numeric = token.match(/^(v?\d+(?:\.\d+)?)([a-z].*)$/i);
+      if (numeric) return [numeric[1], numeric[2]];
+      const alpha = token.match(/^([a-z]+\d+(?:\.\d+)?)([a-z].*)$/i);
+      return alpha ? [alpha[1], alpha[2]] : [token, null];
+    };
+    const isTierCandidate = (token) => {
+      if (isParamTier(token)) return true;
+      const key = wordKey(token);
+      if (!key || suffixWords.has(key) || isArchSuffix(token) || /^\d+$/.test(key)) return false;
+      return /\d/.test(key) ? tierWords.has(key) : true;
+    };
+    let vendor = tokens[0], version = null, attached = false;
+    const attachedExtra = [];
+    const firstAttached = vendor.match(/^([\p{L}]+?)(\d.*)$/u);
+    if (firstAttached) {
+      const rest = firstAttached[2].match(/^(\d+(?:\.\d+)?)(.*)$/);
+      if (rest) { vendor = firstAttached[1]; version = rest[1]; attached = true; if (rest[2]) attachedExtra.push(rest[2]); }
+    }
+    let seriesToken = null, candidates = [];
+    if (attached) {
+      candidates = attachedExtra.map((token) => ({ token })).concat(tokens.slice(1).map((token) => ({ token })));
+    } else {
+      let versionIndex = -1, versionExtra = null;
+      for (let i = 1; i < tokens.length; i++) {
+        if (!isVersionToken(tokens[i])) continue;
+        versionIndex = i;
+        const split = splitVersionToken(tokens[i]); version = split[0]; versionExtra = split[1]; break;
+      }
+      const segmentEnd = versionIndex >= 0 ? versionIndex : tokens.length;
+      const segment = tokens.slice(1, segmentEnd).map((token, offset) => ({ token, index: offset + 1 }));
+      const seriesEntry = segment.find((entry) => !isParamTier(entry.token) && !isArchSuffix(entry.token));
+      if (seriesEntry) seriesToken = seriesEntry.token;
+      candidates = tokens.slice(1).map((token, offset) => ({ token, index: offset + 1 }))
+        .filter((entry) => entry.index !== versionIndex && entry.token !== seriesToken);
+      if (versionExtra) candidates.unshift({ token: versionExtra });
+    }
+    let tierToken = candidates.find((entry) => isTierCandidate(entry.token))?.token || null;
+    if (seriesToken && tierToken && wordKey(seriesToken) === wordKey(tierToken)) tierToken = null;
+    const parts = [];
+    if (seriesToken) parts.push(seriesToken + "系列");
+    if (tierToken) parts.push(tierToken + "系列");
+    return { vendor, version, series: seriesToken, tier: tierToken, label: parts.length ? parts.join(" ") : "标准系列", key: [seriesToken ? wordKey(seriesToken) : null, tierToken ? wordKey(tierToken) : null].filter(Boolean).join("|") || "standard" };
+  }
+  function groupModelOutputPrice(m) {
+    const value = Number.isFinite(m?.outputPrice) ? m.outputPrice : Number.isFinite(m?.prices?.usd?.output) ? m.prices.usd.output : Number.isFinite(m?.prices?.cny?.output) ? m.prices.cny.output : Number.isFinite(m?.cost?.output) ? m.cost.output : null;
+    return value != null && Number.isFinite(value) ? value : null;
+  }
+  function groupSeriesBuckets(models) {
+    const byKey = new Map();
+    for (const m of models) {
+      const info = modelSeriesInfo(m);
+      if (!byKey.has(info.key)) byKey.set(info.key, { id: info.key, label: info.label, series: info.series, tier: info.tier, models: [], latestAt: -1, latestOutputPrice: null });
+      const bucket = byKey.get(info.key);
+      const at = groupModelReleasedAt(m) ?? -1;
+      if (!bucket.models.length || at > bucket.latestAt) { bucket.latestAt = at; bucket.latestOutputPrice = groupModelOutputPrice(m); }
+      bucket.models.push(m);
+    }
+    return [...byKey.values()].sort((a, b) => (b.latestOutputPrice ?? -Infinity) - (a.latestOutputPrice ?? -Infinity) || b.latestAt - a.latestAt || a.label.localeCompare(b.label, "zh"));
+  }
   function groupProviderBuckets(entries) {    const buckets=new Map();
     for(const m of entries){const key=m.providerId||m.providerName||"unknown";if(!buckets.has(key))buckets.set(key,{id:key,name:m.providerName||key,models:[]});buckets.get(key).models.push(m);}
     const best=g=>Math.min(Infinity,...g.models.map(m=>{const rank=m.abilityRanks?.abilityIndex;return Number.isInteger(rank)&&rank>0?rank:Infinity;}));
     const latest=g=>Math.max(0,...g.models.map(m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0));
-    return [...buckets.values()].sort((a,b)=>best(a)-best(b)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>({...g,models:g.models.sort(newestModelFirst)}));
+    return [...buckets.values()].sort((a,b)=>best(a)-best(b)||latest(b)-latest(a)||a.id.localeCompare(b.id)).map(g=>{const sorted=g.models.sort(newestModelFirst);return {...g,models:sorted,series:groupSeriesBuckets(sorted)};});
   }
   function updateGroupSave(id) {const g=state.data?.currentGroups?.find(g=>String(g.id)===id);const button=document.querySelector('[data-group-model-save="'+CSS.escape(id)+'"]');if(button&&g)button.hidden=!groupChanged(g);}
   function groupSelectProvider(picked,providerModels,on) {const next=new Set(picked);for(const m of providerModels){if(on)next.add(m.id);else next.delete(m.id);}return next;}
   function groupProviderToggle(subscriptions,provider,enabled,providerModels) {return {...subscriptions,[provider]:{enabled,known:providerModels.map(m=>m.id)}};}
+  function groupSeriesToggle(subscriptions,provider,seriesKey,enabled,seriesModels) {return {...subscriptions,[provider+"|"+seriesKey]:{enabled,known:seriesModels.map(m=>m.id),provider,seriesKey}};}
   function openGroupModelPicker(anchor,id) {
     const savedFilters=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
     openMenu(anchor,[]);const menu=$("#menu");menu.classList.add("group-model-picker");
@@ -3390,11 +3465,12 @@
     filterLabel.append(filterCheck,document.createTextNode("过滤"),monthsInput,document.createTextNode("个月前的模型"));
     allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选当前过滤结果并启用相关供应商自动添加");allLabel.append(allCheck,document.createTextNode("全选"));
     const currentGroup=state.data?.currentGroups?.find(g=>String(g.id)===id&&isManagedGroup(g));if(!currentGroup){closeMenu();return;}
-    const picked=new Set(groupModelDrafts.get(id)||groupBaseSelection(currentGroup)),expanded=new Set();
+    const picked=new Set(groupModelDrafts.get(id)||groupBaseSelection(currentGroup)),expanded=new Set(),collapsedSeries=new Set();
     let subscriptions=JSON.parse(JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}));
     const allEntries=state.data?.modelLibraryEntries||[];
     const providerKeyOf=m=>m.providerId||m.providerName||"unknown";
     const providerModelsOf=provider=>allEntries.filter(m=>providerKeyOf(m)===provider);
+    const seriesModelsOf=(provider,seriesKey)=>allEntries.filter(m=>providerKeyOf(m)===provider&&modelSeriesInfo(m).key===seriesKey);
     const visibleEntries=()=>groupPickerModels(allEntries,input.value.trim(),Date.now(),{filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});
     const remember=()=>{groupModelDrafts.set(id,[...picked]);groupProviderDrafts.set(id,subscriptions);if(typeof groupMemberRefsDrafts!=="undefined"&&groupMemberRefsDrafts.has(id)){const rows=state.data?.rows||[],owned=new Set(state.data?.groupModelOwnership?.[id]||[]),retained=groupMemberRefsDrafts.get(id).filter(ref=>!owned.has(ref)||rows.some(r=>(r.models||[]).some(m=>r.providerId+"/"+m.id===ref&&picked.has(m.realModel?.id||m.libraryId)))),refs=rows.flatMap(r=>(r.models||[]).filter(m=>picked.has(m.realModel?.id||m.libraryId)&&!m.off&&!m.disabled).map(m=>r.providerId+"/"+m.id));groupMemberRefsDrafts.set(id,[...new Set(retained.concat(refs))]);}updateGroupSave(id);};
     const rememberFilters=()=>{groupFilterDrafts.set(id,{...savedFilters,filter:filterCheck.checked,months:groupPickerMonths(monthsInput.value)});updateGroupSave(id);};
@@ -3410,7 +3486,17 @@
         toggle.type="button";toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw(true);});
         auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModelsOf(g.id));remember();draw();});
         autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
-        if(expanded.has(g.id)||q)for(const m of g.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);section.append(row);}
+        if(expanded.has(g.id)||q)for(const series of g.series){
+          const seriesSection=document.createElement("section"),seriesHeading=document.createElement("div"),seriesCheck=document.createElement("input"),seriesToggle=document.createElement("button"),seriesAutoLabel=document.createElement("label"),seriesAuto=document.createElement("input");
+          seriesSection.className="group-series-section";seriesHeading.className="group-series-row";
+          const seriesModels=series.models,seriesCount=seriesModels.filter(m=>picked.has(m.id)).length,seriesStateKey=g.id+"\u0000"+series.id,seriesOpen=!!q||!collapsedSeries.has(seriesStateKey),subKey=g.id+"|"+series.id;
+          seriesCheck.type="checkbox";seriesCheck.checked=seriesCount===seriesModels.length&&seriesCount>0;seriesCheck.indeterminate=seriesCount>0&&seriesCount<seriesModels.length;seriesCheck.setAttribute("aria-label","全选或取消 "+series.label+" 的所有模型");
+          seriesCheck.addEventListener("change",()=>{const next=groupSelectProvider(picked,seriesModels,seriesCheck.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesCheck.checked,seriesModelsOf(g.id,series.id));remember();draw();});
+          seriesToggle.type="button";seriesToggle.className="group-series-toggle";seriesToggle.textContent=(seriesOpen?"▾ ":"▸ ")+series.label+" · "+seriesCount+"/"+seriesModels.length;seriesToggle.setAttribute("aria-expanded",String(seriesOpen));seriesToggle.addEventListener("click",()=>{if(collapsedSeries.has(seriesStateKey))collapsedSeries.delete(seriesStateKey);else collapsedSeries.add(seriesStateKey);draw(true);});
+          seriesAuto.type="checkbox";seriesAuto.checked=subscriptions[subKey]?.enabled===true;seriesAuto.addEventListener("change",()=>{subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesAuto.checked,seriesModelsOf(g.id,series.id));remember();draw();});
+          seriesAutoLabel.className="group-provider-auto group-series-auto";seriesAutoLabel.title="保存后，下次刷新自动添加该系列新增的真实模型；仍遵循路由组过滤规则";seriesAutoLabel.append(seriesAuto,document.createTextNode("自动添加新发布模型"));seriesHeading.append(seriesCheck,seriesToggle,seriesAutoLabel);seriesSection.append(seriesHeading);section.append(seriesSection);
+          if(seriesOpen)for(const m of series.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);seriesSection.append(row);}
+        }
         list.append(section);
       }if(!list.children.length)list.textContent=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";syncSelectAll();positionMenu(anchor,menu);
       if(keepViewport){list.scrollTop=scrollTop;if(menu.style&&menuTop!=null){menu.style.top=menuTop;menu.style.left=menuLeft;}}
@@ -3418,7 +3504,7 @@
     filterCheck.addEventListener("change",()=>{if(filterCheck.checked)monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
     monthsInput.addEventListener("input",()=>{rememberFilters();draw();});
     monthsInput.addEventListener("change",()=>{monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
-    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;for(const m of targets){if(on)picked.add(m.id);else picked.delete(m.id);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));remember();draw();});
+    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;for(const m of targets){if(on)picked.add(m.id);else picked.delete(m.id);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));const seenSeries=new Set();for(const m of targets){const provider=providerKeyOf(m),seriesKey=modelSeriesInfo(m).key,seenKey=provider+"\u0000"+seriesKey;if(seenSeries.has(seenKey))continue;seenSeries.add(seenKey);subscriptions=groupSeriesToggle(subscriptions,provider,seriesKey,on,seriesModelsOf(provider,seriesKey));}remember();draw();});
     done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,filterLabel,allLabel,done);menu.append(head,list);draw();input.focus();
   }
   async function saveGroupPatch(id,patch,selections,filters,providers,nextId) {
