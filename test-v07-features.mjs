@@ -6,7 +6,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collect, emptyIndex, APPROX_DEFAULT, ESTIMATE_TTL_DAYS, decisionModel, decisionProvider } from "./lib/endurance.mjs";
-import { fingerprintRecord, FP_TOP, FP_HISTORY, ROUND_SIZE } from "./lib/fingerprint.mjs";
+import { fingerprintRecord, mergeAnalyses, FP_TOP, FP_HISTORY, ROUND_SIZE } from "./lib/fingerprint.mjs";
 import { createModelIndex, modelMetrics } from "./lib/model-library.mjs";
 import { rankModelLibrary } from "./lib/ability-ranks.mjs";
 
@@ -111,7 +111,7 @@ const modelOf = (row, id) => (row?.models || []).find((m) => m.id === id) || nul
   ok("手选近似值不标成样本", m && m.perUnitSource !== "measured");
 }
 
-// ---------- 3. 指纹记录与多轮合并（本地假网关，不出网） ----------
+// ---------- 3. 指纹记录与多轮合并（本地参考库，不出网） ----------
 eq("每轮并发 3 个请求", ROUND_SIZE, 3);
 eq("候选只留前 10", FP_TOP, 10);
 eq("历史只留 100 条", FP_HISTORY, 100);
@@ -123,115 +123,19 @@ eq("历史只留 100 条", FP_HISTORY, 100);
   ok("记录有时间戳", Number.isFinite(rec.at));
 }
 
-// 假网关：每个请求回一段带数字的回答，验证并发、轮次与合并。
+// 多轮合并：闭集排名，只比较参考库内候选。
 {
-  let hits = 0;
-  const server = createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => { body += c; });
-    req.on("end", () => {
-      hits++;
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ choices: [{ message: { content: "答案是 42 和 7，总共 49。" } }] }));
-    });
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
-  const { runFingerprint } = await import("./lib/fingerprint.mjs");
-  const calls = [];
-  const detector = {
-    analyze(outputs) {
-      calls.push(outputs.length);
-      return {
-        decision: "scored",
-        used_outputs: outputs.length,
-        results: [
-          { model: "deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", family: "deepseek", score: 0.8, probability: 0.8 },
-          { model: "other-model", display_name: "Other", family: "other", score: 0.2, probability: 0.2 },
-        ],
-      };
-    },
-  };
-  const out = await runFingerprint({ url, model: "p/m", account: "a", rounds: 2, detector });
-  eq("两轮各发 3 个请求", calls, [3, 3]);
-  eq("网关收到 6 次请求", hits, 6);
-  eq("合并后取第一名为预测", out.prediction, "deepseek-v4.1-flash");
-  eq("合并后候选按平均分排序", out.results.map((r) => r.model), ["deepseek-v4.1-flash", "other-model"]);
-  eq("合并记录轮次覆盖", out.results[0].rounds, 2);
-  ok("样本被记录", out.samples.length === 6 && out.samples.every((s) => s.ok));
-  eq("总轮次报回", out.rounds, 2);
-  server.close();
-}
-
-// 取消：先由真实 HTTP 完整请求建立第一轮 barrier，再 abort。
-// 120ms 不保证 fetch 已到服务端；不以 sleep 推断请求/迟响应是否完成。
-{
-  let hits = 0, analyzed = 0;
-  const held = [], sockets = new Set(), events = [];
-  let arrived;
-  const firstRound = new Promise((resolve) => { arrived = resolve; });
-  // 上界只用于失败诊断，绝不作为“没有下一轮”的成功判据。
-  async function bounded(promise, stage) {
-    let timer;
-    try {
-      return await Promise.race([promise, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(stage + " 超时：hits=" + hits + " held=" + held.length + " analyzed=" + analyzed)), 8000);
-      })]);
-    } finally { clearTimeout(timer); }
-  }
-  const server = createServer((req, res) => {
-    const entry = { res, closed: new Promise((resolve) => res.once("close", resolve)) };
-    held.push(entry);
-    req.on("data", () => {});
-    req.on("end", () => {
-      hits++;
-      if (hits === ROUND_SIZE) arrived();
-    });
-  });
-  server.on("connection", (socket) => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-  });
-  const ac = new AbortController();
-  let pending;
-  try {
-    await bounded(new Promise((resolve) => server.listen(0, "127.0.0.1", resolve)), "监听");
-    const url = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
-    const { runFingerprint } = await import("./lib/fingerprint.mjs");
-    const detector = { analyze() { analyzed++; return { decision: "scored", used_outputs: 3, results: [{ model: "x", score: 1 }] }; } };
-    pending = runFingerprint({ url, model: "p/m", account: "a", rounds: 3, detector, signal: ac.signal,
-      onProgress: (event) => events.push(event) });
-    await bounded(firstRound, "第一轮三个真实 HTTP 请求到达");
-    eq("abort 前完整收到第一轮", hits, ROUND_SIZE);
-    eq("abort 前没有比对", analyzed, 0);
-    ac.abort();
-    const out = await bounded(pending, "取消终局");
-    const snapshot = JSON.stringify(out);
-    eq("取消后标记 cancelled", out.cancelled, true);
-    eq("取消后不进行比对", analyzed, 0);
-    eq("取消后只发了第一轮的 3 个请求", hits, 3);
-    ok("取消后没有成功样本", out.samples.length > 0 && out.samples.every((s) => !s.ok));
-    eq("取消后候选为空", out.results.length, 0);
-    eq("只有第一轮启动过三个 attempt", events.filter((e) => e.event === "attempt-start").map((e) => e.roundIndex), [1, 1, 1]);
-    // 终局后才释放全部迟响应；逐连接收集 close，不能用 800ms 后退出代替。
-    const late = held.slice();
-    for (const { res } of late) {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ choices: [{ message: { content: "答案是 42。" } }] }));
-    }
-    await bounded(Promise.all(late.map((e) => e.closed)), "迟响应连接收尾");
-    eq("迟响应后仍没有后续 HTTP 请求", hits, 3);
-    eq("全部迟响应已收集", held.length, 3);
-    eq("迟响应后 detector 仍未调用", analyzed, 0);
-    eq("迟响应没有改写取消终局", JSON.stringify(out), snapshot);
-    eq("迟响应后没有新 attempt", events.filter((e) => e.event === "attempt-start").length, 3);
-  } finally {
-    ac.abort();
-    for (const { res } of held) res.destroy();
-    const closed = server.listening ? new Promise((resolve) => server.close(resolve)) : Promise.resolve();
-    for (const socket of sockets) socket.destroy();
-    await bounded(Promise.all([closed, pending?.catch(() => {})]), "HTTP 清理");
-  }
+  const merged = mergeAnalyses([
+    { decision: "scored", used_outputs: 3, results: [
+      { model: "deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", family: "deepseek", score: 0.8, probability: 0.8 },
+      { model: "other-model", display_name: "Other", family: "other", score: 0.2, probability: 0.2 }] },
+    { decision: "scored", used_outputs: 3, results: [
+      { model: "deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", family: "deepseek", score: 0.6, probability: 0.6 }] },
+  ]);
+  eq("合并后判定是 scored", merged.decision, "scored");
+  eq("合并后候选按平均分排序", merged.results.map((r) => r.model), ["deepseek-v4.1-flash", "other-model"]);
+  eq("合并记录轮次覆盖", merged.results[0].rounds, 2);
+  eq("合并记录平均概率", merged.results[0].probability, 0.7);
 }
 
 // 参考库更新：先写临时文件，成功才替换；失败不动旧缓存。

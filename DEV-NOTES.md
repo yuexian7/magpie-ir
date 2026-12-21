@@ -12,6 +12,42 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-21：指纹测试改由「IR连接」（DIC）三会话执行（0.19.0）
+
+用户要求：把 DSH 插件 `dsh-upstream-auto-continue` 改名并改造成 `dsh-ir-connect`（标题「IR连接」，简称 DIC），
+保留原有「上游异常自动继续」，新增「指纹测试连通」：IR 发起并先确认网络连通 → 把请求模型、思考档位、测试内容交给 DIC →
+DIC 在默认工作区开 3 个聊天模式会话按模型与思考档位发题 → 正常回结果、异常回错误原因（测试内容与测试结果分开）→
+IR 比对 lmfpd 参考库出结果 → 2/3 轮时在同一会话继续 → 全部完成后 IR 通知 DIC，DIC 直接归档三个会话。
+放弃旧的测试方式（IR 内浏览器聊天页驱动、magpie 网关直接发题）；两个仓库的新版本都上传 GitHub。
+
+### 协议（IR 服务端 34679 ↔ DIC 客户端）
+
+- IR 新增 `lib/fp-broker.mjs`：一次指纹任务状态机 `open → ask(每轮 3 slot) → … → archive`；题目由 IR 用 `generateChallenges(3)` 生成，
+  `expected_count` 只留在 IR；每轮回答用 `parseNumbers(text).length` 计数后交给 `detector.analyze` + `mergeAnalyses` 比对。
+- bridge 新增 `/v1/fp/start|status|cancel`（IR 本地/宿主调用）与 `/v1/fp/poll|result|catalog|control`（DIC 调用，peer 必须是 `dsh-ir-connect`）。
+- 步骤只把题面放进 `slots[].prompt`；回答只在 `results[].text`，失败时 `text` 为空、原因在 `results[].error`。
+- DIC 每轮心跳后 `fp.pump(client)` 领一步；结果按 `stepId` 幂等；IR 完成比对后下发 `archive`，取消/失败也会下发。
+
+### IR 侧改动
+
+- `host.js`：删除旧 `managePageFingerprint`，改为 `runFingerprintJob()`（先 `bridgeStatus` 确认连通 → `mod.fpStart` → 700ms 轮询 `fpStatus` 镜像到 jobs.fingerprint →
+  完成后 `fingerprintRecord` + `mutateHistory` 写历史 → `markFingerprintDone`；取消经 `irFingerprintCancel.of` 判断）；`manageBridge` 顺带抓模型目录写 `jobs.fpCatalog`。
+- `page/app.js` 指纹区整段重写：模型/思考档位来自 DIC 上报的目录，轮数 1–3，测试内容与测试结果分开显示，可取消、可手动重试；更新参考库按钮保留。
+- `lib/fingerprint.mjs` 只留参考库（loadFpDetector / fpBankMeta / refreshFpBank / mergeAnalyses / fingerprintRecord）；`lib/fp-mailbox.mjs` 只留历史读写。
+- 删除旧发题实现：`lib/fp-chat.mjs`、`lib/fp-service.mjs`、`lib/fp-host.mjs`、`lib/fp-concurrency.mjs`、`lib/fp-run.mjs`、`page/fp-launch.js`；`build-preview.mjs` 不再复制 fp-launch.js。
+- 旧测试同步改写/删除：test-v075-fingerprint、test-v094-chat 删除；test-v07-features、test-v072-resume、test-v073-lifecycle、test-v080-fp-core、
+  test-v092-fixes、test-v098-fixes、test-v099-fixes、test-fp-ui-results、test-v094-ui、test-v075-ui、test-v081-safety、test-v091-fixes、test-layout-ui、test-v073-ui 按新流程重写。
+- 新增 `test-fp-broker.mjs`（状态机、题面/回答分离、轮次、取消与归档）。全量 116 个测试文件通过。
+
+### DIC 侧改动（dsh-ir-connect 0.4.0）
+
+- 改名：`dsh-upstream-auto-continue` → `dsh-ir-connect`，`upstream-auto-continue` → `ir-connect`，标题「IR连接」；exports 新增 `./fp`。
+- 新增 `lib/fp.js`（FingerprintHost）：`sessionController.create({workspaceId, agentPreset:'chat'})` + `selectModel({sessionId, provider, model, reasoningEffort})` 开 3 个会话；
+  `agent.followup` + `createUserMessage` 发题；`session/event` 收 `assistant/message` 与 `turn/end`；`workspaceRegistry.archiveSession(id,{stopActivity:true})` 归档；`refreshCatalog` 用 `ctx.llm` 上报模型目录。
+- `lib/engine.js` 注入 fp：`state(agent)` 对 fp 会话返回 undefined（不参与自动继续）；`checkLink` 里 `this.fp.pump(client)`；`status()` 增加 `fingerprint`。
+- `lib/bridge.js` 白名单新增 fp 路径；`client.js` 面板新增「指纹测试（由 IR 发起）」区块；locale 更新。
+- 测试：83 项通过（新增 test/fp.test.js、fp-engine.test.js、fp-cross.test.js）；并为运行 cordis/sdk 测试补装 devDependencies（@deepseek-ai/dsh-error）。
+- 文档：docs/PROTOCOL.md 追加第 10 章指纹协议；README / RELEASE-NOTES 更新到 0.4.0；scripts/create-release.mjs 的 DSH 发布说明更新。
 ## 2026-12-21：余额、自动同步与指纹499反馈（0.18.8）
 
 用户反馈：按量付费DeepSeek有余额不要∞；供应商自定义不应黄实线；询问两次刷新额度变化是否记录；hiyo换6.2sol后组未更新，缺失成员应自动删除、取消黄色态；指纹刚请求即499。

@@ -157,16 +157,14 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   assert.equal(/QwenWork/.test(appSrc), false, "页面上不能写死供应商名");
 }
 
-// ---------- 3. 指纹：进度写失败不掐断请求；取消不被终局挡住 ----------
+// ---------- 3. 指纹：取消不会被终局挡住；写盘失败不会掐断请求 ----------
 {
-  const svc = readFileSync(join(SRC, "lib", "fp-service.mjs"), "utf8");
-  assert.equal(/ac\.abort\('storage error'\)/.test(svc), false, "磁盘异常不能当成中止信号");
-  const host = readFileSync(join(SRC, "lib", "fp-host.mjs"), "utf8");
-  const cancelAt = host.indexOf("cancel?.of");
-  const terminalAt = host.indexOf("if(terminal(root,token)) return harvest");
-  assert.equal(cancelAt > 0 && terminalAt > 0, true, "取消分支必须存在");
-  assert.equal(cancelAt < terminalAt, true, "取消判断必须排在终局判断之前，否则按了没反应");
-  assert.equal(/workerAlive/.test(host), true, "判断进程是否还活着要看进程本身");
+  const host = readFileSync(join(SRC, "host.js"), "utf8");
+  const cancelAt = host.indexOf("cancelWanted = true");
+  const statusAt = host.indexOf("if (job.phase !== \"running\") break");
+  assert.equal(cancelAt > 0, true, "取消分支必须存在");
+  assert.equal(statusAt > 0, true, "必须按阶段判断任务是否还在跑");
+  assert.equal(/mod\.fpCancel\(/.test(host), true, "取消要真的通知本机桥接服务");
   const appSrc = readFileSync(join(SRC, "page", "app.js"), "utf8");
   assert.equal(/if \(job\.phase !== "running" \|\| !job\.token\) return;/.test(appSrc), false,
     "取消不能因为阶段不是运行中就静默返回");
@@ -178,7 +176,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   const banned = [ "归一化", "折算", "口径", "兜底", "宿主", "钉死", "避让",
     "反算修正", "约耗", "承接压缩", "数选题", "本地覆盖", "桥接服务", "压缩接管", "显式保存",
     "硬拒绝", "错误包装", "改道", "内联"];
-  for (const f of ["page/app.js", "page/index.html", "page/fp-launch.js"]) {
+  for (const f of ["page/app.js", "page/index.html"]) {
     const txt = readFileSync(join(SRC, f), "utf8");
     // 只看用户可见的字符串字面量与 HTML 文本，注释不计入。
     const visible = txt

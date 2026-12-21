@@ -2116,22 +2116,6 @@
           Number(merged.library?.token||0)<=Number(localCancel.token||0) &&
           Number(state.options.irLibraryRefreshAt||0)<=Number(localCancel.token||0) &&
           merged.library?.phase!=="ready") merged.library=localCancel;
-      // 常驻 Node 的静态进度脚本只读取当前 token；缺文件不抹掉已显示的进度。
-      const fpToken = Number(state.options.irFingerprint?.token || state.jobs?.fingerprint?.token || 0);
-      if (fpToken && window.IRFingerprintPage?.progress) {
-        const previous = state.jobs?.fingerprint;
-        if (!merged.fingerprint && Number(previous?.token) === fpToken) merged.fingerprint = previous;
-        try {
-          const worker = await window.IRFingerprintPage.progress(fpToken, (src) => inject(src, "ir-fp-progress"));
-          const current = merged.fingerprint;
-          const stamp = (job) => Number(job?.updatedAt || job?.beat || job?.finishedAt || 0);
-          if (worker && Number(worker.token) === fpToken &&
-              (!current || Number(current.token) === fpToken && stamp(worker) >= stamp(current))) {
-            merged.fingerprint = worker;
-            pendingJobs.delete("fingerprint");
-          }
-        } catch {}
-      }
       // 放弃过的旧任务：宿主后来补写的旧结果直接忽略，不再混进本轮提示。
       for (const [kind, token] of abandonedJobs) {
         const h = merged[kind];
@@ -2262,6 +2246,7 @@
     void flushSave(false);
   }
 
+  let fpCatalogSeenAt = 0;
   async function pollJobs() {
     clearTimeout(jobPollTimer);
     const before = JSON.stringify(state.jobs || {});
@@ -2273,6 +2258,7 @@
       // 设置页只关心压缩、模型库和本机桥接任务；指纹在后台跑时不必每 700ms
       // 重画整页（会打断用户正在勾选的压缩模型列表）。
       if (state.tab === "settings" && settingsBefore !== JSON.stringify([state.jobs?.compress || null, state.jobs?.library || null, state.jobs?.bridge || null])) renderSettings();
+      if (state.tab === "fingerprint" && Number(state.jobs?.fpCatalog?.at || 0) !== fpCatalogSeenAt) { fpCatalogSeenAt = Number(state.jobs?.fpCatalog?.at || 0); renderFingerprint(); }
       const g = state.jobs?.groups;
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
@@ -3906,48 +3892,39 @@
   $("#groupPlans").addEventListener("dragover",(e)=>{if(e.target.closest("[data-plan]"))e.preventDefault();});
   $("#groupPlans").addEventListener("drop",async(e)=>{const c=e.target.closest("[data-plan]");if(!c||!dragPlan||c.dataset.plan===dragPlan)return;e.preventDefault();const from=state.groupPlans.findIndex((p)=>p.id===dragPlan),to=state.groupPlans.findIndex((p)=>p.id===c.dataset.plan);const moved=state.groupPlans.splice(from,1)[0];state.groupPlans.splice(to,0,moved);dragPlan="";await commitPlans();renderGroups();});
 
-  // ── 模型指纹 ────────────────────────────────────────
-  // 选一个已启用账号里的已启用模型，默认在后台内置聊天网页发 1 轮、每轮 3 个请求，
-  // 与参考库比对得出最相似的前 10 个模型；可以指定其中一个作为「实际模型」，
-  // 之后插件读能力与价格时按它去比对。历史记录最多保留 100 条。
+  // ── 模型指纹（经本机 DSH「IR连接」的 3 个聊天会话执行）──────────────
+  // 由 IR 生成题目并选择请求模型与思考档位，经本机桥接交给 DIC；DIC 在默认
+  // 工作区开 3 个聊天模式会话作答，回答原样交回 IR 用 lmfpd 参考库比对。
+  // 测试内容（题目）与测试结果（回答）分字段保存，界面上也分开显示。
   const fpState = {
-    providerId: store.get("fp.provider", ""),
-    modelId: store.get("fp.model", ""),
-    account: store.get("fp.account", ""),
-    effectiveAccount: store.get("fp.account", ""),
+    key: store.get("fp.modelKey", ""),
+    effort: store.get("fp.effort", ""),
     rounds: [1, 2, 3].includes(Number(store.get("fp.rounds", 1))) ? Number(store.get("fp.rounds", 1)) : 1,
     confirming: false,
     open: null,
-    loading: false,
     cancelling: false,
   };
-  const fpProviderRows = (pid) => (state.data?.rows || []).filter((r) => r.providerId === pid);
-  // 多账号供应商允许选具体账号：宿主会把这个账号的 pin 发给 magpie，
-  // 请求只走这一个账号（不路由、不切换）。单账号供应商不显示这个下拉。
-  const fpAccounts = () => {
-    const seen = new Map();
-    for (const r of fpProviderRows(fpState.providerId)) {
-      const key = String(r.account || "");
-      if (!seen.has(key)) seen.set(key, { account: key, label: r.account || r.providerId });
-    }
-    return [...seen.values()];
-  };
-  const fpProviders = () => {
-    const seen = new Map();
-    for (const r of (state.data?.rows || [])) {
-      if (!seen.has(r.providerId)) seen.set(r.providerId, r.providerName || r.providerId);
-    }
-    // 名字全部来自宿主按 magpie 数据推导的 providerName，这里只处理重名：
-    // 同名时补上 ID 区分，避免用户以为列表里重复了。绝不在这里写死任何名字。
-    const count = {};
-    for (const name of seen.values()) count[name] = (count[name] || 0) + 1;
-    return [...seen].map(([id, name]) => ({ id, name: count[name] > 1 ? name + " · " + id : name }));
-  };
-  const fpModels = () => {
-    const models = new Map();
-    for (const r of fpProviderRows(fpState.providerId)) for (const m of (r.models || [])) if (!models.has(m.id)) models.set(m.id, m);
-    return [...models.values()];
-  };
+  function fpCatalog() {
+    const cat = state.jobs?.fpCatalog;
+    return cat && Array.isArray(cat.providers) ? cat.providers : [];
+  }
+  function fpFlatModels() {
+    const out = [];
+    for (const p of fpCatalog()) for (const m of (p.models || [])) out.push({ provider: p.id, providerName: p.name || p.id, model: m.id, name: m.name || m.id, efforts: Array.isArray(m.efforts) ? m.efforts : [], defaultEffort: m.defaultEffort || "" });
+    return out;
+  }
+  const fpKeyOf = (row) => row.provider + "|" + row.model;
+  function fpSelection() {
+    const list = fpFlatModels();
+    let row = list.find((x) => fpKeyOf(x) === fpState.key) || null;
+    if (!row && list.length) { row = list[0]; fpState.key = fpKeyOf(row); }
+    return row;
+  }
+  function fpEffortOf(row) {
+    const efforts = row?.efforts || [];
+    const chosen = efforts.find((e) => e.id === fpState.effort) || efforts.find((e) => e.id === row?.defaultEffort) || efforts[0] || null;
+    return chosen ? chosen.id : "";
+  }
   // 只显示供应商原名称和调用 ID；真实模型映射留在后台或专用选择菜单。
   function providerModelLabel(m) {
     const id = String(m?.apiId || m?.id || "");
@@ -3962,76 +3939,6 @@
     } catch { state.fingerprints = state.fingerprints || []; }
     return state.fingerprints;
   }
-  function fpActualKey(providerId, account, modelId) {
-    const row = fpTargetRow(providerId, account, modelId);
-    const model = (row?.models || []).find(m=>m.id===modelId || m.apiId===modelId);
-    return providerId + "||" + (model?.apiId || modelId);
-  }
-  function fpTargetRow(providerId, account, modelId) {
-    const rows = (state.data?.rows || []).filter(r => r.providerId === providerId && (r.models || []).some(m => m.id === modelId || m.apiId === modelId));
-    return rows.find(r => String(r.account || "") === String(account || "")) || (rows.length === 1 ? rows[0] : null);
-  }
-  function fpActualOf(providerId, account, modelId) {
-    const host = asMap(state.actualModels);
-    const row = fpTargetRow(providerId, account, modelId);
-    const model = (row?.models || []).find(m => m.id === modelId || m.apiId === modelId);
-    return host[fpActualKey(providerId, account, modelId)] || host[providerId + "||" + modelId] || (model && realModelSelection(row, model).current) || null;
-  }
-  function fpCandidateEntries(candidate) {
-    const combined = fpCombinedCandidate(candidate);
-    const labels = [candidate?.model, candidate?.display_name];
-    for (const values of [candidate?.models, candidate?.model_ids, candidate?.candidates]) {
-      if (Array.isArray(values)) for (const v of values) labels.push(typeof v === "string" ? v : v?.model || v?.id || v?.display_name);
-    }
-    const tokens = new Set(labels.filter(Boolean).flatMap(v => combined ? [String(v), ...String(v).split(/[+|\u002f]/)] : [String(v)]).map(v => v.trim().toLowerCase()).filter(Boolean));
-    const prefix = String(candidate?.model || "").match(/^([a-z]+-)(?=\d)/i)?.[1];
-    if (combined && prefix) for (const token of [...tokens]) if (/^\d/.test(token)) tokens.add(prefix.toLowerCase() + token);
-    const seen = new Set();
-    return (state.data?.modelLibraryEntries || []).filter(entry => {
-      const aliases = [entry.id, entry.canonicalModelId, entry.name].filter(Boolean).map(v => String(v).toLowerCase());
-      const matched = aliases.some(v => tokens.has(v) || (combined && v.includes("/") && tokens.has(v.slice(v.lastIndexOf("/") + 1))));
-      if (!matched || seen.has(entry.id)) return false;
-      seen.add(entry.id); return true;
-    });
-  }
-  function fpIsCurrent(actual, entry) {
-    return !!actual && !!entry && [entry.id, entry.canonicalModelId].filter(Boolean).includes(actual.id);
-  }
-  async function fpSetActual(providerId, account, modelId, name, candidate, selectedEntry) {
-    const entries = fpCandidateEntries(candidate);
-    const entry = selectedEntry ? entries.find(m => m.id === selectedEntry.id) : !fpCombinedCandidate(candidate) && entries[0];
-    if (!entry) { toast("请先选择一个模型库中的实际模型", "bad"); return; }
-    if (fpIsCurrent(fpActualOf(providerId, account, modelId), entry)) return;
-    const label = entry.name || entry.id;
-    const ok = await confirmAction({
-      title: "设为实际模型",
-      body: "把「" + name + "」的实际模型记为 " + label + "？之后插件比对能力与价格时会按 " + label + " 去查，而不是原模型。",
-      confirmLabel: "设为实际模型",
-      focus: "cancel",
-    });
-    if (!ok) return;
-    state.actualModels = asMap(state.actualModels);
-    const key=fpActualKey(providerId, account, modelId);
-    state.actualModels[key] = { id: entry.id, name: entry.name, at: Date.now() };
-    state.dirtyKeys.actualModels.add(key);
-    touchConfig();
-    renderFingerprint();
-    // 立刻按新的实际模型重读一次：能力、价格和样本都会跟着换。
-    toast("正在按实际模型重新读取…");
-    await refresh(true);
-    toast("已按实际模型重新读取", "good");
-  }
-  function fpClearActual(providerId, account, modelId, name) {
-    const key = fpActualKey(providerId, account, modelId);
-    const host = asMap(state.actualModels);
-    if (!host[key]) { toast("这个模型还没有指定实际模型"); return; }
-    state.actualModels = { ...host };
-    delete state.actualModels[key];
-    state.dirtyKeys.actualModels.add(key);
-    touchConfig();
-    renderFingerprint();
-    void refresh(true);
-  }
   function fpScore(result) {
     // 只显示闭集归一化值；不能将无界的原始排名分数当成百分比。
     const value = result.probability;
@@ -4043,8 +3950,6 @@
     if (candidate.combined === true || candidate.ambiguous === true) return true;
     if ([candidate.models, candidate.model_ids, candidate.candidates].some((v) => Array.isArray(v) && v.length > 1)) return true;
     const model = String(candidate.model || ""), display = String(candidate.display_name || "");
-    // 库中 gpt-6-astra/6.1-sol 是一个条目的不可区分显示名；
-    // anthropic/claude 这类正常 provider/model ID 本身不是组合。
     if (model && display !== model && display.startsWith(model + "/")) return true;
     return /[+|]|\s\/\s/.test(String(candidate.model || "")) || /[+|]|\s\/\s/.test(String(candidate.display_name || ""));
   }
@@ -4056,63 +3961,39 @@
     const labels = { scored: "已生成候选排名", partial: "部分样本候选排名", unknown: "未匹配到已知型号", ambiguous: "型号不可区分", unscorable: "有效样本不足，无法评分", not_model: "不像模型输出" };
     return labels[decision] || (decision ? "未知判定（" + decision + "）" : "未提供判定");
   }
-  function fpQueueCounts(job, total, completed) {
-    const count = (v) => Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
-    const dialogue = Array.isArray(job.dialogue) ? job.dialogue : [];
-    const inFlight = count(job.inFlight) ?? dialogue.filter((d) => d.state === "running").length;
-    const cancelled = dialogue.filter((d) => d.state === "cancelled").length;
-    return { concurrency: count(job.concurrency), inFlight, queued: count(job.queued) ?? Math.max(0, total - completed - inFlight - cancelled) };
-  }
   async function fpStart() {
     if (state.fpBusy || fpState.confirming) return;
-    const rows = fpProviderRows(fpState.providerId);
-    if (!rows.length) { toast("请先选择供应商和模型"); return; }
-    // 有账号选择时按选中的账号测；宿主会把它换成 magpie 的账号 pin，
-    // 请求只走这个账号，不路由也不切换。
-    const row = rows.find((r) => String(r.account || "") === String(fpState.effectiveAccount || ""));
-    if (!row) { toast("这个账号已经不在可选列表里，请重新选择供应商和账号"); renderFingerprint(); return; }
-    // 同一模型 ID 在不同账号可能映射到不同 API，不能借用供应商合并列表。
-    const model = (row.models || []).find((m) => m.id === fpState.modelId);
-    if (!model) { toast("这个账号现在没有所选模型，请重新选择账号和模型"); renderFingerprint(); return; }
-    const apiModel = model.apiId || model.id;
+    const row = fpSelection();
+    if (!row) { toast("还没有可测试的模型：请确认本机 DSH 的「IR连接」插件已连通"); return; }
+    const effort = fpEffortOf(row);
     const rounds = fpState.rounds;
     fpState.confirming = true;
     let ok;
     try {
       ok = await confirmAction({
         title: "开始测试",
-        body: "将在后台内置聊天网页对 " + (row.providerName || row.providerId) + (row.account ? "（" + row.account + "）" : "") + " 的「" + (model.name || model.id) + "」发 " + rounds + " 轮、共 " + (rounds * 3) + " 个请求。所有轮次进入同一全局队列，按所选账号的并发限制调度，不等待上一轮全部返回才发下一轮。测试会消耗额度，请求固定在这个账号上，不更换模型。聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。失败后不会自动重试。",
+        body: "将在本机 DSH 的默认工作区开 3 个聊天模式会话，用「" + (row.providerName || row.provider) + " / " + (row.name || row.model) + "」" + (effort ? "（思考档位 " + effort + "）" : "") + " 发 " + rounds + " 轮、共 " + (rounds * 3) + " 个数字题。会消耗该模型额度；同一轮的三个会话同时回答，下一轮在相同会话继续。测试完成后三个会话会直接归档，不会自动重试。",
         confirmLabel: "开始测试",
         focus: "cancel",
       });
     } finally { fpState.confirming = false; }
     if (!ok || state.fpBusy) return;
-    // 即使同一毫秒内重试或系统时间回拨，也不能复用失败/取消的 token。
     const priorTokens = [state.options.irFingerprint?.token, state.options.irFingerprintCancel?.of, state.jobs?.fingerprint?.token, abandonedJobs.get("fingerprint")].map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
     const token = Math.max(Date.now(), ...priorTokens) + 1;
+    const model = { provider: row.provider, model: row.model, label: row.name || row.model, ...(effort ? { reasoningEffort: effort } : {}) };
     fpState.cancelling = false;
-    state.options = { ...state.options, irFingerprint: { token, providerId: row.providerId, account: String(row.account || ""), modelId: model.id, modelApiId: apiModel, modelName: model.name, rounds } };
-    state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 1, total: rounds, roundDone: 0, roundTotal: 3, requestsDone: 0, requestsTotal: rounds * 3, stage: "start", beat: Date.now() } };
+    state.options = { ...state.options, irFingerprint: { token, ...model, rounds } };
+    state.jobs = { ...state.jobs, fingerprint: { phase: "running", token, round: 1, rounds, total: rounds, requestsDone: 0, requestsTotal: rounds * 3, stage: "start", dialogue: [], model, beat: Date.now() } };
     state.fpBusy = true;
     markPending("fingerprint", token);
-    // 先画运行态并启动轮询，再等待 options.set；宿主尚未发布 job 时 pending
-    // 会保住本地 token，取消按钮不会被一份旧 jobs.js 抹掉。
     renderFingerprint();
     clearTimeout(jobPollTimer);
     pollJobs();
     toast("正在启动测试…");
     try {
-      if (!window.IRFingerprintPage?.launch) throw new Error("测试用的脚本没有加载，请重新打开插件页面");
-      await window.IRFingerprintPage.launch({
-        request: state.options.irFingerprint,
-        setOptions: async (request) => {
-          state.options = { ...state.options, irFingerprint: request };
-          const saved = await flushSave(false);
-          if (!saved) throw new Error("启动请求没有保存成功");
-        },
-      });
+      const saved = await flushSave(false);
+      if (!saved) throw new Error("启动请求没有保存成功");
     } catch (err) {
-      // 取消或新一轮启动后的迟到异常，不能把界面拉回旧失败态。
       if (Number(abandonedJobs.get("fingerprint") || 0) >= token || Number(state.jobs?.fingerprint?.token) !== token) return;
       pendingJobs.delete("fingerprint");
       abandonedJobs.set("fingerprint", token);
@@ -4127,24 +4008,16 @@
     if (!job || !["error", "timeout"].includes(job.phase) || state.fpBusy || fpState.confirming) return;
     const request = state.options.irFingerprint;
     if (request && Number(request.token) === Number(job.token)) {
-      fpState.providerId = request.providerId;
-      fpState.modelId = request.modelId;
-      fpState.account = String(request.account || "");
-      fpState.effectiveAccount = fpState.account;
+      fpState.key = String(request.provider || "") + "|" + String(request.model || "");
+      fpState.effort = String(request.reasoningEffort || "");
       fpState.rounds = [1, 2, 3].includes(Number(request.rounds)) ? Number(request.rounds) : 1;
     }
-    // 只由用户点击进入，同样先确认额度；取消确认不发任何请求。
     await fpStart();
   }
-  // 取消正在跑的测试：页面立即恢复测试前的样子，取消意图同时写进 options。
-  // 宿主可能正 await 着，magpie 也会因为 options.set 重启宿主；新宿主看到
-  // 取消 token 会把这次测试按「已取消」收尾，旧宿主在飞的请求随 dispose 中断。
+  // 取消正在跑的测试：取消意图写进 options，宿主轮询时看到就会请求 DIC 中断并归档。
   function fpCancel() {
-    window.IRFingerprintPage?.cancel();
     const job = state.jobs?.fingerprint || {};
     const token = Number(job.token) || 0;
-    // 取消永远要有反应。以前这里在阶段不是「运行中」时直接返回，按了取消
-    // 界面一点变化都没有，看起来就是完全没生效；没有在跑的测试也要说清楚。
     if (!token) {
       fpState.cancelling = false;
       clearTimeout(fpState.cancelTimer);
@@ -4152,8 +4025,6 @@
       toast("现在没有正在跑的测试，不用取消");
       return;
     }
-    // 本地立刻丢弃这次运行：宿主之后补写的同一 token 结果也会被 abandoned
-    // 机制忽略，界面不会再被一条迟到的「正在运行」拉回测试中。
     abandonedJobs.set("fingerprint", token);
     pendingJobs.delete("fingerprint");
     const next = { ...state.jobs };
@@ -4164,12 +4035,9 @@
     clearTimeout(fpState.cancelTimer);
     clearTimeout(jobPollTimer);
     renderFingerprint();
-    // 取消意图写进 options：宿主可能正 await 着，magpie 也会因为 options.set
-    // 重启宿主；新宿主看到取消 token 会把这次测试按「已取消」收尾，旧宿主在飞
-    // 的请求随 dispose 中断。
     state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: token } };
     void flushSave(false).then(() => { pollJobs(); });
-    toast("已取消测试，已经发出去的请求会尽快中断", "good");
+    toast("已取消测试，DIC 会中断当前回答并把三个会话归档", "good");
   }
   // 手动更新参考库：下载到临时文件再替换，失败不动旧缓存。
   async function fpBankRefresh() {
@@ -4196,120 +4064,96 @@
   function renderFingerprint() {
     const box = $("#fingerprint");
     if (!box) return;
-    const rows = state.data?.rows || [];
-    if (!rows.length) {
-      box.innerHTML = '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">等续航估算读出账号后，这里会列出已启用的模型。</span></div>';
-      return;
-    }
-    if (!fpProviders().some((p) => p.id === fpState.providerId)) {
-      fpState.providerId = rows[0].providerId;
-      fpState.modelId = (rows[0].models || [])[0]?.id || "";
-    }
-    const models = fpModels();
-    if (models.length && !models.some((m) => m.id === fpState.modelId)) fpState.modelId = models[0].id;
-    const accounts = fpAccounts();
-    // 只做临时回退，不写回 fp.account：用户保存的账号可能只是暂时停用，
-    // 恢复后要重新选中它，不能被一次渲染悄悄改成第一个账号。
-    fpState.effectiveAccount = accounts.some((a) => a.account === fpState.account)
-      ? fpState.account : (accounts[0]?.account || "");
+    const models = fpFlatModels();
     const job = state.jobs?.fingerprint || {};
     const bankJob = state.jobs?.fpbank || {};
     const bankBusy = bankJob.phase === "running";
     const running = job.phase === "running" || fpState.cancelling;
     const records = state.fingerprints || [];
-    const providerOptions = fpProviders().map((p) => '<option value="' + esc(p.id) + '"' + (p.id === fpState.providerId ? " selected" : "") + '>' + esc(p.name) + '</option>').join("");
-    const modelOptions = models.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === fpState.modelId ? " selected" : "") + '>' + esc(providerModelLabel(m)) + '</option>').join("");
-    const accountField = accounts.length > 1
-      ? '<label class="fp-field">账号<select id="fpAccount" title="测试会固定在这个账号上">' + accounts.map((a) => '<option value="' + esc(a.account) + '"' + (a.account === fpState.effectiveAccount ? " selected" : "") + '>' + esc(a.label) + '</option>').join("") + '</select></label>'
-      : "";
-    const jobModel = job.modelId ? rows.flatMap((r) => r.models || []).find((m) => m.id === job.modelId) : null;
-    const jobProviderName = job.providerId ? (rows.find((r) => r.providerId === job.providerId) || {}).providerName || job.providerId : "";
-    // 这里拼的是纯文本，最后由 esc(progressText()) 统一转义，别重复转义。
-    const jobLabel = (jobProviderName || "") + (jobModel ? " · " + (jobModel.name || jobModel.id) : (job.modelName ? " · " + job.modelName : ""));
-    // 所有轮次共享队列；轮号只用于定位样本，不暗示按轮串行。
-    const roundTotal = Number(job.total) || fpState.rounds;
-    const answered = Number(job.requestsDone) || 0, asked = Number(job.requestsTotal) || roundTotal * 3;
-    const counts = fpQueueCounts(job, asked, answered);
-    const queueText = " · 全局跨轮队列 " + asked + " 个请求 / " + roundTotal + " 轮" +
-      " · 账号并发上限 " + (counts.concurrency == null ? "待核对" : counts.concurrency) +
-      " · 排队 " + counts.queued + " · 请求中 " + counts.inFlight + " · 已完成 " + answered + " / " + asked;
-    const beat = Number(job.beat || job.updatedAt || 0);
-    const quietMs = beat ? Date.now() - beat : 0;
-    const recovering = running && !fpState.cancelling && quietMs > 15000;
+    const bankHead = '<span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
+      '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button>';
+    const openRecord = fpState.open == null ? (records[0] || null) : (records.find((r) => r.at === fpState.open) || null);
+    if (!models.length) {
+      box.innerHTML = '<section class="fp-card"><div class="fp-head"><h2>模型指纹</h2><div class="fp-head-side">' + bankHead + '</div></div>' +
+        '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">先在本机 DSH 启用「IR连接」（DIC）插件并完成连通测试；连上后这里会列出 DSH 可用的模型和思考档位。</span></div></section>' +
+        (openRecord ? fpResultCard(openRecord) : "") + (records.length ? fpHistoryCard(records) : "");
+      return;
+    }
+    const selected = fpSelection();
+    const effort = fpEffortOf(selected);
+    let optionsHtml = "";
+    for (const p of fpCatalog()) {
+      const opts = (p.models || []).map((m) => {
+        const key = fpKeyOf({ provider: p.id, model: m.id });
+        return '<option value="' + esc(key) + '"' + (selected && fpKeyOf(selected) === key ? " selected" : "") + '>' + esc(providerModelLabel(m)) + '</option>';
+      }).join("");
+      if (opts) optionsHtml += '<optgroup label="' + esc(p.name || p.id) + '">' + opts + '</optgroup>';
+    }
+    const efforts = selected?.efforts || [];
+    const effortOptions = efforts.length
+      ? efforts.map((e) => '<option value="' + esc(e.id) + '"' + (e.id === effort ? " selected" : "") + '>' + esc(e.name || e.id) + '</option>').join("")
+      : '<option value="">默认</option>';
+    const stage = job.stage || "";
+    const round = Number(job.round) || 1, rounds = Number(job.rounds || job.total) || fpState.rounds;
+    const answered = Number(job.requestsDone) || 0, asked = Number(job.requestsTotal) || rounds * 3;
+    const jobModel = job.model || null;
+    const jobLabel = jobModel ? ((jobModel.label || jobModel.model || "") + (jobModel.reasoningEffort ? " · 思考 " + jobModel.reasoningEffort : "")) : "";
     const progressText = () => {
-      if (fpState.cancelling) return "正在取消，已发出的请求会尽快中断…";
-      if (job.stage === "start") return "正在等待插件后台稳定后启动测试；尚未发题，可取消…" + queueText;
-      if (job.stage === "chat") return job.detail || "正在创建隔离后台聊天；尚未发送题目…";
-      if (job.stage === "preflight") return "正在向 magpie 核对账号和模型…";
-      if (job.stage === "bank") return (job.bankCached || fpBankLabel())
-        ? "正在读取本地参考数据；普通测试不会联网更新。"
-        : "首次测试需要下载约 6.7 MB 的参考数据，之后只走本地缓存；手动点“更新参考数据”才会联网更新。";
-      if (job.detail && job.stage !== "sample") return job.detail + queueText;
-      const states = { pending: "排队", queued: "排队", running: "请求中", done: "已返回", failed: "失败", cancelled: "已取消" };
-      const sampleNote = job.stage === "sample" && job.sample
-        ? " · 样本定位：第 " + (Number(job.roundIndex || job.round) || 1) + " 轮，题 " + Number(job.sample) + (states[job.sampleState] || "") +
-          (Number(job.attempt) > 1 ? "（第 " + Number(job.attempt) + " 次尝试）" : "") : "";
-      return "正在后台聊天测试" + (jobLabel ? "：" + jobLabel : "") +
-        queueText +
-        sampleNote +
-        (Number(job.failed) ? "（" + Number(job.failed) + " 条失败）" : "") +
-        (job.bankAt ? " · 参考数据 " + (fmtTime(job.bankAt) || "") : "");
+      if (fpState.cancelling) return "正在取消，DIC 会中断当前回答并把三个会话归档…";
+      if (stage === "start") return "正在确认 IR连接 连通，并把请求模型、思考档位、测试内容交给 DIC…";
+      if (stage === "bank") return "正在读取本地参考数据；普通测试不会联网更新。";
+      if (stage === "open") return "DIC 正在默认工作区创建 3 个聊天模式会话…";
+      if (stage === "ask") return "第 " + round + " / " + rounds + " 轮 · DIC 正在 3 个聊天会话里作答 · 已完成 " + answered + " / " + asked + " 个请求" + (jobLabel ? " · " + jobLabel : "");
+      if (stage === "archive") return "比对完成，IR 已通知 DIC 结束，正在归档三个会话…";
+      if (stage === "done") return "测试结束";
+      return "正在等待 DIC…" + (jobLabel ? " · " + jobLabel : "");
     };
     const progress = running
-      ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span><span class="fp-progress-text">' + esc(progressText()) + '</span>' +
-        (recovering ? '<span class="dim">插件后台 ' + Math.round(quietMs / 1000) + ' 秒没有回音，仍在等待后台进度；可取消测试</span>' : "") + '</div>'
+      ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span><span class="fp-progress-text">' + esc(progressText()) + '</span></div>'
       : job.phase === "cancelled" ? '<div class="fp-progress"><span class="dim">上次测试已取消</span></div>'
       : ["error", "timeout"].includes(job.phase) ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + ' <span>不会自动重试。</span><button class="btn" id="fpRetry" type="button">重试测试</button></div>' : "";
-    const latest = records[0] || null;
-    const openRecord = fpState.open == null ? latest : records.find((r) => r.at === fpState.open) || null;
-    const selectedActual = fpActualOf(fpState.providerId, fpState.effectiveAccount, fpState.modelId);
+    const dialogue = Array.isArray(job.dialogue) ? job.dialogue : [];
+    const dialogueHtml = dialogue.length ? '<div class="fp-dialogue"><h3>测试内容与结果（' + dialogue.length + ' 条）</h3>' + dialogue.map((d) => {
+      const name = { running: "等待回答", done: "已返回", failed: "未成功", cancelled: "已中断", queued: "排队中" }[d.state] || "准备中";
+      const answer = d.state === "done" ? (d.answer || "（空回答）") : (d.error || name);
+      return '<details class="fp-turn"><summary>第 ' + esc(d.round) + ' 轮 · 题 ' + (Number(d.slot) + 1) + ' · ' + name + '</summary>' +
+        '<p><b>测试内容：</b>' + esc(d.prompt || "") + '</p>' +
+        '<p><b>测试结果：</b>' + esc(answer) + '</p></details>';
+    }).join("") + '</div>' : "";
     box.innerHTML =
       '<section class="fp-card">' +
-        '<div class="fp-head"><h2>模型指纹</h2>' +
-          '<div class="fp-head-side"><span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
-          '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button></div>' +
-        '</div>' +
-        '<p class="setting-note">在后台内置聊天网页发送数字题，与参考数据比对。默认 1 轮，每轮 3 个请求，会消耗额度。所有轮次共享全局队列，按所选账号的并发限制调度，不按轮串行等待。测试前先核对账号和模型；聊天列表未列出的模型会通过本机 magpie 的 Messages 接口指定。不会切换账号或模型，响应不符立即停止。失败后可手动重试并再次确认额度，不会自动重试。</p>' +
+        '<div class="fp-head"><h2>模型指纹</h2><div class="fp-head-side">' + bankHead + '</div></div>' +
+        '<p class="setting-note">通过本机 DSH 的「IR连接」（DIC）插件测试：IR 把所选模型、思考档位和测试内容交给 DIC，DIC 在默认工作区开 3 个聊天模式会话作答，回答原样交回，由本地参考库比对。每轮 3 个请求，默认 1 轮，可设 2–3 轮并在同一会话继续；全部结束后三个会话直接归档。会消耗额度，失败不自动重试。测试前不会改动 magpie 的任何配置。</p>' +
         '<div class="fp-controls">' +
-          '<label class="fp-field">供应商<select id="fpProvider">' + providerOptions + '</select></label>' +
-          '<label class="fp-field">模型<select id="fpModel">' + modelOptions + '</select></label>' +
-          accountField +
+          '<label class="fp-field">模型（DSH）<select id="fpModel">' + optionsHtml + '</select></label>' +
+          '<label class="fp-field">思考档位<select id="fpEffort"' + (efforts.length ? "" : " disabled") + '>' + effortOptions + '</select></label>' +
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
           (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
         '</div>' +
-        (selectedActual ? '<p class="fp-pin">当前实际模型设置为：<b>' + esc(selectedActual.name || selectedActual.id) + '</b></p>' : "") +
-        progress + '<div id="fpDialogue" aria-live="polite"></div>' +
+        (selected ? '<p class="fp-pin">将请求：<b>' + esc((selected.providerName || selected.provider) + " / " + (selected.name || selected.model)) + '</b>' + (effort ? ' · 思考档位 <b>' + esc(effort) + '</b>' : ' · 默认思考档位') + '</p>' : "") +
+        progress + dialogueHtml +
       '</section>' +
       (openRecord ? fpResultCard(openRecord)
         : '<div class="empty-card"><span class="t">还没有测试结果</span><span class="d">选定模型后点「开始测试」，完成后这里会列出与参考数据最相似的前 10 个模型。测试前不会改动 magpie 的任何配置。</span></div>') +
       (records.length ? fpHistoryCard(records) : "");
-    const selectedModel = models.find((m) => m.id === fpState.modelId);
-    const actualModel = fpActualOf(fpState.providerId, fpState.effectiveAccount, fpState.modelId);
-    const dialogueModelName = actualModel?.name || actualModel?.id || selectedModel?.name || selectedModel?.id;
-    window.IRFingerprintPage?.renderDialogue(document.getElementById("fpDialogue"), job, dialogueModelName);
   }
   function fpResultCard(record) {
     const results = Array.isArray(record.results) ? record.results : [];
-    const actual = fpActualOf(record.providerId, record.account, record.modelId);
     const rows = results.map((r, i) => {
       const combined = fpCombinedCandidate(r);
-      const entries = fpCandidateEntries(r);
-      const isActual = !combined && entries.some(entry => fpIsCurrent(actual, entry));
-      return '<div class="fp-result' + (isActual ? " on" : "") + '">' +
+      return '<div class="fp-result">' +
         '<span class="rank">' + (i + 1) + '</span>' +
         '<span class="who"><b>' + esc(fpCandidateName(r)) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
         '<span class="score">' + esc(fpScore(r)) + (r.rounds > 1 ? '<span class="dim"> ' + r.rounds + ' 轮</span>' : "") + '</span>' +
-        '<button class="btn' + (isActual ? "" : " primary") + '" type="button" data-fp-actual="' + esc(record.at + "|" + i) + '"' + (isActual ? " disabled" : "") + '>' + (isActual ? "已是当前模型" : "设为实际模型") + '</button>' +
         '</div>';
     }).join("");
     const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
     return '<section class="fp-card">' +
-      '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
-      '<p class="setting-note">相似度仅表示参考库内的匹配程度，不代表实际型号已确认，也不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型；设为实际模型时请先选择具体型号，再确认保存。</p>' +
-      (actual ? '<div class="fp-actual">当前实际模型：<b>' + esc(actual.name || actual.id) + '</b> <button class="btn" type="button" data-fp-actual-clear="' + esc(record.providerId + "|" + record.account + "|" + record.modelId) + '">取消</button></div>' : "") +
+      '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + (record.reasoningEffort ? ' · 思考档位 ' + esc(record.reasoningEffort) : "") + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
+      '<p class="setting-note">相似度仅表示参考库内的匹配程度，不代表实际型号已确认，也不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型。</p>' +
       (results.length ? '<div class="fp-results">' + rows + '</div>' : '<p class="setting-note">这一轮没有得出可比对的模型：' + esc(fpDecisionName(record.decision)) + '。</p>') +
-      (samples ? '<div class="fp-samples"><span class="dim">每轮回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
+      (samples ? '<div class="fp-samples"><span class="dim">每次回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
       '</section>';
   }
   function fpHistoryCard(records) {
@@ -4318,7 +4162,7 @@
       return '<div class="fp-history-row' + (fpState.open === r.at ? " on" : "") + '">' +
         '<button class="fp-history-main" type="button" data-fp-open="' + esc(r.at) + '">' +
           '<span class="when">' + esc(fmtTime(r.at) || "") + '</span>' +
-          '<span class="who">' + esc(r.providerId) + ' · ' + esc(r.modelName || r.modelId) + (r.account ? '<span class="dim"> · ' + esc(r.account) + '</span>' : "") + '</span>' +
+          '<span class="who">' + esc(r.providerId) + ' · ' + esc(r.modelName || r.modelId) + (r.reasoningEffort ? '<span class="dim"> · 思考 ' + esc(r.reasoningEffort) + '</span>' : "") + '</span>' +
           '<span class="out">' + esc(fpDecisionName(r.decision) + (top ? " · " + fpCandidateName(top) : "")) + '</span>' +
           '<span class="dim">' + esc(r.rounds + " 轮") + '</span>' +
         '</button>' +
@@ -4332,20 +4176,10 @@
       '</section>';
   }
   $("#fingerprint").addEventListener("change", (e) => {
-    const prov = e.target.closest("#fpProvider");
-    if (prov) {
-      if (state.jobs?.fingerprint?.phase === "running") fpCancel();
-      fpState.providerId = prov.value;
-      fpState.modelId = fpModels()[0]?.id || "";
-      fpState.account = fpAccounts()[0]?.account || "";
-      store.set("fp.provider", fpState.providerId); store.set("fp.model", fpState.modelId); store.set("fp.account", fpState.account);
-      renderFingerprint();
-      return;
-    }
     const model = e.target.closest("#fpModel");
-    if (model) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.modelId = model.value; store.set("fp.model", model.value); renderFingerprint(); return; }
-    const account = e.target.closest("#fpAccount");
-    if (account) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.account = account.value; store.set("fp.account", fpState.account); renderFingerprint(); return; }
+    if (model) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.key = model.value; fpState.effort = ""; store.set("fp.modelKey", fpState.key); store.set("fp.effort", ""); renderFingerprint(); return; }
+    const effort = e.target.closest("#fpEffort");
+    if (effort) { fpState.effort = effort.value; store.set("fp.effort", fpState.effort); renderFingerprint(); return; }
     const rounds = e.target.closest("#fpRounds");
     if (rounds) { fpState.rounds = [1, 2, 3].includes(Number(rounds.value)) ? Number(rounds.value) : 1; store.set("fp.rounds", fpState.rounds); }
   });
@@ -4354,34 +4188,6 @@
     if (e.target.closest("#fpRetry")) { fpRetry(); return; }
     if (e.target.closest("#fpCancel")) { fpCancel(); return; }
     if (e.target.closest("[data-fp-bank]")) { fpBankRefresh(); return; }
-    const actual = e.target.closest("[data-fp-actual]");
-    if (actual) {
-      const [at, index] = actual.dataset.fpActual.split("|");
-      const record = (state.fingerprints || []).find((r) => r.at === Number(at));
-      const candidate = record && (record.results || [])[Number(index)];
-      if (!record || !candidate || actual.disabled) return;
-      if (fpCombinedCandidate(candidate)) {
-        const entries = fpCandidateEntries(candidate);
-        if (!entries.length) { toast("模型库暂未收录这些候选，请在续航估算中搜索并选择实际模型", "bad"); return; }
-        const current = fpActualOf(record.providerId, record.account, record.modelId);
-        openMenu(actual, [{ label: "请选择具体实际模型", disabled: true }, ...entries.map(entry => ({
-          label: (entry.name || entry.id) + " · " + entry.id + (fpIsCurrent(current, entry) ? " · 已是当前模型" : ""),
-          disabled: fpIsCurrent(current, entry),
-          pick: () => { void fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate, entry); },
-        }))]);
-        return;
-      }
-      await fpSetActual(record.providerId, record.account, record.modelId, record.modelName || record.modelId, candidate);
-      renderFingerprint();
-      return;
-    }
-    const clear = e.target.closest("[data-fp-actual-clear]");
-    if (clear) {
-      const [pid, acc, mid] = clear.dataset.fpActualClear.split("|");
-      fpClearActual(pid, acc, mid, mid);
-      renderFingerprint();
-      return;
-    }
     const open = e.target.closest("[data-fp-open]");
     if (open) { fpState.open = fpState.open === Number(open.dataset.fpOpen) ? null : Number(open.dataset.fpOpen); renderFingerprint(); return; }
     const del = e.target.closest("[data-fp-del]");
@@ -4393,11 +4199,10 @@
       state.options = { ...state.options, irFingerprintAction: { token: Date.now(), action: "delete", at: Number(del.dataset.fpDel) } };
       touchConfig();
       renderFingerprint();
-      toast("已删除这条测试记录");
+      toast("已删除测试记录");
       return;
     }
-    const clearAll = e.target.closest("[data-fp-clear]");
-    if (clearAll) {
+    if (e.target.closest("[data-fp-clear]")) {
       const ok = await confirmAction({ title: "清空测试记录", body: "确定清空全部 " + (state.fingerprints || []).length + " 条测试记录吗？", confirmLabel: "清空" });
       if (!ok) return;
       state.fingerprints = [];
@@ -4407,6 +4212,7 @@
       toast("已清空测试记录");
     }
   });
+
 
   // ── 上下文压缩：本机保存的模型清单 ───────────────────
   // 勾选键用 Magpie 目录的 provider/内部模型 ID，apiId 仅供上游调用；多账号去重。
@@ -4503,7 +4309,7 @@
     const expiresAt = Number(bridge.expiresAt) || (checkedAt ? checkedAt + BRIDGE_STALE_MS : 0);
     const stale = !expiresAt || Date.now() >= expiresAt;
     const linkTest = bridge.linkTest || {};
-    const origin = linkTest.from === "magpie-ir" ? "IR" : linkTest.from === "dsh-upstream-auto-continue" ? "DSH" : "";
+    const origin = linkTest.from === "magpie-ir" ? "IR" : (linkTest.from === "dsh-ir-connect" || linkTest.from === "dsh-upstream-auto-continue") ? "DSH" : "";
     const recentTest = origin && Number(linkTest.at) > 0 ? '<p class="setting-note">最近双向测试 · ' + origin + " 发起 · " + esc(fmtTime(linkTest.at) || "") + " · " + (linkTest.phase === "verified" ? "已通过" : linkTest.phase === "testing" ? "正在验证" : "未通过（已过期）") + "</p>" : "";
     const testing = bridge.phase === "testing";
     const online = !testing && !stale && (bridge.connected === true || bridge.phase === "connected");
@@ -4512,7 +4318,7 @@
       '<button class="btn" type="button" data-bridge-test' + (testing ? ' disabled' : '') + '>' + (testing ? '<span class="rp-spin" aria-hidden="true"></span> 测试中…' : '测试连通性') + '</button></div>' +
       (bridge.checkedAt ? '<p class="setting-note">上次检查 ' + esc(fmtTime(bridge.checkedAt) || '') + (bridge.peer ? ' · ' + esc(bridge.peer) : '') + '</p>' : '') +
       recentTest + (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
-      (!online ? '<p class="setting-note warning-note">未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续由本机连接服务负责。</p>');
+      (!online ? '<p class="setting-note warning-note">未检测到「IR连接」（DIC）DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续与指纹测试由本机连接服务（IR连接）负责。</p>');
   }
   // ── 路由范围配置与最近观察记录（R20）
   // 范围是保存的配置，不是执行凭证；观察记录必须与实际动作区分。
@@ -4766,7 +4572,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       '<div class="set-group-body'+(messageOn?"":" is-off")+'"><p class="setting-note">识别包在这些字段里的错误（<code>error.message</code>、<code>detail</code>、SSE error 事件）和 400/401/402/403/404/406/409/422 状态。这里的错误关键词只用于包在这些字段里的错误，和上面的正文关键词各管各的；命中的模型会排到队尾，并计入下一次请求的暂停使用。400/403/404/422 是直接拒绝：出现一次就暂停使用 15 分钟，下次请求不再先撞同一个模型。408 超时、429 限流、5xx 和连接中断不算：magpie 自己会换下一个模型，插件不重复插手。</p>'+
       '<div class="keyword-add"><label for="newMessageKeyword">错误关键词</label><input id="newMessageKeyword" type="text" placeholder="例如：尚不支持原生工具调用"'+(messageOn?"":" disabled")+'><button class="btn" type="button" data-message-keyword-add'+(messageOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+(messageKeywords.length?messageKeywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-message-keyword-del="'+i+'" aria-label="删除错误关键词"'+(messageOn?"":" disabled")+'>×</button></span>').join(""):'<span class="setting-note">内置关键词始终生效；这里只列你额外添加的词。</span>')+'</div>'+
-      '<p class="setting-note">上游异常自动继续需要本机 DSH 连通，并以本机连接服务执行结果为准；离线时仅检测异常并记录暂停使用，不推断同文本请求是重试，不承诺当次换到别的模型。</p></div></div>'+
+      '<p class="setting-note">IR连接（上游异常自动继续）需要本机 DSH 连通，并以本机连接服务执行结果为准；离线时仅检测异常并记录暂停使用，不推断同文本请求是重试，不承诺当次换到别的模型。</p></div></div>'+
       '</section>'+
             '</div>';
     balanceSettingsColumns();

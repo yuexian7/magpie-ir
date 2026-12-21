@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.18.8";
+const VERSION = "0.19.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1845,7 +1845,7 @@ async function publishFingerprints(force) {
   await writeIfChanged(FINGERPRINTS_JS, text);
 }
 async function writeFingerprints(records) {
-  const { mutateHistory } = await import("./lib/fp-host.mjs");
+  const { mutateHistory } = await import("./lib/fp-mailbox.mjs");
   await mutateHistory(DIR, () => records.slice(0, FP_HISTORY));
 }
 
@@ -1860,7 +1860,7 @@ async function manageFingerprintAction(options) {
   await mutateState((state) => { state.lastFpAction = token; });
   try {
     if (!["clear", "delete"].includes(req.action)) return;
-    const { mutateHistory } = await import("./lib/fp-host.mjs");
+    const { mutateHistory } = await import("./lib/fp-mailbox.mjs");
     const records = await mutateHistory(DIR, current => req.action === "clear" ? [] : current.filter(r => num(r.at) !== num(req.at)));
     await updateJob("fingerprints", { phase: "done", count: records.length, updatedAt: Date.now() });
   } catch (err) {
@@ -1959,6 +1959,14 @@ async function manageBridge(options, epoch = null) {
       await updateJob("bridge", { phase: status.phase, connected: status.connected === true, peer: status.peer || "",
         checkedAt: status.checkedAt || Date.now(), verifiedAt: status.verifiedAt || 0, linkTest: status.linkTest || null, error: status.error || "",
         serviceStarted: started.started === true, running: started.running === true }, epoch);
+      try {
+        if (typeof mod.fpCatalog === "function") {
+          const catalog = await mod.fpCatalog({ pluginDir: DIR });
+          if (catalog?.ok && Number(jobsCache?.fpCatalog?.at || 0) !== Number(catalog.at || 0)) {
+            await updateJob("fpCatalog", { at: catalog.at || 0, providers: catalog.providers || [] }, epoch);
+          }
+        }
+      } catch {}
     } catch (err) {
       await updateJob("bridge", { phase: "error", connected: false, error: String(err?.message || err).slice(0, 200) }, epoch);
     } finally { if (bridgeLaunch === task) bridgeLaunch = null; }
@@ -2014,77 +2022,131 @@ export function fingerprintStartupReady(now, deadline, optionsChangedAt, bun, re
   if (bun) return Number.isFinite(optionsChangedAt) && now >= deadline && now - optionsChangedAt >= 35_000;
   return now >= deadline || replacementSettled;
 }
-async function manageFingerprint(options, run, hostEpoch, hostSignal, settled = false) {
-  const request = options?.irFingerprint, token = num(request?.token) || 0;
-  const cancelOf = num(options?.irFingerprintCancel?.of) || 0;
-  // 取消是用户唯一能按的刹车，不能被正在跑的启动任务挡住：否则要等下一个
-  // 轮询才被看到，界面上看起来就是「按了取消完全没有反应」。
-  if (!token || hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
-  // options.set can let the outgoing host see the intent before Magpie kills
-  // its process tree. Do not spawn a billable worker in that overlap window.
-  const key = hostEpoch + ":" + token;
-  const mailbox = join(DIR, ".ir-fp-mailbox", String(token));
-  if (request.transport === "page" && request.intent === "sample-v1" && cancelOf !== token && !settled
-    && !existsSync(join(mailbox, "request.json")) && !existsSync(join(mailbox, "terminal.json"))) {
-    if (!fpStartupWaiters.has(key)) {
-      // 等待期间每 5 秒写一次心跳：页面的等待超时不会把这段安全等待误判成「后台没回应」。
-      await updateJob("fingerprint", { token, phase: "running", stage: "start", requestsDone: 0, requestsTotal: request.rounds * 3, dialogue: [], beat: Date.now() }, hostEpoch);
-      const stopBeat = jobHeartbeat("fingerprint", token, hostEpoch);
-      const waiter = (async () => {
-        const deadline = Date.now() + (process.versions.bun ? 35_000 : 6000);
-        try {
-          while (true) {
-            if (hostSignal.aborted || hostEpoch !== activeHostEpoch) return;
-            const mine = ownOptions(await readJSONFile(join(options.configDir, "plugins.json")));
-            if (!mine || Number(mine.irFingerprint?.token) !== token) return;
-            // 取消、到点或替换已结束都交给下面的常规路径：取消在那边只收尾成「已取消」，不建请求也不发题。
-            const cancelled = num(mine.irFingerprintCancel?.of) === token;
-            // Bun 可能在新实例出现后仍重启整个共享进程；实例文件不能证明计费请求安全。
-            // 生产必须经过完整保护窗口，不能用「新实例」提前放行。
-            let changedAt = NaN;
-            try { changedAt = statSync(join(options.configDir, "plugins.json")).mtimeMs; } catch {}
-            const ready = fingerprintStartupReady(Date.now(), deadline, changedAt, !!process.versions.bun,
-              !process.versions.bun && startupReplacementSettled(options.configDir));
-            if (cancelled || ready) {
-              await manageFingerprint({ ...mine, configDir: options.configDir }, run, hostEpoch, hostSignal, true);
-              return;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 500));
-          }
-        } catch (err) { log.warn("fingerprint startup failed", { msg: err?.message }); }
-        finally { stopBeat(); fpStartupWaiters.delete(key); }
-      })();
-      fpStartupWaiters.set(key, waiter);
-    }
-    return;
-  }
-  if (fpServiceLaunch && cancelOf !== token) return;
+// 指纹测试：IR 生成题目并比对参考库，DIC（本机 DSH 的「IR连接」插件）在默认
+// 工作区开 3 个聊天会话执行。任务状态由常驻 bridge 进程保存；这里只负责发起、
+// 把进度写进 jobs.fingerprint、产出历史记录。宿主重启后会接着跟进同一个 token。
+let fpJobLoop = null;
+const FP_UI_POLL_MS = 700;
 
-  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
-  if (request.transport !== "page" || request.intent !== "sample-v1") {
-    const st = await loadState();
-    if (token > (num(st.lastFingerprint) || 0) && current()) {
-      await updateJob("fingerprint", { phase: "error", token, stage: "", error: "旧的测试请求已停用，请重新点「开始测试」" }, hostEpoch);
-      await markFingerprintDone(token, hostEpoch);
-    }
-    return;
-  }
-  const task = (async () => {
-    try {
-      const { managePageFingerprint } = await import("./lib/fp-host.mjs");
-      const job = await managePageFingerprint({ root: DIR, request, cancel: options.irFingerprintCancel,
-        gateway: options.fingerprintGateway || FP_GATEWAY });
-      if (!current() || !job || job.token !== token) return;
-      const previous = jobsCache?.fingerprint;
-      if (!previous || previous.token !== job.token || previous.phase !== job.phase || previous.beat !== job.beat) await updateJob("fingerprint", job, hostEpoch);
-      if (["done", "error", "cancelled"].includes(job.phase)) await markFingerprintDone(token, hostEpoch);
-    } catch {
-      if (current()) await updateJob("fingerprint", { phase: "error", token, stage: "", error: "本机的识别进程没能启动，请确认装好了 Node 再重新测试" }, hostEpoch);
-    } finally { if (fpServiceLaunch === task) fpServiceLaunch = null; }
-  })();
-  fpServiceLaunch = task;
-  await task;
+function fpModelOf(request) {
+  const provider = String(request?.provider || "").trim().slice(0, 200);
+  const model = String(request?.model || "").trim().slice(0, 200);
+  if (!provider || !model) return null;
+  const effort = typeof request?.reasoningEffort === "string" ? request.reasoningEffort.trim().slice(0, 80) : "";
+  const label = String(request?.label || request?.modelName || model).slice(0, 200);
+  return { provider, model, label, ...(effort ? { reasoningEffort: effort } : {}) };
 }
+
+function fpUiJob(job) {
+  return { token: job.token, phase: job.phase, stage: job.stage, round: job.round, rounds: job.rounds, total: job.rounds,
+    requestsDone: job.requestsDone || 0, requestsTotal: job.requestsTotal || 0, model: job.model,
+    dialogue: Array.isArray(job.dialogue) ? job.dialogue : [], decision: job.merged?.decision || "",
+    prediction: job.merged?.prediction || null, predictionName: job.merged?.predictionName || null,
+    results: job.merged?.results || [], evidence: job.merged?.evidence || null,
+    error: job.error || "", cancelRequested: job.cancelRequested === true, archive: job.archive || null,
+    bankAt: job.bankAt || null, modelId: job.model?.model || "", modelName: job.model?.label || "",
+    providerId: job.model?.provider || "" };
+}
+
+// 进度与上一次写进 jobs 的内容没变就不写盘：轮询每 700ms 一次，但磁盘几乎不写。
+async function fpMirrorJob(job, hostEpoch) {
+  const next = fpUiJob(job);
+  const prev = jobsCache?.fingerprint || {};
+  const same = prev.token === next.token && prev.phase === next.phase && prev.stage === next.stage && prev.round === next.round
+    && prev.requestsDone === next.requestsDone && (prev.error || "") === (next.error || "")
+    && Boolean(prev.cancelRequested) === Boolean(next.cancelRequested)
+    && (prev.archive?.state || "") === (next.archive?.state || "")
+    && JSON.stringify(prev.dialogue || []) === JSON.stringify(next.dialogue || []);
+  if (same && prev.phase !== "running") return;
+  if (same && Date.now() - Number(prev.beat || 0) < 5000) return;
+  await updateJob("fingerprint", { ...next, beat: Date.now() }, hostEpoch);
+}
+
+async function manageFingerprint(options, run, hostEpoch, hostSignal) {
+  const request = options?.irFingerprint, token = num(request?.token) || 0;
+  if (!token || hostEpoch !== activeHostEpoch || hostSignal.aborted) return;
+  if (fpJobLoop) return;
+  // 宿主是短命的：真正的执行状态在常驻 bridge 里，重起后同一 token 会接着跟。
+  const task = (async () => {
+    const st = await loadState();
+    if (token <= (num(st.lastFingerprint) || 0)) return;
+    await runFingerprintJob({ options, token, hostEpoch, hostSignal });
+  })().catch((err) => log.warn("fingerprint job failed", { msg: err?.message }))
+    .finally(() => { if (fpJobLoop === task) fpJobLoop = null; });
+  fpJobLoop = task;
+}
+
+async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  let cancelWanted = false;
+  // 取消与新 token 要读磁盘上的最新 options：宿主对象里的 opts 最多每 10 秒才同步一次。
+  const liveOptions = async () => { try { return ownOptions(await readJSONFile(join(options.configDir, "plugins.json"))) || null; } catch { return null; } };
+  const mod = await import("./lib/bridge-host.mjs");
+  const fail = async (message) => {
+    if (current()) await updateJob("fingerprint", { token, phase: "error", stage: "", error: String(message).slice(0, 400), dialogue: [], beat: Date.now() }, hostEpoch);
+    await markFingerprintDone(token, hostEpoch);
+  };
+  const request = options.irFingerprint;
+  const model = fpModelOf(request);
+  if (!model) return fail("这个测试请求没有指定模型，请重新选择模型后再试。");
+  const rounds = Math.max(1, Math.min(3, Math.floor(Number(request.rounds) || 1)));
+  // 先确认本机 IR连接（DIC）确实连通，再把请求模型、思考档位、测试内容交出去。
+  let connected = false;
+  for (let i = 0; i < 24 && current(); i++) {
+    const status = await mod.bridgeStatus({ pluginDir: DIR });
+    if (status.connected) { connected = true; break; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!current()) return;
+  if (!connected) return fail("本机 DSH 的「IR连接」（DIC）插件还没连通。请先在 DSH 设置里启用它并点「测试连通性」，再回来开始测试。");
+  const started = await mod.fpStart({ pluginDir: DIR, token, model, rounds });
+  if (!started.ok || !started.job) return fail(started.error === "fingerprint_busy"
+    ? "另一次指纹测试还在进行中，请等它结束或先取消那一次。"
+    : "没能把测试请求交给本机桥接服务，请重新打开插件页后再试。");
+  let job = started.job;
+  let cancelSent = false;
+  let readFailures = 0;
+  const deadline = Date.now() + rounds * 300_000 + 120_000;
+  while (current()) {
+    const live = await liveOptions();
+    if (live && (num(live.irFingerprint?.token) || 0) !== token) { await mod.fpCancel({ pluginDir: DIR, token }); return; }
+    if (live && num(live.irFingerprintCancel?.of) === token) cancelWanted = true;
+    await fpMirrorJob(job, hostEpoch);
+    if (job.phase !== "running") break;
+    if (cancelWanted && !cancelSent) { cancelSent = true; await mod.fpCancel({ pluginDir: DIR, token }); }
+    if (Date.now() > deadline) { await mod.fpCancel({ pluginDir: DIR, token }); return fail("这次指纹测试超过时限，已请求停止。"); }
+    await new Promise((r) => setTimeout(r, FP_UI_POLL_MS));
+    const next = await mod.fpStatus({ pluginDir: DIR, token });
+    if (!next.ok) { readFailures += 1; if (readFailures > 24) return fail("读不到本机桥接服务里的测试进度，这次测试已中断。"); continue; }
+    if (!next.job) return fail("本机桥接服务里的这次测试不见了（服务可能已重启），请重新开始。");
+    readFailures = 0; job = next.job;
+  }
+  if (!current()) return;
+  const liveEnd = await liveOptions();
+  if (liveEnd && (num(liveEnd.irFingerprint?.token) || 0) !== token) return;
+  // 先写历史再发布终态：页面看到 done 时指纹历史已经可读。
+  if (job.phase === "done") {
+    if (job.merged) {
+      const { fingerprintRecord } = await import("./lib/fingerprint.mjs");
+      const record = fingerprintRecord({
+        providerId: job.model.provider, account: job.model.reasoningEffort ? "思考档位 " + job.model.reasoningEffort : "",
+        modelId: job.model.model, modelName: job.model.label || job.model.model,
+        rounds: job.rounds, decision: job.merged.decision, prediction: job.merged.prediction,
+        predictionName: job.merged.predictionName, evidence: job.merged.evidence, results: job.merged.results,
+        samples: (job.dialogue || []).map((d) => ({ ok: d.ok === true, error: d.error || null, numbers: d.numbers || 0,
+          expected_count: d.expected_count || 0, ms: d.ms || 0 })),
+        bankAt: job.bankAt || null, error: job.error || null,
+      });
+      const { mutateHistory } = await import("./lib/fp-mailbox.mjs");
+      await mutateHistory(DIR, (records) => [{ ...record, requestToken: token, reasoningEffort: job.model.reasoningEffort || "" },
+        ...records.filter((r) => r?.requestToken !== token)].slice(0, FP_HISTORY));
+      await publishFingerprints(true);
+    }
+  }
+  await fpMirrorJob(job, hostEpoch);
+  await markFingerprintDone(token, hostEpoch);
+}
+
 // 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
 // 失败不动旧缓存，所以断网只是更新不成功，测试照样能用。
 // 宿主要是中途被杀，token 不会被记成已处理，下一次 boot 会自动再试一次；
@@ -2501,6 +2563,12 @@ export default function IntelligentRoutingPlugin(input, options) {
   const bridgeWatch = setInterval(() => { if (!disposed) void manageBridge(opts, hostEpoch); }, 5000);
   if (bridgeWatch.unref) bridgeWatch.unref();
   timers.push(bridgeWatch);
+
+  // 指纹测试的进度要跟得紧一些：常驻 bridge 里存着每一轮的结果，
+  // 这里只在有未完成 token 时启动一个后台循环（manageFingerprint 自己判重）。
+  const fingerprintWatch = setInterval(() => { if (!disposed) void manageFingerprint(opts, run, hostEpoch, hostAbort.signal); }, 700);
+  if (fingerprintWatch.unref) fingerprintWatch.unref();
+  timers.push(fingerprintWatch);
 
   // 手动刷新：页面把 irRefreshAt 写进 options；这里只 stat/读一个小文件。
   // 如果 magpie 在 options.set 时就重启了宿主，boot 已经把 token 记下，这里不会重复刷新。

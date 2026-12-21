@@ -9,7 +9,6 @@ import assert from "node:assert/strict";
 import { readJSON, readUsageIndex, collect } from "./lib/endurance.mjs";
 import { createModelIndex } from "./lib/model-library.mjs";
 import { BUILTIN, defaultSchemes } from "./lib/schemes.mjs";
-import { runFingerprintRun, claimRun, memoryStore, newOwner } from "./lib/fp-run.mjs";
 import { recordAvoid, readAvoid, readAvoidInfo, compactAvoid, avoidKey, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -23,84 +22,6 @@ const eq = (name, got, want) => {
   else { fail++; console.log("FAIL", name, "got", JSON.stringify(got), "want", JSON.stringify(want)); }
 };
 const HERE = dirname(fileURLToPath(import.meta.url));
-
-// ---------------------------------------------------------------- 需求 3
-{
-  // Explicit deterministic fixture: a clean release clone has no maintainer cache.
-  const lib = { models: [
-    {id:"deepseek-v4-flash",name:"DeepSeek V4 Flash",providerId:"deepseek",releaseDate:"2026-04-24"},
-    {id:"deepseek-v4.1-flash-1017",name:"DeepSeek V4.1 Flash 1017",providerId:"deepseek",releaseDate:"2026-10-17"},
-  ] };
-  const ix = createModelIndex(lib);
-  const id = (q) => ix.lookup({ id: q })?.id || null;
-  // 用户原话：deepseek-flash 一般指最新版的 deepseek flash。
-  eq("deepseek-flash 指向同族最新", id("deepseek-flash"), "deepseek-v4.1-flash-1017");
-  // 带版本号的必须精确命中，不能被"同族最新"悄悄改写价格。
-  eq("带版本号仍精确匹配", id("deepseek-v4-flash"), "deepseek-v4-flash");
-  eq("完整 ID 仍精确匹配", id("deepseek-v4.1-flash-1017"), "deepseek-v4.1-flash-1017");
-  eq("库里没有的仍然返回 null", id("totally-unknown-xyz"), null);
-}
-
-// ---------------------------------------------------------------- 需求 4
-{
-  eq("内置方案仍是 Smart", defaultSchemes()[0].name, "Smart");
-  eq("内置默认五条", BUILTIN.steps.length, 5);
-  const live = readJSON(join(homedir(), ".config", "magpie", "plugins.json"));
-  const stored = (live?.plugins || []).map((x) => x?.options?.schemes?.find((s) => s?.builtin === true)).find(Boolean);
-  if (stored) {
-    eq("内置默认等于维护者当前配置", BUILTIN.steps, stored.steps.map((s) => ({
-      billing: s.billing, account: s.account, filter: s.filter, sort: s.sort,
-    })));
-  }
-}
-
-// ---------------------------------------------------------------- 需求 5
-{
-  const analyze = (outs) => ({ decision: "scored", used_outputs: outs.length, results: [{ model: "m", display_name: "M", score: 1 }] });
-  async function makeRun(count = 1) {
-    const owner = newOwner(1);
-    const store = memoryStore();
-    const claimed = await claimRun(store, {
-      token: 7_920_000_000 + count, owner,
-      challenges: [[...Array.from({ length: count }, (_, i) => ({ prompt: "第 " + (i + 1) + " 题", expected_count: 3 }))]],
-      meta: { providerId: "p", modelId: "m", accountPin: "p/a" },
-    });
-    return { store, run: claimed.run, owner };
-  }
-  // 宿主重启：magpie 回 499 + "the agent canceled the request"。
-  {
-    const { store, run, owner } = await makeRun(1);
-    let asks = 0;
-    const out = await runFingerprintRun({
-      store, run, owner, concurrency: 1, tries: 2, analyze, retryBaseMs: 1, retryMaxMs: 2,
-      ask: async ({ index }) => {
-        asks++;
-        if (asks === 1) return {
-          ok: false, index, ms: 2, expected_count: 3, httpStatus: 499,
-          error: "HTTP 499：the agent canceled the request",
-          code: "hostrestart", retryable: true,
-        };
-        return { ok: true, index, text: "42", numbers: 1, ms: 3, response_model: "p/m" };
-      },
-    });
-    eq("499 会重试一次", asks, 2);
-    eq("499 重试后样本成功", out.samples[0].ok, true);
-  }
-  // 用户取消必须一刀两断，不能被"可重试"吞掉。
-  {
-    const { store, run, owner } = await makeRun(1);
-    let asks = 0;
-    const out = await runFingerprintRun({
-      store, run, owner, concurrency: 1, tries: 2, analyze, retryBaseMs: 1, retryMaxMs: 2,
-      ask: async ({ index }) => {
-        asks++;
-        return { ok: false, index, ms: 1, expected_count: 3, error: "已取消", code: "cancelled", retryable: false };
-      },
-    });
-    eq("取消不重试", asks, 1);
-    eq("取消不写入结果", out.samples[0].ok, false);
-  }
-}
 
 // ---------------------------------------------------------------- 需求 7
 {

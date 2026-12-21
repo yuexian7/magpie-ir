@@ -69,7 +69,7 @@ assert.equal(app.includes('k === "messageGuard" && state.settings[k] === undefin
 // ---------- 5. 本机 DSH：状态灯、离线提示、测试连通性 ----------
 assert.ok(app.includes("state.jobs?.bridge"), "连通状态来自 state.jobs.bridge");
 assert.ok(app.includes('class="bridge-lamp') && css.includes(".bridge-lamp.online") && css.includes(".bridge-lamp.error"), "状态灯要有三态");
-assert.ok(app.includes("未检测到「上游异常自动继续」DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。"), "离线安装提示文案");
+assert.ok(app.includes("未检测到「IR连接」（DIC）DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。"), "离线安装提示文案");
 assert.ok(app.includes("data-bridge-test"), "测试连通性按钮");
 assert.ok(app.includes("state.options={...state.options,irBridgeTestAt:token}"), "按钮只写 irBridgeTestAt");
 assert.ok(app.includes('markPending("bridge",token)'), "按钮要进入待回音状态");
@@ -128,12 +128,13 @@ fakeState.tab = "endurance"; bridgeApi.sync(); await flushBridge();
 assert.equal(timers.size, 0); assert.equal(jobsReads, 3);
 console.log("bridge visible-only jobs polling, expiry and lifecycle ok");
 
-// ---------- 6. 静态内嵌指纹接线 ----------
-assert.ok(html.indexOf('src="fp-launch.js"') > 0 && html.indexOf('src="fp-launch.js"') < html.indexOf('src="app.js"'), "fp-launch.js 必须在 app.js 之前");
-assert.ok(app.includes("window.IRFingerprintPage.launch({") && app.includes("setOptions: async (request)"), "确认后通过官方options发起测试");
-assert.ok(app.includes("window.IRFingerprintPage.progress(fpToken") && app.includes('inject(src, "ir-fp-progress")'), "轮询同token静态进度");
-assert.ok(app.includes('id="fpDialogue"') && app.includes('renderDialogue(document.getElementById("fpDialogue"), job, dialogueModelName)'), "内嵌题答容器委托安全渲染并传递当前实际模型");
-assert.ok(app.includes("window.IRFingerprintPage?.cancel();") && app.includes("irFingerprintCancel:"), "取消保留官方options意图");
+// ---------- 6. 指纹接线：题目与回答经本机 DSH 的 DIC 会话 ----------
+assert.ok(html.indexOf('src="fp-launch.js"') < 0, "旧的浏览器发题脚本已移除");
+assert.ok(app.includes('id="fpModel"') && app.includes('id="fpEffort"') && app.includes('id="fpRounds"'), "页面选择请求模型、思考档位与轮数");
+assert.ok(app.includes("state.options = { ...state.options, irFingerprint: { token, ...model, rounds } }"), "确认后通过官方options发起测试");
+assert.ok(app.includes("state.options = { ...state.options, irFingerprintCancel: { token: Date.now(), of: token } }"), "取消保留官方options意图");
+assert.ok(app.includes('id="fpDialogue"') === false, "题答不再由独立脚本渲染");
+assert.ok(app.includes("<b>测试内容：</b>") && app.includes("<b>测试结果：</b>"), "测试内容与测试结果分字段显示");
 assert.equal(app.includes('inject(src, "ir-fp-service")'), false, "不再导航到独立页面服务");
 
 // ---------- 7. 预览算法与 routing-core 同源 ----------

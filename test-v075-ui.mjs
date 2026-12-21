@@ -83,22 +83,18 @@ assert.ok(app.includes("primeSeenNotices();"));
 assert.ok(app.includes("settingsBefore"), "设置页只跟压缩/模型库任务重画");
 assert.ok(app.includes('renderSettings(k)'), "开关重画后焦点回到原开关");
 
-// ---------- 4. 指纹：账号 pin + 可选账号 ----------
-const fpStart = app.slice(app.indexOf("  async function fpStart()"), app.indexOf("  function fpCancel()", app.indexOf("  async function fpStart()")));
-assert.ok(fpStart.includes("fpState.effectiveAccount"));
-assert.ok(fpStart.includes("account: String(row.account || \"\")"), "指纹必须把选中的账号传给宿主");
-assert.equal(fpStart.includes('account: ""'), false);
-assert.ok(app.includes('id="fpAccount"'));
-assert.ok(app.includes("const accountField = accounts.length > 1"));
-assert.ok(app.includes("请求固定在这个账号上"));
-const worker = readFileSync("lib/fp-service.mjs", "utf8");
-const transport = readFileSync("page/fp-launch.js", "utf8");
-assert.ok(host.includes("managePageFingerprint"), "宿主只派发常驻 worker");
-assert.ok(worker.includes("preflightFingerprint"));
-assert.ok(worker.includes("accountPin:pinned.pin"));
-assert.ok(worker.includes("requirePin:true"));
-assert.ok(transport.includes("intent: 'sample-v1'"));
-assert.equal(/location[.]assign|fetch[(]|WebSocket/.test(transport), false, "静态页不发送网络或导航");
+// ---------- 4. 指纹：请求模型 + 思考档位交给本机 DIC 会话 ----------
+const fpStart = app.slice(app.indexOf("  async function fpStart()"), app.indexOf("  async function fpRetry()", app.indexOf("  async function fpStart()")));
+assert.ok(fpStart.includes("fpState.rounds"), "指纹必须把所选轮数传给宿主");
+assert.ok(fpStart.includes("provider: row.provider, model: row.model"), "指纹必须把请求模型传给宿主");
+assert.ok(fpStart.includes("reasoningEffort: effort"), "指纹必须把思考档位传给宿主");
+assert.ok(app.includes('id="fpModel"'));
+assert.ok(app.includes('id="fpEffort"'));
+assert.equal(app.includes('id="fpAccount"'), false, "不再按 magpie 账号选择");
+assert.ok(host.includes("runFingerprintJob"), "宿主跟进常驻 bridge 里的测试任务");
+assert.ok(host.includes("mod.fpStart("), "宿主把请求交给本机桥接服务");
+assert.ok(host.includes("mod.fpCancel("), "宿主可以取消这次测试");
+assert.ok(host.includes("loadFpDetector") === false, "参考库由 bridge 进程加载");
 
 // ---------- 5. 启用目录：providers.json 监视 + 纯用量供应商 ----------
 assert.ok(host.includes("PROVIDERS_POLL_MS"));

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const dir = fileURLToPath(new URL("./research/preview/", import.meta.url));
 mkdirSync(join(dir, "_magpie"), { recursive: true });
-for (const f of ["app.css", "classification.js", "fp-launch.js", "app.js", "data.js", "data-version.js"]) copyFileSync(join("page", f), join(dir, f));
+for (const f of ["app.css", "classification.js", "app.js", "data.js", "data-version.js"]) copyFileSync(join("page", f), join(dir, f));
 
 writeFileSync(join(dir, "_magpie", "bridge.js"), `
 window.__OPTS__ = (function () { try { return JSON.parse(localStorage.getItem("preview.opts") || "{}"); } catch (e) { return {}; } })();
