@@ -1095,3 +1095,44 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 
 - 改「全选」类语义时，先问清楚是「当前视图」还是「整体集合」；这个面板两者都有（顶层=整体，小全选=自己那一片）。
 - 用 `vm` 切片跑宿主函数时，token 必须单调递增：`manageGroupEdit` 用 `token <= st.lastGroupEdit` 判重放，一直用同一个 token 会让第二次调用静默返回。
+
+---
+
+## 0.20.3 模型库刷新容错与额度记录去重
+
+### 为什么「刷新模型库」看起来那么难
+
+它本来就是「请求一次接口 → 把 JSON 存下来」：`downloadModelLibrary` 只有一个 fetch，`ensureModelLibrary` 把正文 `normalizeModelLibrary` 之后原子写 `.ir-model-library.json`。真正让它显得复杂的是**外围的可靠性外壳**：独立 worker 进程（宿主被 magpie 重启也不打断下载）、跨宿主锁、单调 token 闸门、进度兜底文件、重试预算。
+
+2026-12-22 23:33 那次失败的真实原因不是存 JSON，而是 `fetch failed · UND_ERR_CONNECT_TIMEOUT`：undici 的默认连接超时是 10 秒，连不上 deepsuck.icu 就直接抛。同一台机器几分钟后同一地址是 200 / 4.4 MB / 2.3 秒。也就是说这是一次网络抖动，而旧逻辑把它当成了「这次刷新失败」：只重试一次（30 秒后），失败两次就进 30 分钟冷却。
+
+另一个放大器是文案：worker 把真实原因写在 stderr（`.ir-library-worker-<token>.log`），宿主判死时只看 pid 和锁心跳，于是页面写「下载进程 pid=23860 已退出，已 6 秒没有进度」。用户没法判断是网络、上游还是插件。
+
+修的思路：
+
+1. **在下载层重试连接类失败**。`LIBRARY_RETRYABLE_CODES` 只收连接/DNS 类错误，且只在「一个字节都没收到」时重试（拿到半截正文再重来不稳妥），最多三轮（原始 + 2 次），总超时预算按已用时间扣减，不给用户偷偷加时。HTTP 4xx/5xx、响应不合法、半截正文一律只请求一次——重试它们只会把错误放大成等待。
+2. **判死时把 worker 的原因带出来**。`readLibraryWorkerNote` 读 stderr 最后一行，去掉 `[library-worker]` 前缀，截断 200 字，拼成 `…；worker 记录：<原因>；旧缓存保留`。这个函数在 `manageModelLibrary` 之前定义，而几个测试用 `vm` 从 `async function manageModelLibrary(` 切片执行，所以调用处必须 `typeof readLibraryWorkerNote === "function"` 保护。
+3. **进度说人话**。上游不返回 `content-length`（chunked），所以 `totalBytes` 长期为 null、百分比永远算不出来，只能显示「已接收 X KB」。现在到 MB 换单位，重试时显示「连接中断，正在重试」，避免 0 KB 干等像卡死。
+
+### 额度记录：功能有效，但被自己的噪声淹没
+
+`irQuotaRecord` 一直在写（最后一次快照就是当前时间，能学出 93 个样本），问题在写入密度：magpie 大约每 40 秒刷新一次额度，每次 `readAt` 都前进，而旧 `recordQuotaSnapshot` 只按 `at > prev.at` 去重——于是「余额、计数器、额度上限、重置周期全都没变」的一拍也会存一份。
+
+实测这份状态：`irQuotaRecord` 和 `quotaLearning` 各 5000 条（都顶到上限），其中 4718 条是纯重复点，只覆盖最近一天；两项序列化各 2 MB，`.ir-state.json` 6 MB，而且每次刷新都整份重写。
+
+- 新规则：完全没变化的一拍不写。判据是余额、`requests` 计数器、`total`、`epoch` 全等且两边都不 `dirty`。这类点 Δ额度=0，`learnQuotaIntervals` 本来就学不出区间，删掉是**语义无损**的。
+- `dirty`（充值/签到）必须保留：它标记新区间的起点，去重掉会让整段区间错位。
+- 老数据一次性压缩：`compactQuotaSnapshots` 按同一判据删相邻重复点，日志记 `quota.compact`，幂等。
+- 真实回放：5000 → 385 条，覆盖 1 天 → 30 天，可学样本 93 → 93；这份状态 6.0 MB → 0.46 MB。
+
+### 测试与验收
+
+- 129 个测试全绿；新增 `test-library-connect-retry.mjs`、`test-library-worker-note.mjs`、`test-quota-dedupe.mjs`。
+- 用真实 `.ir-library-worker-1797953608631.log` 验证：新文案确实是 `…；worker 记录：下载失败：模型库更新失败：fetch failed · UND_ERR_CONNECT_TIMEOUT`。
+- 用真实 `.ir-state.json` 回放验证去重与压缩的实际收益（见上）。
+
+### 以后注意（防回归）
+
+- 给「有独立 worker 进程」的任务排查失败，先看 worker 自己的日志，不要只看宿主的 pid/锁判断——宿主看到的只是「进程没了」。
+- 任何「周期性采样写入状态」的模块都必须按「信息量」去重，不能只按时间戳；否则上限会被噪声吃光，保留策略形同虚设。
+- `vm` 切片执行宿主函数时，切片起点之前的函数不在作用域里，调用它们要么把切片点前移，要么 `typeof` 保护。

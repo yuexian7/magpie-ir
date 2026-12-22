@@ -4975,7 +4975,10 @@
       '<div class="set-row"><div class="lbl"><b>日志</b><span>记录所有插件动作与时间；上限 10000 条，满了先删最旧的 5000 条</span></div><button class="btn" type="button" data-open-log-dir>打开日志文件夹</button></div>' +
       '</div></section>';
     let progress="等待下载";
-    if(job.phase==="downloading")progress="已接收 "+Math.round((job.receivedBytes||0)/1024)+" KB"+(job.totalBytes?" / "+Math.round(job.totalBytes/1024)+" KB":"");
+    // 上游不返回 content-length，所以多数时候只有「已接收」没有总量；
+    // 到 MB 就换单位，别让用户读一串五位数 KB。
+    const sizeText=(bytes)=>{const kb=(Number(bytes)||0)/1024;return kb>=1024?(kb/1024).toFixed(1)+" MB":Math.round(kb)+" KB";};
+    if(job.phase==="downloading")progress=(job.retrying&&!(job.receivedBytes>0)?"连接中断，正在重试 · ":"已接收 ")+sizeText(job.receivedBytes)+(job.totalBytes?" / "+sizeText(job.totalBytes):"");
     else if(job.phase==="parsing")progress="正在解析";
     else if(job.phase==="cancelled")progress="已取消，继续使用原有数据";
     else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");

@@ -41,7 +41,7 @@ import { GROUP_SETTINGS } from "./lib/group-settings.mjs";
 import { orderNativeGroups } from "./lib/group-order.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { readNativeModelImages } from "./lib/native-image-catalog.mjs";
-import { emptyQuotaLearning, quotaUsageCounters, recordQuotaSnapshot, learnQuotaIntervals } from "./lib/quota-learning.mjs";
+import { emptyQuotaLearning, quotaUsageCounters, recordQuotaSnapshot, learnQuotaIntervals, compactQuotaSnapshots } from "./lib/quota-learning.mjs";
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.2";
+const VERSION = "0.20.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1017,6 +1017,12 @@ async function refresh(options, reason, readOpts = {}) {
     const learning = magpieQuotaRead && st.quotaLearning?.version === 1 ? structuredClone(st.quotaLearning) : null;
     // IR 记录关掉后不再记录，但旧快照仍按保留月数裁剪：状态文件不会无限长。
     const irState = st.irQuotaRecord?.version === 1 ? structuredClone(st.irQuotaRecord) : (irQuotaRecord ? emptyIrQuotaRecord() : null);
+    // 一次性清掉旧版本攒下的重复快照：它们的 Δ额度=0，学不出任何区间，
+    // 却把 5000 条上限和 6 MB 状态文件全占满（新版记录已经不会再产生它们）。
+    const compactedLearning = learning ? compactQuotaSnapshots(learning) : 0;
+    const compactedIr = irState ? compactQuotaSnapshots(irState) : 0;
+    if (compactedLearning) log.op("quota.compact", { source: "magpie", removed: compactedLearning });
+    if (compactedIr) log.op("quota.compact", { source: "ir", removed: compactedIr });
     let recorded = false, irRecorded = false;
     const rowsLogged = [];
     if (learning || irState) {
@@ -1049,11 +1055,11 @@ async function refresh(options, reason, readOpts = {}) {
     // 几个月的额度变化」，有效期不一致只会让人看不懂。原地裁剪，删掉的条数记日志。
     const irPruned = irState ? pruneIrQuotaRecord(irState, irMonths) : 0;
     const learningPruned = learning ? pruneQuotaLearning(learning, irMonths) : 0;
-    if (recorded || learningPruned || irRecorded || irPruned) {
+    if (recorded || learningPruned || irRecorded || irPruned || compactedLearning || compactedIr) {
       // .ir-state.json 已经很大：只有真的写了新快照/裁掉旧快照时写一次。
       await mutateState((s) => {
-        if (learning && (recorded || learningPruned)) s.quotaLearning = learning;
-        if (irState && (irRecorded || irPruned)) s.irQuotaRecord = irState;
+        if (learning && (recorded || learningPruned || compactedLearning)) s.quotaLearning = learning;
+        if (irState && (irRecorded || irPruned || compactedIr)) s.irQuotaRecord = irState;
       });
     }
     if (learningPruned) log.op("quota.prune", { source: "magpie", removed: learningPruned, months: irMonths });
@@ -1519,6 +1525,18 @@ function updateJob(kind, patch, epoch = null) {
 }
 
 let libraryBusy = false;
+// worker 的 stderr 里有真正的失败原因（例如 fetch failed · UND_ERR_CONNECT_TIMEOUT），
+// 以前它只落在 .ir-library-worker-<token>.log 里，页面只剩「下载进程已退出」——
+// 用户分不清是网络、上游还是插件的问题。判死时把最后一行的原因带进错误文案。
+async function readLibraryWorkerNote(token) {
+  try {
+    const file = join(DIR, ".ir-library-worker-" + String(Number(token) || 0) + ".log");
+    const lines = String(await readFile(file, "utf8")).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const last = lines[lines.length - 1] || "";
+    const match = last.match(/\[library-worker\]\s*(.+)$/);
+    return String(match ? match[1] : last).slice(0, 200);
+  } catch { return ""; }
+}
 async function manageModelLibrary(options, force, run) {
   if(options.disableModelLibrary)return;
   const requested=num(options.irLibraryRefreshAt)||0,cancelRequest=num(options.irLibraryCancelAt)||0;
@@ -1593,7 +1611,10 @@ async function manageModelLibrary(options, force, run) {
         :!lockMatches?"锁属于另一个任务（token="+lockToken+"）"
         :pidDead?"下载进程 pid="+pid+" 已退出"
         :"锁心跳已停止 "+Math.max(0,Math.round((now-beat)/1000))+" 秒（pid="+(pid||"未记录")+"）";
-      const terminal=terminalLibraryJob(job,"error",{error:"模型库下载进程已中断："+lockNote+"，已 "+ageSec+" 秒没有进度；旧缓存保留，可手动刷新或等待自动重试",downloaded:false,failure:"worker-dead",maxAttempts:MAX_ATTEMPTS});
+      // 有 worker 自己的失败原因时优先让它露出来：这才是用户能看懂的那句话。
+      const workerNote=typeof readLibraryWorkerNote==="function"?await readLibraryWorkerNote(job.token):"";
+      const deathText="模型库下载进程已中断："+lockNote+"，已 "+ageSec+" 秒没有进度";
+      const terminal=terminalLibraryJob(job,"error",{error:deathText+(workerNote?"；worker 记录："+workerNote:"")+"；旧缓存保留，可手动刷新或等待自动重试",downloaded:false,failure:"worker-dead",maxAttempts:MAX_ATTEMPTS,workerNote:workerNote||null});
       // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
       if(!await writeLibraryJobIfAllowed(terminal).catch(()=>false))return;
       await syncLibraryProgress(terminal);
@@ -1704,7 +1725,10 @@ async function manageModelLibrary(options, force, run) {
           try{if(typeof LIBRARY_CANCEL!=="undefined"){const marker=await readJSONFile(LIBRARY_CANCEL);cancelToken=Number(marker?.token)||0;}}catch{}
           const cancelled=cancelToken>=token;
           // 保留真实退出原因，下一次 boot 不用再猜。日志不回传任意文本/凭据。
-          const terminal=terminalLibraryJob(current,cancelled?"cancelled":"error",{error:cancelled?"已取消，继续使用原有数据":"模型库下载进程已退出（code="+String(code)+", signal="+String(signal||"none")+"）；旧缓存保留，可手动刷新或等待自动重试",exitCode:code,exitSignal:signal||null,stderrFile:basename(stderrFile),downloaded:false,failure:cancelled?"cancelled":"worker-exit",maxAttempts:MAX_ATTEMPTS});
+          // 退出码只说「进程没了」，worker 自己写的失败原因才是用户需要的答案。
+          const workerNote=cancelled?"":(typeof readLibraryWorkerNote==="function"?await readLibraryWorkerNote(token):"");
+          const exitText="模型库下载进程已退出（code="+String(code)+", signal="+String(signal||"none")+"）";
+          const terminal=terminalLibraryJob(current,cancelled?"cancelled":"error",{error:cancelled?"已取消，继续使用原有数据":exitText+(workerNote?"；worker 记录："+workerNote:"")+"；旧缓存保留，可手动刷新或等待自动重试",exitCode:code,exitSignal:signal||null,stderrFile:basename(stderrFile),downloaded:false,failure:cancelled?"cancelled":"worker-exit",maxAttempts:MAX_ATTEMPTS,workerNote:workerNote||null});
           if(!await writeLibraryJobIfAllowed(terminal).catch(()=>false))return;
           await syncLibraryProgress(terminal);await updateJob("library",terminal);await releaseLibraryLock(LIBRARY_LOCK,token);
           op("library.exit",{token,pid:child.pid||null,code,signal:signal||null,phase:terminal.phase});
