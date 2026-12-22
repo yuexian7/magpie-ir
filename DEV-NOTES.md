@@ -12,6 +12,15 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-22：指纹页模型目录不显示（0.19.1）
+
+用户反馈：已经连通，但指纹测试的测试模型列表不显示。
+
+- 根因：`boot()` 里的 `renderAll()` 早于 `await loadJobs()`，指纹页在 `state.jobs` 还没有 `fpCatalog` 时画出了「还没有可测试的模型」；`go("fingerprint")` 只在第一次加载指纹历史时重画一次，之后的 `pollJobs` 因 `before === after` 不再重画，于是页面一直停在空态。
+- 修复：进入指纹页每次都 `renderFingerprint()` 并顺带 `loadJobs()` 后再画一次；`boot()` 装载任务快照后若在指纹页补画一次。
+- 新增 `pollFpCatalog`：仅在指纹页可见时每 4 秒读一次 `jobs.js`，只比较 `fpCatalog.at`，变化才重画；离开指纹页或页面隐藏立即停。
+- 新增 `test-fp-catalog-ui.mjs`（进入页重画、boot 补画、at 变化才重画、非指纹页/隐藏不读）。IR 全量 117 个测试文件通过；`test-rules.mjs` 依赖本机实时账单数据，本次改动前即失败。
+- 另外把 DIC 本地目录从 `D:\WorkSpace\magpie插件\dsh-ir-connect` 移到 `D:\WorkSpace\DSH插件\dsh-ir-connect`，原地旧 0.3.1 检出保留为 `dsh-upstream-auto-continue.old-<时间>`；DIC 的交叉测试改为自动查找 IR 检出（可用 `IR_REPO` 覆盖）。
 ## 2026-12-21：指纹测试改由「IR连接」（DIC）三会话执行（0.19.0）
 
 用户要求：把 DSH 插件 `dsh-upstream-auto-continue` 改名并改造成 `dsh-ir-connect`（标题「IR连接」，简称 DIC），

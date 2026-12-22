@@ -742,9 +742,16 @@
     for (const b of $$("[data-go]")) b.classList.toggle("on", b.dataset.go === page);
     if(page === "settings") renderSettings();
     // 指纹历史在宿主那边，进这个标签页时才去读一次。
-    if (page === "fingerprint" && !state.fingerprintsLoaded) {
-      state.fingerprintsLoaded = true;
-      loadFingerprints().then(() => renderFingerprint());
+    if (page === "fingerprint") {
+      if (!state.fingerprintsLoaded) {
+        state.fingerprintsLoaded = true;
+        loadFingerprints().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
+      }
+      // 每次进入都按当前快照重画：模型目录是 DIC 上报的，随时可能更新。
+      renderFingerprint();
+      // 再读一次最新任务快照，别让刚连通的目录等到下次轮询才出现。
+      void loadJobs().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
+      syncFpCatalogPolling();
     }
     // 设置页没有菜单栏，只留一个页标题（R10）
     $("#tabs").style.display = "";
@@ -4268,7 +4275,38 @@
     }
   }
 
+
+
+
   // ── 设置 ────────────────────────────────────────────
+  // 指纹页的模型目录来自 DIC 上报的任务快照：停在指纹页时低频看一眼，
+  // 连通或换模型后目录一变就重画，不必切页或刷新。
+  const FP_CATALOG_POLL_MS = 4000;
+  let fpCatalogPollTimer = 0;
+  let fpCatalogPollGeneration = 0;
+  function fpCatalogVisible() { return state.tab === "fingerprint" && !document.hidden; }
+  async function pollFpCatalog(generation) {
+    if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
+    try {
+      const snapshot = await readJobsSnapshot();
+      if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
+      const next = snapshot.fpCatalog || null;
+      if (Number(next && next.at || 0) !== Number(state.jobs && state.jobs.fpCatalog && state.jobs.fpCatalog.at || 0)) {
+        state.jobs = { ...state.jobs, fpCatalog: next };
+        renderFingerprint();
+      }
+    } catch { /* 保留旧目录，下次再试。 */ }
+    if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
+    fpCatalogPollTimer = setTimeout(() => pollFpCatalog(generation), FP_CATALOG_POLL_MS);
+  }
+  function syncFpCatalogPolling() {
+    clearTimeout(fpCatalogPollTimer);
+    const generation = ++fpCatalogPollGeneration;
+    if (fpCatalogVisible()) void pollFpCatalog(generation);
+  }
+  document.addEventListener("visibilitychange", syncFpCatalogPolling);
+  addEventListener("pagehide", () => { clearTimeout(fpCatalogPollTimer); fpCatalogPollGeneration++; });
+  addEventListener("pageshow", syncFpCatalogPolling);
   const BRIDGE_POLL_MS = 5000;
   const BRIDGE_STALE_MS = 45000;
   let bridgePollTimer = 0;
@@ -4889,6 +4927,8 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       if (valid.length) { state.open = new Set(valid); renderEndurance(); }
     }
     await loadJobs();
+    // 首次 renderAll 发生在 loadJobs 之前，指纹页那时还没有模型目录；这里补画一次。
+    if (state.tab === "fingerprint") renderFingerprint();
     // 先给旧结果「销账」，第一次 pollJobs 只负责显示，不再补弹旧提示。
     if(state.tab==="groups")renderGroups();
     primeSeenNotices();
