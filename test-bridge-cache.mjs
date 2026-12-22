@@ -210,6 +210,13 @@ ok("first log dir open ok", before >= 1);
 await sleep(1600);
 eq("same log-dir token opens once", readLog().split("[op] log.dir.open").length - 1, before);
 ok("log-dir token persisted", (readState().lastLogDirToken || 0) >= 9000 || readLog().includes("9000"));
+// 0.20.0 的 windowsHide:true 会让资源管理器窗口真的创建出来但永远不可见
+// （Shell 窗口列表里能看到隐藏窗口），所以这里锁住「可见启动 + 绝对路径 + /select」。
+const hostSrc = readFileSync("host.js", "utf8");
+ok("资源管理器用绝对路径", /const exe = join\(sysRoot, "explorer\.exe"\)/.test(hostSrc));
+ok("打开时定位到日志文件", hostSrc.includes('"/select," + LOG_FILE'));
+ok("启动资源管理器不隐藏窗口", /windowsHide: false/.test(hostSrc));
+ok("没有残留的隐藏启动", !/explorer\.exe"\], \{ detached: true, stdio: "ignore", windowsHide: true/.test(hostSrc));
 
 // ── 6) magpieAutoRefresh 只在手动且开启时调用 ────────────────
 const quotaHits0 = quotaHits;

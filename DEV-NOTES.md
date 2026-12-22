@@ -1016,3 +1016,38 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 - 桥接不要恢复定时健康检查；模型目录只按 token 拉取，页面不要轮询 DIC。
 - 续航的非近似值必须同时有样本两列；给 perUnit 加来源时同步 `perUnitSampleBasis`，否则按天平均的值会被反算断言误判。
 - 方案键、压缩键全小写；旧键只作非枚举别名，不要让 magpie 的选择器出现第二个同名策略。
+
+## 2026-12-22：0.20.1 默认窗口排版与打开日志文件夹
+
+用户反馈：magpie 默认窗口（未最大化）下「很多都很奇怪，尤其是选择框里的文字」；「打开日志文件夹」没反应，要求用 Win11 资源管理器定位到具体地址。
+
+### 排版：默认窗口为什么被压扁
+
+- 根因在 `@media (max-width: 1120px)`：里面有一套更挤的列宽（perunit 104px、expiry 104px、name 170px…），默认窗口正好命中。0.20.0 在 1280px 预览下验收，没触发这个断点，所以看起来正常。
+- 删除该覆盖后，基础变量就是按默认窗口定的：name 160、balance 104、expiry 122、perunit 134、ability 64、rate 64、billing 78、calllimit 66、scope 78、sample 88×2（合计 1046）。
+- 单元格内边距 12px → 8px（`.num` 与 `.endurance-grid` 里两处都要改，后者会覆盖前者）。
+- `.perunit-choice` 的 `max-width:100%` 只相对单元格内容盒，列宽不够时选择框自身会打省略号；列宽够 + 标记去掉重复的「token」后，「请选择近似值」「≈ 200 万（近似）」都能完整显示。
+
+### 成交付前的测量方法（下次直接用）
+
+- 截图里量不准 CSS 宽度：先按行高（32px）反推缩放，再从表格左右边界换算；本次得到默认窗口插件区约 905px。
+- 更可靠的是无头预览里注入探针：等 `.row.prow` 出现后读 `gridTemplateColumns`、`clientWidth/scrollWidth`、每个 `.pname .nm/.acct` 的溢出，直接得到「哪一行被省略」。探针脚本用完即删，不进仓库。
+- `estTextPx` 的系数按实测校准（CJK 1.2em、大写 0.72、小写 0.61、数字 0.64）：估窄会把账号挤出格子，估宽只是少显示几个账号字符。
+
+### 打开日志文件夹：窗口被 SW_HIDE 藏了
+
+- `C:\Users\10975\...\magpie-intelligent-routing` 的 `.ir-log.txt` 记录里有两次 `log.dir.open {"ok":true}`，Shell 窗口列表里也确实有两个该目录的资源管理器窗口，但 `IsWindowVisible=False`。
+- 原因：`spawn(..., { windowsHide: true })` 把 STARTUPINFO 的 SW_HIDE 传给新窗口；资源管理器照常创建窗口，但永远不显示。
+- 实测对照：`windowsHide:false` + `/select,<日志文件>` 启动后新窗口 `visible=True`；`windowsHide:true` 时同参数仍是隐藏窗口。
+- 修复：绝对路径 `join(SystemRoot, 'explorer.exe')`、`/select,` 定位日志文件、`windowsHide:false`，日志记 `mode` 与 pid。
+
+### 测试与验收
+
+- 125 个测试文件全绿（`test-upstream-skip` 为时间相关老用例，单独复跑通过）。
+- 新增断言：禁止 1120px 窄列宽覆盖复活、选择框文案完整、资源管理器绝对路径 + `/select` + 不隐藏。
+- 905px 与 1200px 两档无头截图核对：选择框、额度、到期日、供应商账号均不再截断。
+
+### 以后注意（防回归）
+
+- 验收一律要覆盖「默认窗口」宽度（约 900px），不能只看 1280/最大化。
+- 任何 `windowsHide:true` 的 shell 启动都可能让 GUI 程序静默不可见；打开外部程序前先用窗口可见性验证。

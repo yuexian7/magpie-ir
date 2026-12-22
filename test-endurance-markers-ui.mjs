@@ -25,7 +25,8 @@ assert.ok(app.includes('perUnitSample')&&app.includes('按基准模型样本 × 
 assert.ok(!app.includes('fixedPerUnit')&&!app.includes('tokenUnit'),"token 单位固定 1:1 已删除");
 row.unit='token';const fixed=ctx.perCell(row,m('inferred'));assert.ok(!fixed.includes('manual-star')&&!fixed.includes('（近似）')&&!fixed.includes('（IR记录）'),'token 单位也不再固定 1:1，按来源显示');
 assert.ok(css.includes('.pu-unit {'));
-assert.ok(app.includes(' token（近似）</span></button>'));
+assert.ok(app.includes('（近似）</span></button>'), '近似标记不再重复写 token 单位（表头已写明 tokens/1额度）');
+assert.ok(app.includes('fmtExpiryCell') && app.includes('text = "今天"') && app.includes('return { text, tone: full.tone, full: full.text };'), '最快过期格只放短日期，完整时间留在 title');
 row.unit='CNY';
 const paid={type:'paid',rate:2,perUnit:100,perUnitSource:'manual',quotaLeft:4.5};
 row.models=[paid];assert.ok(ctx.modelEndurance(row,paid).includes('≈ 450'));

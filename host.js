@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.0";
+const VERSION = "0.20.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -2398,10 +2398,17 @@ async function openLogDir(options) {
   if (process.env.IR_OPEN_DIR_DRYRUN === "1") { log.op("log.dir.open", { ok: true, dry: true }); return; }
   try {
     const { spawn } = await import("node:child_process");
-    const child = spawn("explorer.exe", [DIR], { detached: true, stdio: "ignore", windowsHide: true });
+    // 用户要求用 Win11 自带的资源管理器打开到具体位置：绝对路径 + /select 选中日志文件。
+    // windowsHide 必须为 false：STARTUPINFO 里的 SW_HIDE 会被新开的资源管理器窗口继承，
+    // 窗口其实创建成功但永远不可见（0.20.0 的「点了没反应」就是它，Shell 窗口列表里能看到隐藏窗口）。
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const exe = join(sysRoot, "explorer.exe");
+    const hasLog = existsSync(LOG_FILE);
+    const target = hasLog ? "/select," + LOG_FILE : DIR;
+    const child = spawn(exe, [target], { detached: true, stdio: "ignore", windowsHide: false });
     child.on("error", (err) => log.warn("open log dir failed", { msg: err?.message }));
     child.unref();
-    log.op("log.dir.open", { ok: true });
+    log.op("log.dir.open", { ok: true, mode: hasLog ? "select" : "folder", pid: child.pid ?? null });
   } catch (err) {
     log.op("log.dir.open", { ok: false, error: String(err?.message || err) });
   }

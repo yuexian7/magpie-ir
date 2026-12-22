@@ -58,6 +58,19 @@
     return n.toFixed(4).replace(/\.?0+$/, "");
   }
 
+  // 表格里的数量：列宽固定，四位以上不再带两位小数（完整值仍在 title / aria 里）。
+  function fmtNumCell(n, cn) {
+    if (n == null || !isFinite(n)) return null;
+    const a = Math.abs(n);
+    // 万/亿本身已经压缩过一次，小数位再按量级收：额度格放不下「9682.39 万」这种。
+    if (cn && a >= 1e8) return (n / 1e8).toFixed(a >= 1e9 ? 0 : 2).replace(/\.?0+$/, "") + " 亿";
+    if (cn && a >= 1e4) return (n / 1e4).toFixed(a >= 1e6 ? 0 : 1).replace(/\.0$/, "") + " 万";
+    if (a >= 1000) return Math.round(n).toLocaleString("zh-CN");
+    // 三位数只留一位小数：整数部分已经三位，再加两位小数放不进额度格。
+    if (a >= 100) return n.toFixed(1).replace(/.0$/, "");
+    return fmtNum(n, cn);
+  }
+
   function fmtTime(ms, nowMs = Date.now()) {
     if (!ms) return null;
     const d = new Date(ms);
@@ -80,6 +93,22 @@
     const left = ms - nowMs;
     const tone = left <= 86400000 ? "expiry-danger" : left <= 259200000 ? "expiry-warning" : "";
     return { text, tone };
+  }
+
+  // 「最快过期」单元格里的短日期：只保留今天/明天或月-日，具体时分放进 title。
+  // 列宽只有 100 多像素，完整时间（MM-DD HH:MM）会把额度数字挤没。
+  function fmtExpiryCell(ms, nowMs = Date.now()) {
+    const full = fmtExpiry(ms, nowMs);
+    if (!full) return null;
+    const d = new Date(ms), now = new Date(nowMs);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const days = Math.round((day(d) - day(now)) / 86400000);
+    const p = (n) => String(n).padStart(2, "0");
+    let text;
+    if (days === 0) text = "今天";
+    else if (days === 1) text = "明天";
+    else text = (d.getFullYear() === now.getFullYear() ? "" : String(d.getFullYear()).slice(2) + "-") + p(d.getMonth() + 1) + "-" + p(d.getDate());
+    return { text, tone: full.tone, full: full.text };
   }
 
   function fmtPct(v) {
@@ -896,6 +925,80 @@
     return str.slice(0, n) + "…" + str.slice(-n);
   }
 
+  // 账号名保尾 4 位、头部可再压缩：名字放不下时先缩字号，再从这里让位。
+  function midEllipsisTail(s, head = 4) {
+    const str = String(s || "");
+    const h = Math.max(0, head);
+    if (str.length <= h + 4 + 1) return str;
+    return str.slice(0, h) + "…" + str.slice(-4);
+  }
+
+  // 固定列宽里的文字宽度估算（CJK 记 1em，ASCII 按大小写分档）。
+  // 行高固定、单元格一律 nowrap，等浏览器溢出再处理就晚了，所以先估再选字号/省略。
+  function estTextPx(s, fontPx) {
+    let em = 0;
+    for (const ch of String(s || "")) {
+      const c = ch.codePointAt(0);
+      // 系数按本页实际字体校准过（浏览器实测比 1em/0.55em 宽 10%~20%）：
+      // 估窄了会把账号挤出格子，估宽了只是少显示几个账号字符，后者更安全。
+      if (c >= 0x2e80 || (c >= 0xff01 && c <= 0xff60)) em += 1.2;
+      else if (c === 0x2026) em += 0.7;
+      else if (c >= 48 && c <= 57) em += 0.64;
+      else if (c >= 65 && c <= 90) em += 0.72;
+      else if (c >= 97 && c <= 122) em += 0.61;
+      else if (ch === " ") em += 0.35;
+      else em += 0.5;
+    }
+    return em * fontPx;
+  }
+
+  // 供应商名一格里能用的宽度：列宽 − 展开箭头、内边距与名字/账号间距。
+  // 读不到 DOM（离线单测）时按 CSS 里的 --name-width 缺省值算。
+  function providerNameAvail() {
+    const fallback = 150;
+    try {
+      if (typeof document === "undefined" || !document.querySelector) return fallback - 28;
+      const tbl = document.querySelector(".tbl");
+      if (!tbl || typeof getComputedStyle !== "function") return fallback - 28;
+      const v = parseFloat(getComputedStyle(tbl).getPropertyValue("--name-width"));
+      return Math.max(72, (Number.isFinite(v) && v > 0 ? v : fallback) - 28);
+    } catch { return fallback - 28; }
+  }
+
+  // 「最快过期」一格能放文字的宽度：列宽 − 单元格内边距 − 选择框内边距。
+  function expiryTextAvail() {
+    const fallback = 122;
+    try {
+      if (typeof document === "undefined" || !document.querySelector) return fallback - 22;
+      const tbl = document.querySelector(".tbl");
+      if (!tbl || typeof getComputedStyle !== "function") return fallback - 22;
+      const v = parseFloat(getComputedStyle(tbl).getPropertyValue("--expiry-width"));
+      return Math.max(56, (Number.isFinite(v) && v > 0 ? v : fallback) - 22);
+    } catch { return fallback - 22; }
+  }
+
+  // 供应商单元格排版：名字优先，放不下按 13→10px 缩字号；账号只在名字选定字号后
+  // 放得下才显示，先保尾 4 位再缩头部，最后整段隐藏（完整账号在 title 里）。
+  function providerLabelFit(name, account) {
+    // 留 4px 余量：估算永远比真实排版略窄，宁可早一步缩字号也别让账号挤出格子。
+    const avail = providerNameAvail() - 6;
+    const nm = String(name || "");
+    const acct = String(account || "");
+    // 最小只到 10.5px：再小就算塞得下也看不清，超长名字宁可省略（title 里有全名）。
+    const nameSteps = [[13, ""], [12.5, " nm-s1"], [12, " nm-s2"], [11.5, " nm-s3"], [11, " nm-s4"], [10.5, " nm-s5"]];
+    const acctSteps = acct
+      ? [[acct, 10.5], [midEllipsisTail(acct, 4), 10.5], [midEllipsisTail(acct, 2), 10.5], [midEllipsisTail(acct, 0), 10], [null, 10]]
+      : [[null, 10]];
+    for (const [size, cls] of nameSteps) {
+      const w = estTextPx(nm, size);
+      for (const [text, asize] of acctSteps) {
+        const total = w + (text ? 5 + estTextPx(text, asize) : 0);
+        if (total <= avail) return { cls, size, account: text, accountSize: asize };
+      }
+    }
+    return { cls: " nm-s5", size: 10.5, account: null, accountSize: 10 };
+  }
+
   // ∞ 只用于免费模型；收费模型没有余额数据时不能假装无限。
   const INFINITE_ENDURANCE = '<span class="unknown-endurance">∞（无限多）</span>';
   const UNESTIMABLE_ENDURANCE = '<span class="dim">未知</span>';
@@ -935,9 +1038,10 @@
     const hostBasis = samplePerUnit(m);
     let tokens = hostBasis && finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
     if (tokens == null && quota != null && quota > 0 && per > 0) tokens = quota * per;
-    if (quota === 0) return '<span class="mono">0 token</span>';
+    if (quota === 0) return '<span class="mono" title="0 token">0</span>';
     if (tokens == null) return UNESTIMABLE_ENDURANCE;
-    return '<span class="mono">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>";
+    // 单位由表头副文案「续航tokens」承担，列里只留数字，避免被截断。
+    return '<span class="mono" title="≈ ' + esc(fmtTok(tokens, cnUnits())) + ' token">≈ ' + esc(fmtTok(tokens, cnUnits())) + "</span>";
   }
 
   function manualStar(title) {
@@ -1068,14 +1172,22 @@
     if (!cands.length) return '<span class="expiry-empty">无</span>';
     const picked = state.expirePicks[r.key];
     const chosen = cands.find((q) => q.id === picked) || cands[0];
-    const fe = fmtExpiry(chosen.at);
+    const fe = fmtExpiryCell(chosen.at);
     const amount = chosen.expiringLeft == null ? chosen.left : chosen.expiringLeft;
     const unit = chosen.unit || r.unit || "";
-    const text = (fmtNum(amount, cnUnits()) || "") + (unit ? " " + unit : "");
+    const numText = fmtNumCell(amount, cnUnits()) || "";
+    // 一格里同时有额度、单位和到期日：按可用宽度从「数字+单位」往后退，
+    // 到期日永远保留（列的含义），单位实在放不下时退到 title。
+    const timeText = fe ? fe.text : "";
+    const caretW = cands.length < 2 ? 0 : 16;
+    const avail = expiryTextAvail() - caretW - (timeText ? 4 + estTextPx(timeText, 12) : 0);
+    const withUnit = numText + (unit ? " " + unit : "");
+    const text = estTextPx(withUnit, 12) <= avail ? withUnit : estTextPx(numText, 12) <= avail ? numText : "";
     const inner = '<span class="expiry-amount">' + esc(text) + "</span>" +
       '<span class="expiry-time ' + (fe ? fe.tone : "") + '">' + esc(fe ? fe.text : "") + "</span>";
-    if (cands.length < 2) return '<span class="expiry-chip static">' + inner + "</span>";
-    return '<button class="expiry-chip' + (picked && picked !== cands[0]?.id ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="选择最快过期使用哪一份额度" title="点击选择用哪一份额度的最快过期">' +
+    const full = "额度 " + (withUnit || numText) + "，到期 " + ((fe && fe.full) || "未知") + "（精确到分钟见这里，单元格只显示日期）";
+    if (cands.length < 2) return '<span class="expiry-chip static" title="' + esc(full) + '">' + inner + "</span>";
+    return '<button class="expiry-chip' + (picked && picked !== cands[0]?.id ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="' + esc("选择最快过期使用哪一份额度；当前 " + full) + '" title="' + esc(full + "。点击选择用哪一份额度的最快过期") + '">' +
       inner + '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
   }
 
@@ -1088,8 +1200,9 @@
     const estimable = per > 0;
     const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : (estimable ? m.expiringTokens : null);
     if (!finite(tokens) || tokens <= 0) return '<span class="expiry-empty">无</span>';
-    const fe = m.expiringAt ? fmtExpiry(m.expiringAt) : null;
-    return '<span class="expiry-event"><span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
+    const fe = m.expiringAt ? fmtExpiryCell(m.expiringAt) : null;
+    return '<span class="expiry-event" title="' + esc("≈ " + fmtTok(tokens, cnUnits()) + " token" + (fe && fe.full ? "，到期 " + fe.full : "")) + '">' +
+      '<span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
       (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
   }
 
@@ -1104,7 +1217,7 @@
     // 用户手选的额度恰好就是自动默认那一份时，它仍然是“自动”，不能显示成手动金色。
     const autoId = r.quotaAuto || (list.find((x) => x.isDefault) || list[0] || {}).id || null;
     const manual = state.quotaPicks[r.key] && state.quotaPicks[r.key] !== autoId ? " manual" : "";
-    const numHtml = '<b>' + esc(fmtNum(r.totalLeft, cn)) + "</b>" + (unitText ? '<span class="amt-unit">' + esc(unitText) + "</span>" : "");
+    const numHtml = '<b>' + esc(fmtNumCell(r.totalLeft, cn)) + "</b>" + (unitText ? '<span class="amt-unit">' + esc(unitText) + "</span>" : "");
     if (list.length < 2) {
       // 没有可切换的明细就不装选择框：直接报数。
       return '<span class="qchip static' + manual + '" title="' + esc("没有更细的额度明细，这里就是总剩余额度" + (r.unit ? "（单位 " + r.unit + "）" : "")) + '">' + numHtml + "</span>";
@@ -1137,8 +1250,8 @@
     if (models.every((m) => samplePerUnit(m))) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
-      return '<button class="perunit-choice on' + (chosen!==30000?" manual":"") + '" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="tokens/1额度：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
-        "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token（近似）</span></button>';
+      return '<button class="perunit-choice on' + (chosen!==30000?" manual":"") + '" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="tokens/1额度：' + esc(fmtTok(chosen, cnUnits())) + ' token，点击修改" title="手动指定的近似值；点开可修改">' +
+        "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit">（近似）</span></button>';
     }
     return perUnitChooser(r, "请选择近似值");
   }
@@ -1182,17 +1295,16 @@
         : !hasQuotaData(r) && (r.models || []).length > 0 && r.models.every(m => m.type === "free") ? INFINITE_ENDURANCE : UNESTIMABLE_ENDURANCE);
     const quota = null;
     const perUnit = perUnitControl(r);
-    // 供应商名一行放不下时先缩小字号（CSS .nm-sm/.nm-md），仍放不下才由 CSS 省略；
-    // 账号名中间省略保尾 4 位，完整名留在 title 里。
-    const nmLen = String(r.providerName || "").length;
-    const nmCls = nmLen > 24 ? " nm-sm" : nmLen > 16 ? " nm-md" : "";
+    // 供应商名按像素宽度选字号（不是按字符数：中文 4 个字比英文 10 个字母还宽），
+    // 名字优先，账号只在放得下时显示（保尾 4 位）；完整名与账号都在 title 里。
+    const label = providerLabelFit(r.providerName, r.account);
     const totals = sampleTotalsOf(r);
     return (
       '<div class="row prow' + (open ? " open" : "") + '" data-row="' + esc(r.key) + '" role="row">' +
         '<div class="pname" role="rowheader"><button class="p-toggle" type="button" aria-expanded="' + open + '" aria-label="展开或收起 ' + esc(r.providerName || r.providerId) + ' 的模型">' +
           '<svg class="caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 5 4.5-5 4.5"/></svg>' +
-          '<span class="txt"><span class="nm' + nmCls + '" title="' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '">' + esc(r.providerName) + "</span>" +
-          (r.account ? '<span class="acct" title="' + esc(r.account) + '">' + esc(midEllipsis(r.account)) + "</span>" : "") + "</span>" +
+          '<span class="txt"><span class="nm' + label.cls + '" title="' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '">' + esc(r.providerName) + "</span>" +
+          (label.account ? '<span class="acct" title="' + esc(r.account) + '">' + esc(label.account) + "</span>" : "") + "</span>" +
         "</button></div>" +
         cellNum(total, quota, "", "r", " balance", "total") +
         cellNum(providerExpiryCell(r), null, null, "l", " group-start", "expiry") +
@@ -1203,7 +1315,7 @@
         cellNum(accountOptionChip(r, "callLimits")) +
         cellNum(accountOptionChip(r, "scopes")) +
         cellNum(totals.tokens != null ? '<span class="mono">' + esc(fmtTok(totals.tokens, cn)) + "</span>" : '<span class="dim" title="没有可用的样本数据">—</span>', null, null, "r") +
-        cellNum(totals.spend != null ? '<span class="mono">' + esc(fmtNum(totals.spend, cn)) + "</span>" : '<span class="dim" title="没有可用的样本数据">—</span>', null, null, "r") +
+        cellNum(totals.spend != null ? '<span class="mono" title="' + esc(String(totals.spend)) + '">' + esc(fmtNumCell(totals.spend, cn)) + "</span>" : '<span class="dim" title="没有可用的样本数据">—</span>', null, null, "r") +
       "</div>"
     );
   }
@@ -1500,7 +1612,10 @@
     const shownName = m.name || m.apiId || m.id;
     const shownId = m.apiId || m.id;
     const title = ["模型名称："+shownName, "模型 ID："+shownId, "点击选择用于后台比较的真实模型"].join(String.fromCharCode(10));
-    return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span><span class="id">'+esc(shownId)+'</span></span><span aria-hidden="true">⌄</span></button>';
+    // ID 与名字相同（或只是名字加后缀）时不再重复占位：固定行高的窄列里，
+    // 重复的 ID 只会把名字挤成省略号。
+    const sameLabel = !shownId || shownId === shownName;
+    return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span>'+(sameLabel?'':'<span class="id">'+esc(shownId)+'</span>')+'</span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
     // 与 isRankingVariant 使用同一词边界；只看供应商原始身份，不能用自动候选洗掉变种标记。
@@ -1596,7 +1711,7 @@
     };
     const tokVal = samp && finite(samp.tokens) ? samp.tokens : null;
     const spendVal = samp && finite(samp.spend) ? samp.spend : null;
-    const spend = spendVal != null ? '<span class="mono" title="' + esc(sampTitle("消耗额度")) + '">' + esc(fmtNum(spendVal, cn)) + "</span>"
+    const spend = spendVal != null ? '<span class="mono" title="' + esc(sampTitle("消耗额度")) + '">' + esc(fmtNumCell(spendVal, cn)) + "</span>"
       : m.type === "free" ? '<span class="mono" title="免费模型不消耗额度">0</span>'
       : '<span class="dim" title="没有可用的样本数据">—</span>';
     // 缓存命中率跟在 token 数同一行（行高固定，不再上下两行）。

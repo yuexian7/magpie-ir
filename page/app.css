@@ -125,21 +125,21 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .page#page-endurance { display: none; }
 .page#page-endurance.on { display: flex; flex-direction: column; }
 .tbl {
-  --name-width: 190px;
-  --table-emphasis-size: 14px;
-  --balance-width: 120px;
-  --expiry-width: 120px;
-  --perunit-width: 126px;
-  --ability-width: 74px;
-  --billing-width: 90px;
-  --scope-width: 86px;
-  --rate-width: 66px;
-  --calllimit-width: 82px;
-  --sample-width: 98px;
+  --name-width: 160px;
+  --table-emphasis-size: 13px;
+  --balance-width: 104px;
+  --expiry-width: 122px;
+  --perunit-width: 134px;
+  --ability-width: 64px;
+  --billing-width: 78px;
+  --scope-width: 78px;
+  --rate-width: 64px;
+  --calllimit-width: 66px;
+  --sample-width: 88px;
   /* 列序：供应商账号｜剩余额度+续航tokens｜最快过期｜tokens/1额度｜能力评分｜模型倍率｜计费方式｜调用限制｜适用额度｜两个样本列。
-     除首列外其余列接近等宽（min 合计约 1128px），默认窗口下「调用限制」列可见，
-     后面几列放不下时由 .tbl 横向滚动，不再把行撑高。倍率是「计费与额度」组的第一列。 */
-  --grid: var(--name-width) minmax(var(--balance-width), 1fr)
+     列宽按内容定最小宽度：默认窗口（约 900–1000px 可用）内完整显示到「适用额度」，
+     两个样本列必要时由 .tbl 横向滚动；单元格内边距 8px，行高不变。 */
+  --grid: minmax(var(--name-width), 1.15fr) minmax(var(--balance-width), 1fr)
     minmax(var(--expiry-width), 1.1fr) minmax(var(--perunit-width), 1.05fr) minmax(var(--ability-width), .8fr)
     minmax(var(--rate-width), .75fr) minmax(var(--billing-width), 1fr)
     minmax(var(--calllimit-width), .9fr) minmax(var(--scope-width), 1fr)
@@ -162,7 +162,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .row { display: grid; grid-template-columns: var(--grid); }
 .row > * { min-width: 0; }
 .thead { position: sticky; top: 0; z-index: 3; grid-template-rows: auto auto; background: var(--card-2); box-shadow: inset 0 -1px 0 var(--line-3); }
-.thead .h, .h-group { display: flex; align-items: center; padding: 5px 10px; line-height: 1.35; white-space: nowrap; }
+.thead .h, .h-group { display: flex; align-items: center; padding: 5px 8px; line-height: 1.35; white-space: nowrap; }
 .thead .h { color: var(--fg); font-weight: 600; }
 /* 用户要求整张表统一左对齐：表头也跟着左对齐。 */
 .thead .h-num { justify-content: flex-start; text-align: left; }
@@ -217,15 +217,21 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 /* 供应商名与账号同一行：名字放不下先由 JS 选小字号（.nm-md/.nm-sm），最后才省略；
    账号名中间省略保尾 4 位（JS midEllipsis），完整名在 title 里。 */
 .pname .nm { flex: 0 1 auto; min-width: 0; font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pname .nm.nm-md { font-size: 12.5px; }
-.pname .nm.nm-sm { font-size: 11px; }
-.pname .acct { flex: 0 0 auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+/* 名字按估算宽度逐级缩字号；这些类只给供应商名用，别处不要复用。 */
+.pname .nm.nm-s1 { font-size: 12.5px; }
+.pname .nm.nm-s2 { font-size: 12px; }
+.pname .nm.nm-s3 { font-size: 11.5px; }
+.pname .nm.nm-s4 { font-size: 11px; }
+.pname .nm.nm-s5 { font-size: 10.5px; }
+.pname .nm.nm-s6 { font-size: 10px; }
+/* 账号是可让位的次要信息：估算失手时它也自己省略，不会把名字挤没或溢出格子。 */
+.pname .acct { flex: 0 4 auto; min-width: 0; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 能力指数：库值显示为普通值，人工值用主题色，星号只说明它是人工基准。 */
 .ability { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg-2); font-size: 12px; white-space: nowrap; }
 .ability:hover { border-color: var(--accent); }
 .ability.manual { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .ability .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
-.num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 2px 12px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 2px 8px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num > * { max-width: 100%; min-width: 0; }
 .num .chip { padding-inline: 4px; text-align: left; justify-content: flex-start; }
 /* 「适用额度」选择框占满本列宽，文字从最左侧开始，不再居中（居中会让首字看起来不够靠左）。 */
@@ -261,7 +267,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 /* ── 最快过期：额度用主题色强调，时间加粗；不再重复供应商原文 ── */
 .expiry-event { display: flex; flex-wrap: nowrap; align-items: baseline; column-gap: 6px; min-width: 0; max-width: 100%; overflow: hidden; }
 .expiry-event + .expiry-event { margin-top: 2px; }
-.expiry-amount { flex: none; font-weight: 600; color: var(--accent); }
+.expiry-amount { flex: 0 1 auto; min-width: 0; font-weight: 600; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .expiry-time { flex: none; font-weight: 600; color: var(--fg); }
 .expiry-time.expiry-warning { color: var(--warn); font-weight: 600; }
 .expiry-time.expiry-danger { color: var(--bad); font-weight: 700; }
@@ -280,7 +286,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 /* 手动 / 折算标记：紧贴数字，不可点击 */
 .manual-star { flex: none; margin-left: 2px; font-size: var(--table-emphasis-size); line-height: 1; font-weight: 600; color: var(--fg-2); cursor: help; }
 /* 样本不足时整格是一个选择入口，不是占位横线 */
-.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.perunit-choice, .perunit-choice-note { display: inline-block; max-width: 100%; padding: 3px 6px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); font-size: 12px; line-height: 1.5; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .perunit-choice:hover { border-style: solid; background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .perunit-choice-note { border-style: dashed; cursor: default; }
 .perunit-choice.on { border-style: solid; border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
@@ -294,22 +300,22 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .mname .nm, .mname .id { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mname .id { font-size: 12px; color: var(--muted); font-family: var(--mono); }
 .warnflag { font-size: 12px; color: var(--warn); white-space: nowrap; }
-.qchip { font-size: 12px; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; transition: background .14s; }
+.qchip { font-size: 12px; padding: 4px 5px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; transition: background .14s; }
 .qchip:hover { background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .qchip.manual, .chip.manual, .scope.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 
-.chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
+.chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 5px; border-radius: 4px; font-size: 12px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
 .chip:hover { background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .chip .auto { font-size: 10px; opacity: .7; margin-left: 1px; }
 
-.scope { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 4px; font-size: 12px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
+.scope { display: inline-flex; align-items: center; gap: 4px; padding: 4px 5px; border-radius: 4px; font-size: 12px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
 .scope:hover { background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
 .scope .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
 .scope.disabled { opacity: .4; cursor: not-allowed; pointer-events: none; }
 /* 「调用限制」选择框：沿用 .scope 的胶囊语言（同样的内边距/圆角/字号），
    自动态使用主题色；手动设置（包括显式“无”）使用金色，
    因为带工具的请求会被路由跳过，属于需要留意的状态。宽度由内容决定，靠 max-width 兜住列宽。 */
-.calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
+.calllimit { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 5px; border-radius: 4px; font-size: 12px; line-height: 1.5; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .14s, color .14s, background .14s; }
 .calllimit:hover { border-color: var(--accent); color: var(--accent); }
 .calllimit.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
 /* 颜色表示偏离自动值；虚线只表示继承 / 聚合，亲自修改始终实线。 */
@@ -449,6 +455,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-row .lbl { flex: 1 1 auto; min-width: 12ch; }
 .set-row .lbl b { display: block; font-weight: 600; font-size: 12px; }
 .set-row .lbl span { display: block; font-size: 12px; color: var(--muted); max-width: 34em; }
+/* 默认窗口下「打开日志文件夹」这类按钮不许被标签挤成两行：按钮固定宽度，标签让位。 */
+.set-row .btn { flex: none; white-space: nowrap; }
 .set-row select { width: auto; min-width: 8em; max-width: min(46vw, 260px); padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
 .set-row input[type=number] { width: 130px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg-2); font-size: 12px; }
 /* 值是路径或很长的数字时也不能把标签挤没：标签保底 12ch，值最多占 55%、
@@ -625,25 +633,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-rule h4 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--fg); }
 .rp-runtime { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .rp-fallback h4 { color: var(--muted); }
-/* 默认窗口（未最大化）也要完整放下十一列；只压缩留白，不隐藏列。
-   加了「调用限制」之后列宽按 --grid-min 汇总：1120 视口内仍然放得下，再窄交给表格横向滚动。 */
-@media (max-width: 1120px) {
-  .tbl {
-    --name-width: 170px;
-    --balance-width: 96px;
-    --expiry-width: 104px;
-    --billing-width: 80px;
-    --scope-width: 78px;
-    --rate-width: 60px;
-    --calllimit-width: 74px;
-    --perunit-width: 104px;
-    --ability-width: 68px;
-    --sample-width: 88px;
-  }
-  .thead .h, .thead .h-group { padding-inline: 8px; }
-  .num { padding-inline: 8px; }
-  .p-toggle { padding-inline: 8px; }
-}
+/* 默认窗口（未最大化）不再单独改列宽：基础变量就是按默认窗口定的，
+   再窄交给 .tbl 横向滚动。以前这里有一套更挤的覆盖值，正是默认窗口下
+   「选择框和额度都被截断」的来源。 */
 @media (max-width: 760px) {
   .dialog { padding: 0; }
   .dialog-card { width: 100%; height: 100%; max-height: none; border-radius: 0; }
@@ -797,14 +789,16 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .actual-tag { flex: none; margin-left: 4px; padding: 1px 4px; border-radius: 4px; font-size: 12px; line-height: 1.4; color: var(--accent); border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent); background: color-mix(in oklab, var(--accent) 10%, transparent); }
 
 /* Every endurance column shares the same left baseline and separator. */
-.endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"], .endurance-grid .thead > [role="columnheader"] { box-shadow: inset 1px 0 0 var(--line-2); text-align:left; justify-content:flex-start; align-items:flex-start; padding-inline:12px; }
+.endurance-grid .row > [role="cell"], .endurance-grid .row > [role="rowheader"], .endurance-grid .thead > [role="columnheader"] { box-shadow: inset 1px 0 0 var(--line-2); text-align:left; justify-content:flex-start; align-items:flex-start; padding-inline:8px; }
 .endurance-grid .row > :first-child { box-shadow:none; }
 .endurance-grid .row .num, .endurance-grid .row .mono, .endurance-grid .row .scope, .endurance-grid .thead .h-rate { text-align:left; justify-content:flex-start; align-items:flex-start; }
 .endurance-grid .real-model-chip.manual { border-color:var(--warn); color:var(--warn); background:color-mix(in oklab,var(--warn) 10%,var(--card)); }
 .real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--accent); color:var(--accent); background:var(--accent-soft); justify-content:space-between; }
-.real-model-chip .txt { min-width:0; display:flex; flex-direction:row; align-items:baseline; gap:6px; flex: 1 1 auto; line-height: 1.4; }
+.real-model-chip .txt { min-width:0; display:flex; flex-direction:row; flex-wrap:nowrap; align-items:baseline; gap:6px; flex: 1 1 auto; line-height: 1.4; }
 .real-model-chip .nm,.real-model-chip .id { display:block; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
-.real-model-chip .id { color:var(--muted); font-size:11px; }
+.real-model-chip .nm { flex: 0 1 auto; }
+/* ID 只是补充：名字优先，空间不够时 ID 先被压掉（收缩系数远大于名字），不留半截第二行。 */
+.real-model-chip .id { flex: 0 12 auto; min-width:0; max-width:52%; color:var(--muted); font-size:11px; }
 .model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
 #menu { max-height: min(70vh,540px); overflow:auto; overscroll-behavior:contain; }
 #menu.real-model-picker .tick { color:var(--good); font-weight:700; }
