@@ -34,12 +34,12 @@
           <div class="tbl" id="tbl" tabindex="0" role="region" aria-label="续航估算，可横向滚动查看全部列">
             <div class="endurance-grid" role="table" aria-label="账号额度与模型可用量">
               <div class="row thead" role="row">
-                <span class="h h-name" role="columnheader" aria-label="供应商(账号/模型)">供应商<span class="h-sub">(账号/模型)</span></span>
-                <span class="h h-balance h-num" role="columnheader" aria-label="账号剩余" title="供应商行显示账号剩余额度，模型行显示估算可用的 token">账号剩余<span class="h-sub">模型可用量 · token</span></span>
+                <span class="h h-name" role="columnheader" aria-label="供应商账号">供应商账号</span>
+                <span class="h h-balance h-num" role="columnheader" aria-label="剩余额度、续航tokens" title="供应商行是账号剩余额度；模型行是估算可用的 token（续航 tokens）">剩余额度<span class="h-sub">续航tokens</span></span>
                 <span class="h-group group-billing" aria-hidden="true">计费与额度</span>
                 <span class="h-group group-sample" aria-hidden="true">样本用量</span>
                 <span class="h h-expiry group-start" role="columnheader" title="最快过期或重置的额度及时间。账号行是额度，模型行是估算 token">最快过期</span>
-                <span class="h h-num h-perunit group-start" role="columnheader" title="1 额度约合多少 token，按缓存读 99%、输入输出 1:1 统一换算后便于横向比较。带 * 的是手动指定或换算的估算值">1 额度约合 token</span>
+                <span class="h h-num h-perunit group-start" role="columnheader" aria-label="tokens/1额度" title="1 单位额度能用多少 token。近似值与 IR 记录只在值后小字标注，magpie 样本数据不标">tokens/1额度</span>
                 <span class="h h-num h-ability group-start" role="columnheader" title="模型库能力评分；点按可填写 0–100 的人工值，模型库更新时按参照比例同步">能力评分</span>
                 <span class="h h-num h-rate group-start" role="columnheader" title="供应商提供的模型倍率；供应商没给时按模型库缓存读取价推算">模型倍率</span>
                 <span class="h" role="columnheader">计费方式</span>

@@ -41,24 +41,26 @@ const data = JSON.parse(m[1]);
 const slugs = data.schemes.map((s) => s.slug);
 let bad = 0;
 const want = (ok, name) => { if (!ok) { bad++; console.log("FAIL", name); } };
-want(slugs.includes("Smart"), "builtin present");
-// 合规的方案名直接就是 magpie 的策略键
-want(slugs.includes("kimi-fast"), "ascii name becomes strategy key: " + slugs.join(","));
+  want(slugs.includes("smart"), "builtin present");
+  // 合规的方案名直接就是 magpie 的策略键
+  want(slugs.includes("kimi-fast"), "ascii name becomes strategy key: " + slugs.join(","));
 want(data.schemes.some((s) => s.name === "我的省钱方案"), "user scheme present");
 want(!data.schemes.some((s) => s.name === "停用的方案"), "disabled scheme absent");
 want(!("at" in data), "routing data is stable (no at)");
 const { strategies } = await import(pathToFileURL(ROUTING).href);
-want(!!strategies.Smart, "builtin strategy key is Smart");
-// 只有启用的方案是 magpie 路由方式里可见的策略键；内置还暴露压缩组专用的
-// IRCompact（必须可枚举，magpie 才能注册这个路由方式）。smart / endurance 是
-// 兼容旧路由组的别名：即便补上也不进 Object.keys，不会出现第二个 IR/Smart。
-const enumerable = Object.keys(strategies);
-want(enumerable.length === 4, "four enumerable strategies: " + enumerable.join(","));
-want(typeof strategies.IRCompact === "function", "IRCompact strategy callable");
-want(!enumerable.includes("smart") && !enumerable.includes("endurance"), "legacy aliases hidden from Object.keys");
-want(typeof strategies["kimi-fast"] === "function", "kimi-fast strategy callable");
-// 兼容别名若被补上（例如仍有路由组写着 IR/endurance），必须指回同一个 Smart。
-for (const k of ["smart", "endurance"]) if (strategies[k]) want(strategies[k] === strategies.Smart, k + " alias points at Smart");
+  want(!!strategies.smart, "builtin strategy key is smart");
+  // 只有启用的方案是 magpie 路由方式里可见的策略键；内置还暴露压缩组专用的
+  // ircompact（必须可枚举，magpie 才能注册这个路由方式）。Smart / endurance /
+  // IRCompact 是兼容旧路由组的别名：即便补上也不进 Object.keys，不会出现第二个 IR/smart。
+  const enumerable = Object.keys(strategies);
+  // 启用方案 smart/top/cheap/s-abc123/kimi-fast + 压缩组专用 ircompact = 6 个可枚举键。
+  want(enumerable.join(",") === "smart,top,cheap,s-abc123,kimi-fast,ircompact", "enumerable strategies: " + enumerable.join(","));
+  want(typeof strategies.ircompact === "function", "ircompact strategy callable");
+  want(!enumerable.includes("Smart") && !enumerable.includes("endurance") && !enumerable.includes("IRCompact"), "legacy aliases hidden from Object.keys");
+  want(typeof strategies["kimi-fast"] === "function", "kimi-fast strategy callable");
+  // 兼容别名若被补上（例如仍有路由组写着 IR/Smart、IR/endurance），必须指回同一个 smart。
+  for (const k of ["Smart", "endurance"]) if (strategies[k]) want(strategies[k] === strategies.smart, k + " alias points at smart");
+  if (strategies.IRCompact) want(strategies.IRCompact === strategies.ircompact, "IRCompact alias points at ircompact");
 console.log("schemes:", data.schemes.map((s) => s.slug + "(" + s.name + ")").join(", "));
 console.log("strategies:", Object.keys(strategies).join(", "));
 rmSync(WORK, { recursive: true, force: true });

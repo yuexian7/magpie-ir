@@ -28,7 +28,7 @@ try {
   const badGraph = await auditTree({root:work,entry:join(work,'routing.mjs'),source:'import "./lib/avoid-journal.mjs";',readFile:f=>readFile(f,'utf8')});
   assert.ok(badGraph.some(reason => reason.includes('node:fs/promises')), 'reject transitive Node imports');
   ({strategies}=await import(pathToFileURL(join(work,'routing.mjs'))));
-  if(typeof strategies.Smart!=='function'||typeof strategies['fixture-route']!=='function')throw new Error('generated strategies are incomplete');
+  if(typeof strategies.smart!=='function'||typeof strategies['fixture-route']!=='function')throw new Error('generated strategies are incomplete');
 } finally {await app.dispose();}
 const names = Object.keys(strategies);
 console.log("strategies:", names.length, names);

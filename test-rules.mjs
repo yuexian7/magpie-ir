@@ -108,6 +108,8 @@ const isSpecialUnit = (r, m) => m.perUnitFinalSource === "special" || m.type ===
 const reverseBad = [];
 for (const r of data.rows) for (const m of r.models) {
   if (isSpecialUnit(r, m)) continue;
+  // 按天平均的样本是每天比值的平均，乘总耗额本就不等于总 token（口径见引擎注释）。
+  if (m.perUnitSampleBasis === "daily") continue;
   if (m.perUnit == null || !(m.spend > 0) || !(m.tokens > 0)) continue;
   const dev = Math.abs((m.perUnit * m.spend) / m.tokens - 1);
   if (dev > 0.02) reverseBad.push(r.providerName + " " + m.id + " 偏差 " + (dev*100).toFixed(1) + "%");
@@ -220,15 +222,23 @@ console.log("  金额未知的行:", unknown.length, unknown.map(r=>r.providerNa
 // 手动基线只从页面配置注入；本测试未传 perUnitDefaults，因此真实数据里不应出现 manual。
 eq("未配置手动基线时不出现 manual", data.rows.flatMap(r=>r.models).every(m=>m.perUnitSource!=="manual"), true);
 
-// 回归 4：每单位 token 必须能反算出累计 token（同一份数据前后一致）
-const reverse2 = [];
-for (const r of data.rows) for (const m of r.models) {
-  // 与回归 1 同口径：paid / token 单位 / special 是固定换算，不是样本反算。
-  if (isSpecialUnit(r, m)) continue;
-  if (m.perUnit == null || !(m.spend > 0) || !(m.tokens > 0)) continue;
-  const dev = Math.abs((m.perUnit * m.spend) / m.tokens - 1);
-  if (dev > 0.05) reverse2.push({ provider: r.providerName, id: m.id, perUnit: m.perUnit, spend: m.spend, tokens: m.tokens, source: m.perUnitSource, finalSource: m.perUnitFinalSource, type: m.type, unit: r.unit, deviation: dev });
-}
+  // 回归 4：每单位 token 必须能反算出累计 token（同一份数据前后一致）
+  // 按天平均的样本是「每天比值的算术平均」，本来就不能再乘总耗额反推总量；
+  // 这类值只要求页面有两列真实样本可显示，其余来源仍要求逐额度自洽。
+  const reverse2 = [];
+  for (const r of data.rows) for (const m of r.models) {
+    // 与回归 1 同口径：paid / token 单位 / special 是固定换算，不是样本反算。
+    if (isSpecialUnit(r, m)) continue;
+    if (m.perUnit == null) continue;
+    const sample = m.perUnitSample || null;
+    if (m.perUnitSampleBasis === "daily") {
+      if (!(sample.tokens > 0 && sample.spend > 0)) reverse2.push({ provider: r.providerName, id: m.id, why: "daily sample missing", perUnit: m.perUnit, sample });
+      continue;
+    }
+    if (!(m.spend > 0) || !(m.tokens > 0)) continue;
+    const dev = Math.abs((m.perUnit * m.spend) / m.tokens - 1);
+    if (dev > 0.05) reverse2.push({ provider: r.providerName, id: m.id, perUnit: m.perUnit, spend: m.spend, tokens: m.tokens, source: m.perUnitSource, finalSource: m.perUnitFinalSource, basis: m.perUnitSampleBasis, days: m.perUnitSampleDays, sample: m.perUnitSample, type: m.type, unit: r.unit, deviation: dev });
+  }
 if (reverse2.length) console.log("  反算明细:", reverse2.slice(0, 5));
 eq("每单位token可反算累计token", reverse2.length, 0);
 

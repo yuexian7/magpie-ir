@@ -92,7 +92,7 @@ const modelOf = (row, id) => (row?.models || []).find((m) => m.id === id) || nul
 // 估算缓存：样本没了也要能用上次算出来的换算率。
 {
   const identity = modelOf(rowOf(collect(ctxOf())), "m");
-  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - 86400_000 } } };
+  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, tokens: 12345, spend: 1, at: NOW - 86400_000 } } };
   const m = modelOf(rowOf(collect(ctxOf({ estimateCache: cache }))), "m");
   ok("缓存命中被认出", m && m.perUnitSource === "cached");
   eq("缓存换算率被沿用", m && m.perUnit, 12345);

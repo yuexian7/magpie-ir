@@ -27,9 +27,9 @@ assert.ok(css.includes(".thead .h-ability { grid-column: 5; grid-row: 1 / span 2
 assert.ok(css.includes(".row > :nth-child(4), .row > :nth-child(5) { box-shadow: inset 1px 0 0 var(--line-2); }"), "表体第 4、5 列要有与表头同位的分界线");
 assert.ok(css.includes(".thead .h-perunit") && css.includes(".thead .h-ability"), "表头两列不能落回第二行");
 
-// ---------- 2. 适用额度：文字居中、所有选项单行 ----------
-assert.ok(css.includes(".num .scope { position: relative; width: 100%; padding-inline: 10px; text-align: center; justify-content: center; }"), "适用额度按钮要撑满单元格并把文字居中");
-assert.ok(css.includes(".num .scope .dot { position: absolute; left: 4px; }"), "状态点必须脱离文本流，否则文字偏左");
+// ---------- 2. 适用额度：占满列宽、文字贴左、所有选项单行 ----------
+assert.ok(css.includes(".num .scope { width: 100%; box-sizing: border-box; padding-inline: 6px 4px; text-align: left; justify-content: flex-start; }"), "适用额度按钮要撑满单元格列宽并把文字贴左");
+assert.ok(css.includes(".num .scope .dot { flex: none; }"), "状态点要留在文本流里，文字从最左开始");
 assert.ok(/\.scope \{[^}]*white-space: nowrap/.test(css), "适用额度文字不得折行");
 assert.ok(/\.menu \.it \{[^}]*white-space: nowrap/.test(css), "额度选项菜单必须单行");
 
@@ -66,68 +66,121 @@ assert.equal(app.includes("guardMigrated"), false, "渲染时不得偷偷改写�
 assert.ok(app.includes("const messageOn=st.messageGuard===true;"), "messageGuard缺省关闭，不继承正文开关");
 assert.equal(app.includes('k === "messageGuard" && state.settings[k] === undefined'), false, "切换只取反本项，不继承正文开关");
 
-// ---------- 5. 本机 DSH：状态灯、离线提示、测试连通性 ----------
-assert.ok(app.includes("state.jobs?.bridge"), "连通状态来自 state.jobs.bridge");
+// ---------- 5a. 续航页排版：左边距、固定行高、等宽列、单行截断、表头文案 ----------
+assert.ok(html.includes('aria-label="供应商账号">供应商账号'), "第一列表头改为供应商账号");
+assert.equal(html.includes("(账号/模型)"), false, "供应商副标题（账号/模型）已去掉");
+assert.ok(html.includes('aria-label="剩余额度、续航tokens"') && html.includes('<span class="h-sub">续航tokens</span>'), "第 2 列主文案剩余额度 + 副文案续航tokens");
+assert.ok(html.includes('aria-label="tokens/1额度"') && html.includes(">tokens/1额度</span>"), "第 4 列改名为 tokens/1额度");
+assert.equal(html.includes("模型可用量 · token"), false, "模型可用量副标题已去掉");
+assert.equal(html.includes("1 额度约合 token"), false, "旧表头文案已去掉");
+assert.ok(css.includes(".page { position: absolute; inset: 0; min-height: 0; overflow: auto; padding: 12px 0 20px; display: none; }"), "页面左右不再叠加宿主内缩");
+assert.ok(css.includes("padding: 0 12px 0 0;"), "顶栏左内缩归零，和卡片同左线");
+assert.ok(css.includes(".prow, .mrow { --row-surface: var(--card); height: 32px;"), "数据行固定 32px 行高");
+assert.ok(css.includes(".thead .h, .h-group { display: flex; align-items: center; padding: 5px 10px; line-height: 1.35; white-space: nowrap; }"), "表头紧凑两行");
+assert.ok(css.includes("--name-width: 190px;") && css.includes("--calllimit-width: 82px;") && css.includes("--sample-width: 98px;"), "列宽收窄到默认窗口可见调用限制列");
+assert.ok(css.includes(".endurance-grid .row > * { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }"), "单元格一律单行截断");
+assert.ok(css.includes(".endurance-grid .thead .h-name { padding-inline-start:20px; }"), "表头供应商名与箭头后的名称左对齐");
+assert.ok(css.includes(".p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; padding: 0 8px 0 2px; text-align: left; }"), "展开箭头贴住左边缘");
+assert.ok(css.includes(".pname .nm.nm-sm { font-size: 11px; }") && app.includes('nmLen > 24 ? " nm-sm"'), "超长供应商名缩小字号");
+assert.ok(app.includes("midEllipsis(r.account)"), "账号名中间省略保尾 4 位");
+assert.ok(app.includes("perUnitSample") && app.includes("按基准模型样本 × 倍率换算"), "样本两列用 perUnitSample，inferred 说明来历");
+assert.ok(app.includes('title="没有可用的样本数据">—</span>'), "没有样本时样本列显示破折号");
+assert.equal(app.includes("fixedPerUnit"), false, "token 单位固定 1:1 已删除");
+assert.equal(app.includes("tokenUnit"), false, "tokenUnit 已删除");
+assert.equal(css.includes(".num .scope { position: relative;"), false, "适用额度不再居中");
+assert.ok(css.includes(".group-head-row > h3 { margin:0; font-size:14px; font-weight:600; line-height:1.4; }"), "路由组名清掉默认 margin 与按钮同中线");
+assert.ok(css.includes(".fp-turn summary *, .fp-dialogue summary * { cursor: pointer; }"), "指纹展开项子元素也是手型光标");
+assert.equal(/function renderEndurance\(\)[\s\S]*?hideEmpty/.test(app.slice(app.indexOf("function renderEndurance"), app.indexOf("function withScrollAnchor"))), false, "hideEmpty 不再过滤渲染");
+console.log("endurance layout assertions ok");
+
+// ---------- 5. IR连接（DIC）：独立设置节、状态灯、安装提示与一键测试 ----------
+assert.ok(app.includes("<h2>IR连接（DIC）</h2>"), "IR连接（DIC）独立成节");
+assert.ok(app.indexOf("<h2>模型库数据</h2>") < app.indexOf("<h2>IR连接（DIC）</h2>"), "IR连接（DIC）排在模型库数据之后");
+assert.ok(/href="https:\/\/github\.com\/yuexian7\/dsh-ir-connect" target="_blank" rel="noopener noreferrer"/.test(app), "名称链接到 DIC 仓库并新窗口打开");
+assert.equal(app.includes('id="bridgeInfo"'), false, "旧的 #bridgeInfo 区块已删除");
+assert.ok(app.includes('id="bridgeStatus"'), "连通状态有独立容器");
+assert.ok(app.includes("state.jobs?.bridge"), "连通状态只来自 state.jobs.bridge");
 assert.ok(app.includes('class="bridge-lamp') && css.includes(".bridge-lamp.online") && css.includes(".bridge-lamp.error"), "状态灯要有三态");
-assert.ok(app.includes("未检测到「IR连接」（DIC）DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。"), "离线安装提示文案");
+assert.ok(app.includes("需在本机 DSH 安装并启用 DIC 插件（点名称打开仓库）"), "未连通安装提示文案");
 assert.ok(app.includes("data-bridge-test"), "测试连通性按钮");
 assert.ok(app.includes("state.options={...state.options,irBridgeTestAt:token}"), "按钮只写 irBridgeTestAt");
 assert.ok(app.includes('markPending("bridge",token)'), "按钮要进入待回音状态");
-assert.ok(app.includes('kind === "bridge" ? "testing"'), "等待期间按钮转圈并禁用");
-assert.equal(/data-bridge-test[^]*?state\.settings=/.test(app.slice(app.indexOf("data-bridge-test"), app.indexOf("data-bridge-test") + 400)), false, "测试连通性不得改设置");
+assert.ok(app.includes("void pollBridgeStatus(token)"), "测试后 bounded 轮询结果");
 assert.ok(app.includes("测试仅检查本机服务，不请求模型、不消耗账号额度"), "说明探测不消耗额度");
-
-
-// 只在设置页可见时低频读轻量jobs；过期心跳绝不能永久显示绿色。
-const bridgeStart = app.indexOf("  const BRIDGE_POLL_MS =");
+const bridgeStart = app.indexOf("  let bridgeReadSeq = 0;");
 const bridgeEnd = app.indexOf("  // ── 路由范围配置与最近观察记录", bridgeStart);
+assert.ok(bridgeStart > 0 && bridgeEnd > bridgeStart, "找不到连通状态区块");
 const bridgeCode = app.slice(bridgeStart, bridgeEnd);
-assert.ok(bridgeCode.includes('state.tab === "settings" && !document.hidden'));
-assert.equal(/loadData|loadVersion|flushSave|renderSettings/.test(bridgeCode), false);
-assert.ok(bridgeCode.includes('document.addEventListener("visibilitychange", syncBridgePolling)'));
-assert.ok(bridgeCode.includes('addEventListener("pagehide"'));
-const handlers = {}, timers = new Map(), pendingBridge = new Map();
+assert.ok(!/BRIDGE_STALE_MS|BRIDGE_POLL_MS|expiresAt/.test(bridgeCode), "不再用 45 秒过期判断让灯自己掉线");
+assert.ok(!/setInterval/.test(bridgeCode), "没有常驻定时器");
+assert.ok(bridgeCode.includes("await readJobsSnapshot()") && bridgeCode.includes("10"), "点按钮后最多轮询 10 秒");
+assert.ok(bridgeCode.includes('state.tab !== "settings"'), "离开设置页不重画");
+
+let lastBridgeMarkup = "", clock = 100000, jobsReads = 0, toasts = [], nextBridge = null;
+const pendingBridge = new Map();
 const fakeState = { tab: "settings", jobs: {} };
-const fakeDocument = { hidden: false, getElementById: () => ({ set innerHTML(value) { lastBridgeMarkup = value; } }), addEventListener: (name, fn) => { handlers[name] = fn; } };
-let lastBridgeMarkup = "", clock = 100000, nextTimer = 0, jobsReads = 0, nextBridge = null;
-const bridgeApi = new Function("state", "document", "Date", "readJobsSnapshot", "pendingJobs", "setTimeout", "clearTimeout", "addEventListener", "esc", "fmtTime",
-  bridgeCode + "\nreturn { markup:bridgeStatusMarkup, sync:syncBridgePolling };"
+const fakeDocument = { getElementById: () => ({ set innerHTML(value) { lastBridgeMarkup = value; } }) };
+const bridgeApi = new Function("state", "document", "Date", "readJobsSnapshot", "pendingJobs", "setTimeout", "toast", "esc", "fmtTime",
+  bridgeCode + "\nreturn { markup: bridgeStatusMarkup, poll: pollBridgeStatus, readOnce: readBridgeOnce };"
 )(fakeState, fakeDocument, { now: () => clock }, async () => { jobsReads++; return { bridge: nextBridge }; }, pendingBridge,
-  (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, (id) => timers.delete(id),
-  (name, fn) => { handlers[name] = fn; }, String, String);
-const flushBridge = async () => { await Promise.resolve(); await Promise.resolve(); };
-nextBridge = { phase: "connected", connected: true, checkedAt: clock, token: 1 };
+  (fn, ms) => { clock += ms; setTimeout(fn, 0); return 1; }, (t) => toasts.push(t), String, (ms) => ms ? "2026-12-22 15:00" : "");
+
+nextBridge = { phase: "connected", connected: true, checkedAt: clock, peer: "dsh@local", token: 1 };
 fakeState.jobs.bridge = nextBridge;
 assert.ok(bridgeApi.markup().includes('bridge-lamp online'));
-fakeState.jobs.bridge.linkTest = { from: "dsh-upstream-auto-continue", phase: "verified", at: clock, verifiedAt: clock };
-assert.ok(bridgeApi.markup().includes("DSH 发起") && bridgeApi.markup().includes("已通过"));
-fakeState.jobs.bridge.linkTest = { from: "magpie-ir", phase: "testing", at: clock, verifiedAt: 0 };
-assert.ok(bridgeApi.markup().includes("IR 发起") && bridgeApi.markup().includes("正在验证"));
-fakeState.jobs.bridge.linkTest.phase = "expired";
-assert.ok(bridgeApi.markup().includes("未通过（已过期）"));
-clock += 45000;
-assert.equal(bridgeApi.markup().includes('bridge-lamp online'), false);
-assert.ok(bridgeApi.markup().includes('未确认（状态已过期）'));
-fakeState.jobs.bridge = { ...nextBridge, expiresAt: clock + 1000 };
-assert.ok(bridgeApi.markup().includes('bridge-lamp online'), "显式expiresAt优先");
-clock += 1000;
-assert.equal(bridgeApi.markup().includes('bridge-lamp online'), false);
-nextBridge = { phase: "connected", connected: true, checkedAt: clock };
-bridgeApi.sync(); await flushBridge();
-assert.equal(jobsReads, 1); assert.equal(timers.size, 1);
-assert.equal([...timers.values()][0].ms, 5000);
-assert.ok(lastBridgeMarkup.includes('bridge-lamp online'));
-nextBridge = { phase: "disconnected", connected: false, checkedAt: clock };
-const tick = [...timers.values()][0]; timers.clear(); await tick.fn();
-assert.equal(jobsReads, 2); assert.equal(lastBridgeMarkup.includes('bridge-lamp online'), false);
-fakeDocument.hidden = true; handlers.visibilitychange(); await flushBridge();
-assert.equal(timers.size, 0); assert.equal(jobsReads, 2);
-fakeDocument.hidden = false; handlers.visibilitychange(); await flushBridge();
-assert.equal(jobsReads, 3); assert.equal(timers.size, 1);
-fakeState.tab = "endurance"; bridgeApi.sync(); await flushBridge();
-assert.equal(timers.size, 0); assert.equal(jobsReads, 3);
-console.log("bridge visible-only jobs polling, expiry and lifecycle ok");
+assert.ok(bridgeApi.markup().includes("已连接") && bridgeApi.markup().includes("dsh@local") && bridgeApi.markup().includes("检查时间"), "已连接显示 peer 与检查时间");
+assert.ok(bridgeApi.markup().includes("https://github.com/yuexian7/dsh-ir-connect"), "已连接也保留仓库链接");
+// 旧实现过 45 秒就把灯熄灭；新方案只看宿主最后写下的 phase/connected。
+clock += 45 * 24 * 3600 * 1000;
+assert.ok(bridgeApi.markup().includes('bridge-lamp online'), "时间流逝不会让灯自己掉线");
+fakeState.jobs.bridge = { phase: "testing", connected: false, token: 2 };
+assert.ok(bridgeApi.markup().includes("正在测试"));
+assert.ok(!bridgeApi.markup().includes('bridge-lamp online'));
+fakeState.jobs.bridge = { phase: "disconnected", connected: false, error: "未连接" };
+assert.ok(bridgeApi.markup().includes("未连接") && bridgeApi.markup().includes("需在本机 DSH 安装并启用 DIC 插件（点名称打开仓库）"));
+assert.equal(bridgeApi.markup().split("未连接").length - 1, 1, "正常未连通不重复显示「未连接」告警");
+fakeState.jobs.bridge = { phase: "error", connected: false, error: "桥接服务启动失败" };
+assert.ok(bridgeApi.markup().includes("连接异常") && bridgeApi.markup().includes("桥接服务启动失败"));
 
+// 进入设置页只读一次 jobs。
+nextBridge = { phase: "connected", connected: true, checkedAt: clock, peer: "p" };
+jobsReads = 0; lastBridgeMarkup = "";
+await bridgeApi.readOnce();
+assert.equal(jobsReads, 1, "进入设置页读一次快照");
+assert.ok(lastBridgeMarkup.includes('bridge-lamp online'));
+fakeState.tab = "endurance";
+await bridgeApi.readOnce();
+assert.equal(jobsReads, 1, "离开设置页不在后台读快照");
+
+// 点按钮后的轮询：同一 token 的终态落地即停并重画。
+fakeState.tab = "settings"; jobsReads = 0; toasts = []; pendingBridge.set("bridge", { token: 7, at: Date.now() });
+nextBridge = { phase: "testing", token: 7 };
+const connectedLater = { phase: "connected", connected: true, checkedAt: clock, peer: "p", token: 7 };
+const bridgeRead = async () => { jobsReads++; return { bridge: jobsReads >= 2 ? connectedLater : nextBridge }; };
+const pollApi = new Function("state", "document", "Date", "readJobsSnapshot", "pendingJobs", "setTimeout", "toast", "esc", "fmtTime",
+  bridgeCode + "\nreturn { poll: pollBridgeStatus };"
+)(fakeState, fakeDocument, { now: () => clock }, bridgeRead, pendingBridge,
+  (fn, ms) => { clock += ms; setTimeout(fn, 0); return 1; }, (t) => toasts.push(t), String, (ms) => ms ? "2026-12-22 15:00" : "");
+await pollApi.poll(7);
+assert.equal(jobsReads, 2, "看到终态就停止轮询");
+assert.equal(pendingBridge.has("bridge"), false, "终态清掉待回音");
+assert.ok(lastBridgeMarkup.includes('bridge-lamp online'));
+assert.equal(toasts.length, 0, "正常结果不弹超时");
+
+// 宿主一直不回话：最多 10 秒后给明确结论，不让按钮永远停在测试中。
+pendingBridge.set("bridge", { token: 8, at: Date.now() });
+nextBridge = { phase: "testing", token: 8 };
+toasts = []; jobsReads = 0;
+const stuckApi = new Function("state", "document", "Date", "readJobsSnapshot", "pendingJobs", "setTimeout", "toast", "esc", "fmtTime",
+  bridgeCode + "\nreturn { poll: pollBridgeStatus };"
+)(fakeState, fakeDocument, { now: () => clock }, async () => { jobsReads++; return { bridge: nextBridge }; }, pendingBridge,
+  (fn, ms) => { clock += ms; setTimeout(fn, 0); return 1; }, (t) => toasts.push(t), String, (ms) => ms ? "2026-12-22 15:00" : "");
+await stuckApi.poll(8);
+assert.ok(jobsReads <= 11, "轮询次数受 10 秒预算限制");
+assert.equal(pendingBridge.has("bridge"), false, "超时也要清掉待回音");
+assert.ok(lastBridgeMarkup.includes("连接异常") && lastBridgeMarkup.includes("超时"), "超时给连接异常结论");
+assert.equal(toasts.length, 1, "超时提示一次");
+console.log("IR连接（DIC）one-shot read, bounded test poll and lamp states ok");
 // ---------- 6. 指纹接线：题目与回答经本机 DSH 的 DIC 会话 ----------
 assert.ok(html.indexOf('src="fp-launch.js"') < 0, "旧的浏览器发题脚本已移除");
 assert.ok(app.includes('id="fpModel"') && app.includes('id="fpEffort"') && app.includes('id="fpRounds"'), "页面选择请求模型、思考档位与轮数");

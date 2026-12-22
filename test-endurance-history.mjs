@@ -26,6 +26,7 @@ assert.equal(own(result).perUnitFrom.id, "old");
 assert.equal(own(result).perUnitFrom.historical, true);
 assert.equal(own(result).perUnitFrom.source, "measured");
 assert.equal(own(result).spend, 0);
+assert.deepEqual(own(result).perUnitSample, { tokens: 1000, spend: 10, from: "old" });
 assert.equal(own(result).confidence.reqs, 101);
 assert.equal(row(result).totalSpend, 0);
 assert.equal(row(result).totalTokens, 100);
@@ -61,12 +62,13 @@ assert.equal(spendOf({ "p|A|Total": { days: { [OLD]: 9 } }, "p|b|Total": { days:
 assert.equal(own(collect(context({ credits: { "p|b|Total": { days: { [OLD]: 10 } } } }))).perUnitSource, "approx");
 
 const identity = own(result);
-const hit = (source = "measured", extra = {}) => ({ unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 80, mix: 160, factor: 2, rate: 2, source, at: NOW - 1000, ...extra });
+const hit = (source = "measured", extra = {}) => ({ unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 80, mix: 160, factor: 2, rate: 2, source, at: NOW - 1000, tokens: 80, spend: 1, ...extra });
 // 自身实测缓存优先于旧模型倍率推算，且保留原始时间和来源。
 const cached = own(collect(context({ cache: { models: { "p|a|new": hit() } } })));
 assert.equal(cached.perUnit, 80);
 assert.equal(cached.perUnitSource, "cached");
 assert.equal(cached.perUnitCachedSource, "measured");
+assert.deepEqual(cached.perUnitSample, { tokens: 80, spend: 1, from: "self", at: NOW - 1000 });
 // 缓存保存/恢复 inferred 出处，不丢成实测。
 const replay = collect(context({ old: null, current: null, credits: {}, cache: { models: result.estimates } }));
 assert.equal(own(replay).perUnitSource, "cached");
@@ -97,7 +99,7 @@ assert.equal(own(collect(crossCurrency)).perUnitSource, "approx");
 const usdCache = context({ old: null, current: null, credits: {}, cache: { models: { "p|a|new": hit("measured", { unit: "USD" }) } } });
 usdCache.quota["p/a"].quota.windows = [{ name: "CNY balance", balance: 100, unit: "CNY" }];
 assert.equal(own(collect(usdCache)).perUnitSource, "approx");
-const ref = { id: "old", perUnit: 100, rate: 1, type: "paid", scope: "general", unit: "积分", quotaPool: "pool", perUnitSource: "measured" };
+const ref = { id: "old", perUnit: 100, rate: 1, type: "paid", scope: "general", unit: "积分", quotaPool: "pool", perUnitSource: "measured", perUnitSample: { tokens: 100, spend: 1, from: "self" } };
 const target = { id: "new", rate: 2, type: "paid", scope: "general", unit: "积分", quotaPool: "pool" };
 assert.equal(perUnitFromRate([ref], target).perUnit, 50);
 for (const change of [{ type: "plan" }, { scope: "limited" }, { unit: "USD" }, { quotaPool: "other" }]) assert.equal(perUnitFromRate([{ ...ref, ...change }], target), null);

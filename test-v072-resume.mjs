@@ -88,7 +88,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   const css = readFileSync(join(SRC, "page", "app.css"), "utf8");
   ok("页面按显式值读错误处理开关", app.includes("const messageOn=st.messageGuard===true;"));
   ok("去掉两个开关的联动分支", !app.includes("第一次点击必须是“关”"));
-  ok("日志行有完整路径提示", app.includes('title:state.logFile||""'));
+  ok("日志行只给打开按钮、不显示路径", app.includes('data-open-log-dir') && app.includes('irOpenLogDir:Date.now()') && !app.includes('title:state.logFile||""'));
   ok("日志行标签保留最小宽度", /\.set-row \.lbl \{[^}]*min-width: 12ch/.test(css));
   ok("日志值可以省略而不撑开", /\.set-row \.val \{[^}]*text-overflow: ellipsis/.test(css));
   ok("进度按请求显示", app.includes("已返回") && app.includes("个请求"));

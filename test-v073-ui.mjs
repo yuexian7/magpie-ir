@@ -54,7 +54,7 @@ assert.equal(cancelBody.includes("fpState.cancelling = true"), false, "取消不
 assert.ok(fpStart.indexOf('markPending("fingerprint", token)') < fpStart.indexOf("await flushSave(false)"));
 assert.ok(fpStart.indexOf("renderFingerprint()") < fpStart.indexOf("await flushSave(false)"));
 assert.ok(app.includes("普通测试不会联网更新"), "参考库提示文案保留");
-assert.ok(app.includes("最多 1 MB，超出自动删除最早记录"));
+assert.ok(app.includes("上限 10000 条，满了先删最旧的 5000 条"));
 
 assert.equal(app.includes("imageRewrite"), false);
 assert.equal(app.includes("imageDescModel"), false);

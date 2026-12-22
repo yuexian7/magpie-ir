@@ -1,7 +1,7 @@
 // 0.7.6 压缩模型接管回归（全部离线）：
 //   * 识别真正的压缩请求（系统提示词 / 最后用户消息 / Codex trigger / 路径）；
 //   * 原路由组有 compact 规则时不接管，没有时才改到插件压缩组；
-//   * IRCompact 按续航排序，免费/不限量优先，且不出现在路由方式选择器里；
+//   * ircompact 按续航排序，免费/不限量优先；旧键 IRCompact 只作非枚举别名；
 //   * 保存只维护插件自己的压缩组，撤掉 0.7.5 写过的旧规则，不碰用户规则。
 import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
@@ -60,9 +60,11 @@ const DATA = {
   schemes: [{ slug: "Smart", enabled: true, steps: [{ billing: "any", account: "any", filter: "any", sort: "order" }] }],
 };
 const S = make(DATA);
-assert.equal(typeof S.IRCompact, "function");
-assert.deepEqual(S.IRCompact("group/ir-compress", [{ key: "pa" }, { key: "pb" }, { key: "pc" }, { key: "pd" }]), [1, 2, 0, 3]);
-assert.equal(Object.keys(S).includes("IRCompact"), true, "magpie 必须能枚举到压缩策略");
+assert.equal(typeof S.ircompact, "function");
+assert.deepEqual(S.ircompact("group/ir-compress", [{ key: "pa" }, { key: "pb" }, { key: "pc" }, { key: "pd" }]), [1, 2, 0, 3]);
+assert.equal(Object.keys(S).includes("ircompact"), true, "magpie 必须能枚举到压缩策略");
+assert.equal(S.IRCompact, S.ircompact, "旧键 IRCompact 仍指回同一策略");
+assert.equal(Object.keys(S).includes("IRCompact"), false, "旧键不出现在路由方式选择器里");
 
 // ---------- 4. 宿主保存 ----------
 const WORK = mkdtempSync(join(tmpdir(), "ir-v076-"));
@@ -124,7 +126,7 @@ const after = providers();
 const group = after.groups.find((g) => g.id === "ir-compress");
 assert.deepEqual(group.members, ["p/m", "p/m2"]);
 assert.deepEqual(group.placed, ["p/m", "p/m2"]);
-assert.equal(group.routing, basename(WORK) + "/IRCompact", "压缩组用实际插件目录前缀");
+assert.equal(group.routing, basename(WORK) + "/ircompact", "压缩组用实际插件目录前缀与小写策略键");
 assert.equal(group.note, "IR 插件：上下文压缩模型（自动维护）");
 assert.equal((group.rules || []).length, 0);
 assert.equal(after.groups.find((g) => g.id === "g-old").rules.length, 0, "撤掉 0.7.5 写的旧规则");

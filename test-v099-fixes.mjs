@@ -24,7 +24,7 @@ for(const [tier,expected] of [['Weak',[0,1]],['MidAbility',[2,3,4]],['Strong',[5
  assert.deepEqual(fn.explain('g',seats).rules[0].selected,expected);
 }
 assert.ok(css.includes('.settings { width: 100%; max-width: none;'));
-assert.ok(css.includes('height:1.4em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap'));
+assert.ok(css.includes('.real-model-chip .nm,.real-model-chip .id') && css.includes('overflow:hidden; text-overflow:ellipsis; white-space:nowrap'));
 assert.ok(app.includes('on:m.id===autoId'));assert.ok(css.includes('real-model-picker .tick { color:var(--good)'));
 let closed=0;const menu={el:{contains:x=>x==='inside'}};const listeners={};
 vm.runInNewContext(block('  addEventListener("scroll", (event)', '  // ── 配置持久化'),{addEventListener:(type,fn)=>listeners[type]=fn,menu,closeMenu:()=>closed++});

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { emptyQuotaLearning, recordQuotaSnapshot, learnQuotaIntervals, quotaUsageCounters } from "./lib/quota-learning.mjs";
+import { emptyQuotaLearning, recordQuotaSnapshot, learnQuotaIntervals, quotaUsageCounters, pruneQuotaLearning } from "./lib/quota-learning.mjs";
 import { attribute, usageInWindow, collect, emptyIndex } from "./lib/endurance.mjs";
 const t = Date.parse("2026-12-19T12:00:00Z");
 const usage = (reqs, tokens, last=t) => ({ reqs, in:tokens, out:0, cr:0, cw:0, last });
@@ -84,4 +84,19 @@ const mixed=emptyQuotaLearning();
 recordQuotaSnapshot(mixed,snapshot(readOne,100,{A:usage(0,0,readOne),B:usage(0,0,readOne)}));
 recordQuotaSnapshot(mixed,snapshot(readTwo,90,{A:usage(1,100,readTwo),B:usage(1,300,readTwo)}));
 assert.equal(learnQuotaIntervals(mixed).length,0,"multi-model balance decrease has no unique attribution");
+
+// 保留月数裁剪：原地删除过旧快照，不改变现有 record/learn 的签名与结果。
+{
+  const now = Date.parse("2026-12-20T00:00:00Z");
+  const pruned = { version: 1, snapshots: [
+    { at: now - 100 * 86400000, identity: "old" },
+    { at: now - 60 * 86400000, identity: "keep" },
+    { at: now - 1000, identity: "new" },
+  ] };
+  assert.equal(pruneQuotaLearning(pruned, 3, now), 1);
+  assert.deepEqual(pruned.snapshots.map(s => s.identity), ["keep", "new"]);
+  assert.equal(pruneQuotaLearning(pruned, 3, now), 0);
+  assert.equal(pruneQuotaLearning({ version: 1, snapshots: [] }, 3, now), 0);
+  assert.equal(pruneQuotaLearning(null, 3, now), 0);
+}
 console.log("quota snapshot, readAt alignment, table sample and partial-credit learning regression passed");

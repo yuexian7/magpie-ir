@@ -60,7 +60,11 @@ assert.equal(h.compressDirty(), false, "关闭时不需要插件组");
 const changeStart = app.indexOf('$("#settings").addEventListener("change"');
 const changeEnd = app.indexOf('const inp=e.target.closest("input[data-set]")', changeStart);
 assert.ok(changeStart >= 0 && changeEnd > changeStart);
-const changeBlock = app.slice(changeStart, changeEnd);
+// 只圈压缩勾选那一段：同一 change 监听里前面的额度时效下拉会写 settings，
+// 不能把它们算进「勾选压缩模型」的断言里。
+const pickStart = app.indexOf('const pick=e.target.closest("[data-compress]")', changeStart);
+assert.ok(pickStart >= changeStart && pickStart < changeEnd, "找不到压缩勾选处理段");
+const changeBlock = app.slice(pickStart, changeEnd);
 assert.ok(changeBlock.includes("updateCompressSummary()"));
 assert.equal(changeBlock.includes("renderSettings()"), false, "勾选压缩模型不能整页重画");
 assert.equal(changeBlock.includes("touchConfig()"), false, "勾选压缩模型不能写 options 触发宿主重启");

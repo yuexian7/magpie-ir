@@ -387,10 +387,17 @@ export function make(DATA) {
   }
   // 插件自用的压缩策略：不在方案列表里出现，但路由组的 routing 可以直接指向它。
   // 只按续航排序，免费/不限量优先；上游异常仍由 order 的避让表压到最后。
-  if (!strategies.IRCompact) {
-    // 必须是可枚举属性：magpie 通过枚举 strategies 注册路由方式；
-    // 非枚举的话组里的 magpie-intelligent-routing/IRCompact 会找不到。
-    strategies.IRCompact = strategyFor({ slug: "IRCompact", name: "压缩续航优先", enabled: true, steps: [{ billing: "any", account: "any", filter: "any", sort: "enduranceMost" }] });
+  var compactStrategy = strategies.ircompact;
+  if (!compactStrategy) {
+    // 键必须可枚举：magpie 通过枚举 strategies 注册路由方式。新键统一小写，
+    // 与三套方案名一致；非枚举的话组里的 .../ircompact 会找不到。
+    compactStrategy = strategyFor({ slug: "ircompact", name: "压缩续航优先", enabled: true, steps: [{ billing: "any", account: "any", filter: "any", sort: "enduranceMost" }] });
+    strategies.ircompact = compactStrategy;
+  }
+  // 旧路由组/旧快照里仍写着 IRCompact：补一个非枚举别名，运行时仍命中同一策略，
+  // 但 magpie 枚举时不看它，路由方式选择器不会再多出一个旧键。
+  if (!Object.prototype.hasOwnProperty.call(strategies, "IRCompact")) {
+    Object.defineProperty(strategies, "IRCompact", { value: compactStrategy, enumerable: false, configurable: true, writable: true });
   }
   return strategies;
 }

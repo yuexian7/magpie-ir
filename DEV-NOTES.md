@@ -945,3 +945,74 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 - 修复后同一真实Magpie Bun1.4.4父进程启动Node worker：exit0、ready、552条、dataDate2026-12-16、12,685,592字节，锁正常释放。用户实际安装目录已备份并局部替换worker，缓存由547条/2026-12-13更新到552条/2026-12-16。取消、迟到结果和旧缓存保护专项保持通过。
 - 全量门禁还复现锁竞争的旧时钟问题：等待guard前采样的now可能早于已拿锁者的beatAt，误判活锁为未来/失活。acquire在guard内重新采样时钟，新增传now=1仍不可抢活锁的确定性回归。
 - 每次涉及独立worker必须运行真实接口+真实宿主启动链，至少一轮开放stderr确认实际退出码；模拟HTTP服务与纯函数全绿不能证明Windows文件替换无异常。任何void异步任务必须立即处理拒绝，进度文件也需Windows原子替换退避，不能只给主缓存加重试。
+
+## 2026-12-22：0.20.0 八项需求改造（按需连通、数值出处、设置重排、内置方案）
+
+本轮是用户一次性提出的 8 项需求的整体改造。原则：状态必须如实、请求必须按需、数值必须有出处。
+
+### 1. 模型库刷新：页面永远「和上次一样」/ 一直更新中
+
+- 真实安装证据：worker 下载成功后，进度文件写入失败（Windows EPERM/EBUSY）被当成致命错误；失败终态又走同一条被占用的原子写入，宿主只能等满 180 秒写「下载进程中断或超时」。stderr 为空、锁已释放、pid 已死，用户在页面上只看到旧数据。
+- `lib/library-worker.mjs`：进度/展示写入失败只记 op 日志并继续下载；终态独立重试（5 次退避）；权威 job 全写失败时改用 `page/library-progress.js` 兜底，仍受单调闸门保护。
+- `host.js`：worker `exit`/`error` 立即写终态（带 exitCode/signal/stderrFile/failure）；重启后锁不存在、锁属于别的 token、pid 已死 → 下次 boot/tick 立即判错；锁匹配但心跳停超过 60 秒才判失联；错误文案包含锁状态、pid、失联秒数。
+- 自动重试：仅非取消的 `phase=error`，30 秒后一次，token 递增、attempt=2；手动刷新优先；第二次失败不再重试（自动刷新进入 30 分钟冷却）。
+- 页面：`jobs.library` 用 `finishedAt ?? updatedAt` 显示成功/失败时间，失败保留旧缓存统计并注明；不再把 `fetchedAt` 当刷新时间。
+
+### 2. DIC 连通与模型列表：按需、一次、可缓存
+
+- 根因：`bridgeWatch` 每 5 秒无条件 health/status/catalog，`jobs.bridge`/`jobs.fpCatalog` 反复改写导致页面重画闪烁；页面还有 45 秒过期把已连接判成「未确认」。
+- 改为本地连通缓存 `state.bridge {connected, peer, checkedAt}`：启动时已连通就不再发健康检查；未连通 1 秒重试（`bridgeLastAttemptAt` 节流），连上即 `clearBridgeRetry`；只有 `options.irBridgeTestAt` 新 token 才跑一次真实往返。
+- 真实请求（指纹启动/查询/目录）失败时 `bridgeConnectionFailed` 回到未连通并恢复 1 秒重试；业务性 4xx/忙碌不算掉线。
+- 模型列表：`options.irFpCatalogAt` 新 token → 请求一次，非空才原子写 `.ir-fp-catalog.json` 并发布 `jobs.fpCatalog`；空/失败 1 秒重试，成功后停；`page/data.js` 增加 `payload.fpCatalog`，启动即可用。
+- 页面：进入设置页单次读 `jobs`；指纹页目录优先 `data.fpCatalog`，`jobs.fpCatalog.at` 更新时才替换；右上「刷新模型列表」写 token 后最多等 10 秒；每次页面加载只写一次 token。删除所有 5 秒/4 秒轮询与 visibility 监听。
+- 指纹启动前的连通等待：缓存已连通直接过，否则最多等 15 秒（1 秒节奏）。
+
+### 3. 指纹页实际模型
+
+- 「将请求」改为「当前设置的实际模型为：」，解析顺序：magpie 已启用模型（续航页 rows→models，排除 off/disabled）→ 模型 id 前缀/DSH provider id → 去 `-plugin`、忽略大小写与 `._/`、去日期/租户后缀后先精确再包含；匹配不到显示 `-`。
+- 「设置为实际模型 / 已是实际模型」只出现在能落到 magpie 模型的结果里；写 `actualModels[providerId||apiId]`，同时删 `r.key|model.id`、`providerId||model.id` 两个旧键，再 `touchConfig()`。
+
+### 4. 设置页重构
+
+- 「IR连接（DIC）」独立 section 放在「模型库数据」下方，名称链到 `https://github.com/yuexian7/dsh-ir-connect`；未连通提示需安装；状态灯只在宿主 `phase=error` 时变红。
+- `deepsuck.icu` → `https://deepsuck.icu/llm-ranking/`；删除「写入」板块、「隐藏没有数据的模型」勾选项、余额补查与请求存档行。
+- 「magpie用量自动刷新」（默认关）：`reason==='manual'` 且开启时，refresh 入口先 `GET 127.0.0.1:<gatewayPort>/v1/magpie/quotas`（60 秒超时，失败不阻断），结束后再采集；boot 不触发。
+- 「magpie额度读取」（默认开）：关闭时不产 measured/shared/inferred/cached/ir，样本列为空，只 manual/approx。「IR自动记录额度」（默认关）+ 时效 1/2/3/6/12 个月（默认 3）：每次额度刷新后记录各供应商账户额度，先 prune 再 learn，作为最后一级真实样本兜底。
+- 日志：只保留「打开日志文件夹」按钮（写 `options.irOpenLogDir` 时间戳，宿主 `explorer.exe` 打开，不显示路径）；文案改为「记录所有插件动作与时间；上限 10000 条，满了先删最旧的 5000 条」。
+
+### 5. 续航数值来源与算法
+
+- `lib/endurance.mjs`：删除 `MIN_REQ=5`/`REQ_CAP=100` 与 token 单位 `special`；索引保留 180 天，消费全部可用日期。
+- 逐请求 credits 优先（perUnit=requestTokens/requestSpend）；否则只看「当天排除决策模型后只剩一个模型且 credits-daily>0」的有效天，每天 ratio=tokens/credits，perUnit=有效天平均；多模型日跳过；倍率推算要求基准带真实样本。
+- 每个模型新增 `perUnitSample={tokens,spend,from,at?}` 与 `perUnitSampleBasis`（request/daily/inferred/ir）、`perUnitSampleDays`；非近似来源无样本即降级；估算缓存增加 tokens/spend/basis/days，缺 tokens/spend 的旧条目失效。
+- 页面标记只看 `perUnitFinalSource`：manual/approx=（近似）、ir=（IR记录）、其余不标；删除 `fixedPerUnit`/`tokenUnit`/`SAMPLE_SOURCES.special` 与 inferred 星号；样本列优先 `perUnitSample`，IR 样本不并入行级合计。
+- 注意：按天平均的 perUnit 不能再乘总耗额反推总 token，`test-rules` 的两条反算断言已按 `perUnitSampleBasis==='daily'` 放行，只校验样本两列非空。
+
+### 6. 续航排版
+
+- 已安装的 magpie 0.1.7042 只有 IR 带 page；`.view` 默认左缩 12px、`body.window .view` 16px，而 `.view.plugin-page{padding:0}` 特异度更低，窗口模式实际 16px。故 `.page` 左右 padding 归零、`.topbar` 左 padding 归零，让卡片左线与 magpie 导航/卡片对齐。
+- 行高固定（数据 32px、表头约 46px）、除首列外等宽、全部 nowrap+ellipsis；列宽合计 1128px，默认窗口可见「调用限制」。
+- 表头：供应商账号 / 剩余额度 + 副文案 续航tokens / 最快过期 / tokens/1额度；适用额度 select 100% 宽、文字贴左；供应商名按长度缩字号；账号名 `midEllipsis` 保尾 4 位；箭头 padding 收紧。
+
+### 7. 内置方案与压缩键小写
+
+- `lib/schemes.mjs`：`BUILTINS` = smart/top/cheap（steps 6/5/10，按真实配置），`builtin:true`，顺序固定在最前；`RESERVED_KEYS` 大小写不敏感；`normalizeSchemes` 迁移 `Smart→smart`、`builtin-endurance→builtin-smart`、旧自建 top/cheap 收养为内置并保留 steps/enabled；自定义方案仍可删。
+- `routing-core.mjs`：压缩策略键改为可枚举 `ircompact`，`IRCompact` 保留非枚举别名；`host.js` 写压缩组改用真实前缀 + `/ircompact`，方案别名只对大小写不一致的旧键补，且不覆盖真键。
+
+### 8. 细节
+
+- `.group-head-row > h3` 清默认 margin、固定 14px/1.4，与右侧按钮同中线。
+- `.fp-turn summary` 及子元素 `cursor:pointer`，展开正文 `p` 保持 `cursor:text`。
+
+### 测试与验收
+
+- 125 个 `test-*.mjs` 全部通过（含 `test-rules` 真实账单反算）。新增 8 个：bridge-cache、fp-catalog-cache、quota-record-host、scheme-keys、log-rotate、magpie-quota、ir-quota-record、library-retry。
+- 真实网络 smoke：`node lib/library-worker.mjs <token> manual` → ready/567 个模型；桥接测试证明连通后 2.6 秒内健康请求零增长。
+- 实渲染冒烟：设置页（DIC 板块位置、链接、按钮、无路径）与续航页（表头、行高、左对齐、调用限制可见）截图核验。
+
+### 以后注意（防回归）
+
+- 任何「写进度/写状态」失败都不能升级成下载失败；终态写入必须与进度写入解耦，并保留单调闸门与取消语义。
+- 桥接不要恢复定时健康检查；模型目录只按 token 拉取，页面不要轮询 DIC。
+- 续航的非近似值必须同时有样本两列；给 perUnit 加来源时同步 `perUnitSampleBasis`，否则按天平均的值会被反算断言误判。
+- 方案键、压缩键全小写；旧键只作非枚举别名，不要让 magpie 的选择器出现第二个同名策略。

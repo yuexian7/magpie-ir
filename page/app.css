@@ -98,7 +98,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .logo { width: 32px; height: 32px; flex: none; border-radius: 8px; display: grid; place-items: center; color: var(--accent-fg); background: var(--accent); user-select: none; box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent), #000 12%); }
 .logo svg { display: block; }
 .main { width: 100%; height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.topbar { flex: none; display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+/* 左边距：宿主 .view 已给窗口模式 16px（默认 12px）的左内缩，插件页只是它里面的
+   iframe，不再在 .topbar/.page 上叠第二遍，内容左线才能和 magpie 自家页面的卡片左线齐平。
+   宿主不下发 page-pad 变量（pagebridge 只给颜色/字体令牌），所以这里直接归零。 */
+.topbar { flex: none; display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px 0 0; border-bottom: 1px solid var(--line); background: var(--bg); }
 .tabs { position: relative; display: flex; align-items: center; gap: 2px; }
 .tab { position: relative; padding: 8px 12px; font-size: 12px; color: var(--muted); border-radius: 8px; transition: color .15s; white-space: nowrap; }
 .tab:hover { color: var(--fg-2); }
@@ -114,7 +117,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .content { flex: 1; min-height: 0; position: relative; overflow: hidden; }
-.page { position: absolute; inset: 0; min-height: 0; overflow: auto; padding: 12px 12px 20px; display: none; }
+.page { position: absolute; inset: 0; min-height: 0; overflow: auto; padding: 12px 0 20px; display: none; }
 .page.on { display: block; animation: fade .16s ease-out; }
 @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
@@ -122,23 +125,24 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .page#page-endurance { display: none; }
 .page#page-endurance.on { display: flex; flex-direction: column; }
 .tbl {
-  --name-width: 216px;
+  --name-width: 190px;
   --table-emphasis-size: 14px;
-  --balance-width: 116px;
-  --expiry-width: 150px;
-  --perunit-width: 140px;
-  --ability-width: 88px;
-  --billing-width: 104px;
-  --scope-width: 92px;
-  --rate-width: 76px;
-  --calllimit-width: 92px;
-  --sample-width: 112px;
-  /* 列序：供应商｜账号剩余｜最快过期｜1 额度约合 token｜能力评分｜模型倍率｜计费方式｜调用限制｜适用额度｜两个样本列。
-     倍率是「计费与额度」组的第一列，所以这组从第 6 列起算。 */
-  --grid: var(--name-width) minmax(var(--balance-width), 1.2fr)
-    minmax(var(--expiry-width), 1.35fr) minmax(var(--perunit-width), 1.15fr) minmax(var(--ability-width), .7fr)
-    minmax(var(--rate-width), .65fr) minmax(var(--billing-width), 1fr)
-    minmax(var(--calllimit-width), .8fr) minmax(var(--scope-width), 1fr)
+  --balance-width: 120px;
+  --expiry-width: 120px;
+  --perunit-width: 126px;
+  --ability-width: 74px;
+  --billing-width: 90px;
+  --scope-width: 86px;
+  --rate-width: 66px;
+  --calllimit-width: 82px;
+  --sample-width: 98px;
+  /* 列序：供应商账号｜剩余额度+续航tokens｜最快过期｜tokens/1额度｜能力评分｜模型倍率｜计费方式｜调用限制｜适用额度｜两个样本列。
+     除首列外其余列接近等宽（min 合计约 1128px），默认窗口下「调用限制」列可见，
+     后面几列放不下时由 .tbl 横向滚动，不再把行撑高。倍率是「计费与额度」组的第一列。 */
+  --grid: var(--name-width) minmax(var(--balance-width), 1fr)
+    minmax(var(--expiry-width), 1.1fr) minmax(var(--perunit-width), 1.05fr) minmax(var(--ability-width), .8fr)
+    minmax(var(--rate-width), .75fr) minmax(var(--billing-width), 1fr)
+    minmax(var(--calllimit-width), .9fr) minmax(var(--scope-width), 1fr)
     repeat(2, minmax(var(--sample-width), 1fr));
   --grid-min: calc(var(--name-width) + var(--balance-width) + var(--expiry-width) + var(--perunit-width) + var(--ability-width)
     + var(--rate-width) + var(--billing-width) + var(--calllimit-width) + var(--scope-width) + 2 * var(--sample-width));
@@ -158,15 +162,15 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .row { display: grid; grid-template-columns: var(--grid); }
 .row > * { min-width: 0; }
 .thead { position: sticky; top: 0; z-index: 3; grid-template-rows: auto auto; background: var(--card-2); box-shadow: inset 0 -1px 0 var(--line-3); }
-.thead .h, .h-group { display: flex; align-items: center; padding: 8px 12px; line-height: 1.5; white-space: nowrap; }
+.thead .h, .h-group { display: flex; align-items: center; padding: 5px 10px; line-height: 1.35; white-space: nowrap; }
 .thead .h { color: var(--fg); font-weight: 600; }
 /* 用户要求整张表统一左对齐：表头也跟着左对齐。 */
 .thead .h-num { justify-content: flex-start; text-align: left; }
 .thead .h-name, .thead .h-balance { grid-row: 1 / span 2; flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; }
-.thead .h-name { padding-inline-start: 36px; }
+.thead .h-name { padding-inline-start: 20px; }
 .thead .h-balance { align-items: flex-start; }
 .h-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
-.h-group { grid-row: 1; gap: 8px; padding-block-end: 0; color: var(--muted); font-weight: 600; }
+.h-group { grid-row: 1; gap: 8px; padding-block-end: 0; color: var(--muted); font-weight: 600; font-size: 11px; }
 .h-group::before { content: ""; flex: none; width: 12px; height: 2px; background: var(--faint); }
 /* 「计费与额度」从第 6 列（模型倍率）起算共 4 列；样本组顺延到第 10 列。 */
 .group-billing { grid-column: 6 / span 4; }
@@ -183,7 +187,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
    DOM 序号和视觉列序对不上，只能用 index.html 给的 .h-rate 类名选。 */
 .thead .h-rate { justify-content: center; text-align: center; }
 
-.prow, .mrow { --row-surface: var(--card); min-height: 48px; background: var(--row-surface); box-shadow: inset 0 -1px 0 var(--line-2); }
+.prow, .mrow { --row-surface: var(--card); height: 32px; background: var(--row-surface); box-shadow: inset 0 -1px 0 var(--line-2); }
 .prow { cursor: pointer; }
 .prow.open { --row-surface: var(--raised); }
 .mrow { --row-surface: var(--subgrid); }
@@ -199,36 +203,42 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
    不只依赖底色深浅（深色下底色差更依赖这条线，#7）。 */
 .prow.open .pname { box-shadow: inset 2px 0 0 var(--accent), inset -1px 0 0 var(--line-2), inset 0 -1px 0 var(--line-2); }
 .h-balance { grid-column: 2; }
-.p-toggle { display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 8px 12px; text-align: left; }
+.p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; padding: 0 8px 0 2px; text-align: left; }
 .p-toggle:focus-visible { outline-offset: -2px; }
 .pmeta { grid-column: span 3; display: flex; align-items: center; padding: 8px 12px; overflow: hidden; }
 .pmeta .qchip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .pmeta .qchip:not(.manual) { border-color: var(--line-2); background: var(--raised); }
 .pmeta button.qchip:not(.manual):hover { border-color: var(--accent); background: var(--accent-soft); }
-.caret { width: 16px; height: 16px; flex: none; color: var(--faint); transition: transform .18s; }
+.caret { width: 14px; height: 14px; flex: none; color: var(--faint); transition: transform .18s; }
 .prow.open .caret { transform: rotate(90deg); color: var(--accent); }
-.pname .txt, .mname .txt { min-width: 0; display: flex; flex-direction: column; line-height: 1.5; }
-.pname .nm { font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; text-wrap: balance; line-break: strict; overflow-wrap: anywhere; }
-.pname .acct { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pname .txt, .mname .txt { min-width: 0; display: flex; line-height: 1.5; }
+.pname .txt { flex-direction: row; align-items: baseline; gap: 6px; }
+.mname .txt { flex-direction: column; }
+/* 供应商名与账号同一行：名字放不下先由 JS 选小字号（.nm-md/.nm-sm），最后才省略；
+   账号名中间省略保尾 4 位（JS midEllipsis），完整名在 title 里。 */
+.pname .nm { flex: 0 1 auto; min-width: 0; font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pname .nm.nm-md { font-size: 12.5px; }
+.pname .nm.nm-sm { font-size: 11px; }
+.pname .acct { flex: 0 0 auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
 /* 能力指数：库值显示为普通值，人工值用主题色，星号只说明它是人工基准。 */
 .ability { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg-2); font-size: 12px; white-space: nowrap; }
 .ability:hover { border-color: var(--accent); }
 .ability.manual { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .ability .dot { width: 4px; height: 4px; border-radius: 50%; flex: none; }
-.num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 8px 12px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 0; padding: 2px 12px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num > * { max-width: 100%; min-width: 0; }
 .num .chip { padding-inline: 4px; text-align: left; justify-content: flex-start; }
-/* 「适用额度」是一个选择框：占满本列，文字在框内居中。 */
-.num .scope { position: relative; width: 100%; padding-inline: 10px; text-align: center; justify-content: center; }
-.num .scope .dot { position: absolute; left: 4px; }
+/* 「适用额度」选择框占满本列宽，文字从最左侧开始，不再居中（居中会让首字看起来不够靠左）。 */
+.num .scope { width: 100%; box-sizing: border-box; padding-inline: 6px 4px; text-align: left; justify-content: flex-start; }
+.num .scope .dot { flex: none; }
 .scope, .chip, .qchip, .perunit-choice, .expiry-chip { text-align: left; }
 .num > .mono { overflow: hidden; text-overflow: ellipsis; }
-/* 账号总额是这一列的主要信息，宁可折行也不省略；单位单独一行也读得懂。 */
-.num.balance > .mono { white-space: normal; overflow: visible; }
-.num.balance .amount { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; }
+/* 剩余额度整格单行：行高固定，数字放不下时省略，不折行撑高。 */
+.num.balance > .mono { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.num.balance .amount { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 0 4px; min-width: 0; }
 .num.balance .amount b { font-weight: 600; white-space: nowrap; }
-/* 单位可能很长（例如 "credits (monthly 2.38)"），允许在自己那一行内折行。 */
-.num.balance .amt-unit { min-width: 0; color: var(--fg-2); font-weight: 400; overflow-wrap: anywhere; }
+/* 单位可能很长（例如 "credits (monthly 2.38)"），单行省略，完整单位在 title 里。 */
+.num.balance .amt-unit { min-width: 0; color: var(--fg-2); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 数值列也左对齐（按用户要求整表左对齐），仍保留等宽数字便于竖读。 */
 .num.n { align-items: flex-start; text-align: left; }
 /* 第 6 列（模型倍率）的数据同样居中：只在列内子元素上覆盖 .num 的 flex-start，
@@ -236,9 +246,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .row > :nth-child(6) { justify-content: center; text-align: center; align-items: center; }
 .row > :nth-child(6) .mono { text-align: center; }
 .num.balance { font-size: var(--table-emphasis-size); font-weight: 600; min-width: 0; }
-.num.balance .qchip { display: inline-block; max-width: 100%; white-space: normal; text-wrap: balance; overflow: visible; vertical-align: bottom; text-align: left; }
+.num.balance .qchip { display: inline-block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; text-align: left; }
 .num.balance .qchip b { white-space: nowrap; }
-.num .sub { font-size: 12px; line-height: 1.5; color: var(--muted); white-space: normal; }
+.num .sub { font-size: 12px; line-height: 1.5; color: var(--muted); white-space: nowrap; }
 /* 估算值标记：数字后面一个 * 号，紧贴着数字，不参与等宽数字的列宽 */
 /* 折算值 + 星号：数字自己可省略，星号必须留住 */
 .num .perv { display: inline-flex; align-items: baseline; gap: 2px; max-width: 100%; min-width: 0; }
@@ -249,7 +259,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .num .sub.warn, .num .sub.expiry-warning { color: var(--warn); font-weight: 600; }
 .num .sub.expiry-danger { color: var(--bad); font-weight: 600; }
 /* ── 最快过期：额度用主题色强调，时间加粗；不再重复供应商原文 ── */
-.expiry-event { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 2px; min-width: 0; max-width: 100%; }
+.expiry-event { display: flex; flex-wrap: nowrap; align-items: baseline; column-gap: 6px; min-width: 0; max-width: 100%; overflow: hidden; }
 .expiry-event + .expiry-event { margin-top: 2px; }
 .expiry-amount { flex: none; font-weight: 600; color: var(--accent); }
 .expiry-time { flex: none; font-weight: 600; color: var(--fg); }
@@ -257,7 +267,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .expiry-time.expiry-danger { color: var(--bad); font-weight: 700; }
 .expiry-tokens { flex: none; font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
 .expiry-empty { color: var(--muted); }
-.expiry-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; min-width: 0; padding: 2px 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; }
+.expiry-chip { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; max-width: 100%; min-width: 0; padding: 2px 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; white-space: nowrap; overflow: hidden; }
 button.expiry-chip { cursor: pointer; }
 button.expiry-chip:hover { border-color: var(--line); background: var(--hover); }
 .expiry-chip.manual { color: var(--warn); border-color: var(--warn); background: color-mix(in oklab, var(--warn) 10%, var(--card)); }
@@ -279,7 +289,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .mono { font-family: var(--mono); }
 .dim { color: var(--muted); }
 .faint { color: var(--faint); }
-.mname { display: flex; align-items: center; padding: 8px 12px 8px 36px; box-shadow: inset 2px 0 0 var(--line-3), inset -1px 0 0 var(--line-2), inset 0 -1px 0 var(--line-2); }
+.mname { display: flex; align-items: center; padding: 2px 12px 2px 20px; box-shadow: inset 2px 0 0 var(--line-3), inset -1px 0 0 var(--line-2), inset 0 -1px 0 var(--line-2); }
 .mname .nmrow { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
 .mname .nm, .mname .id { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mname .id { font-size: 12px; color: var(--muted); font-family: var(--mono); }
@@ -414,6 +424,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-group-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--fg); }
 .set-group-body { padding: 4px 16px 12px; }
 .set-subsection { border-top: 1px solid var(--line-2); }
+/* 上游异常处理删掉了独立的连通块后，第一个子项紧贴卡片头，别再叠一条分隔线。 */
+.upstream-group > .set-subsection:first-of-type { border-top: 0; }
 .set-subhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px 4px; }
 .set-subhead h3 { margin: 0; font-size: 12px; font-weight: 600; }
 .bridge-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; }
@@ -421,6 +433,17 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .bridge-lamp { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
 .bridge-lamp.online { background: var(--good); }
 .bridge-lamp.error { background: var(--bad); }
+.bridge-name { font-weight: 600; }
+.bridge-text { color: var(--muted); font-size: 12px; }
+.bridge-detail { margin-top: 8px; }
+.link { color: var(--accent); text-decoration: none; }
+.link:hover { text-decoration: underline; }
+.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.set-subrows { margin-left: 18px; }
+.set-subrow.is-off { opacity: .55; }
+.set-subrow select:disabled { cursor: not-allowed; }
+.library-ok { color: var(--good); }
+.library-bad { color: var(--bad); }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line-2); }
 .set-row:last-child { border-bottom: 0; }
 .set-row .lbl { flex: 1 1 auto; min-width: 12ch; }
@@ -606,19 +629,18 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
    加了「调用限制」之后列宽按 --grid-min 汇总：1120 视口内仍然放得下，再窄交给表格横向滚动。 */
 @media (max-width: 1120px) {
   .tbl {
-    --name-width: 168px;
-    --balance-width: 124px;
-    --expiry-width: 112px;
-    --billing-width: 96px;
-    --scope-width: 84px;
-    --rate-width: 68px;
-    --calllimit-width: 76px;
-    --perunit-width: 100px;
-    --ability-width: 78px;
+    --name-width: 170px;
+    --balance-width: 96px;
+    --expiry-width: 104px;
+    --billing-width: 80px;
+    --scope-width: 78px;
+    --rate-width: 60px;
+    --calllimit-width: 74px;
+    --perunit-width: 104px;
+    --ability-width: 68px;
     --sample-width: 88px;
   }
   .thead .h, .thead .h-group { padding-inline: 8px; }
-  .thead .h-num { white-space: normal; }
   .num { padding-inline: 8px; }
   .p-toggle { padding-inline: 8px; }
 }
@@ -639,6 +661,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
   .disclosure { width: 44px; height: 44px; }
   .tbl { --name-width: clamp(132px, 34vw, 176px); }
   .thead .h-name { padding-inline-start: 12px; }
+  /* 窄屏触控目标优先：固定行高只在桌面端，44px 最小高度覆盖 height:32px。 */
+  .prow, .mrow { height: auto; min-height: 44px; }
   .p-toggle { min-height: 44px; gap: 4px; padding-inline: 8px; }
   .pname .nm { font-size: 12px; }
   .mname { padding-inline-start: 20px; }
@@ -761,6 +785,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-history-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line-2); }
 .fp-history-row:last-child { border-bottom: 0; }
 .fp-history-row.on { background: var(--accent-soft); }
+.fp-turn summary, .fp-dialogue summary { cursor: pointer; font-size: 12px; color: var(--fg-2); }
+.fp-turn summary *, .fp-dialogue summary * { cursor: pointer; }
+.fp-turn p, .fp-dialogue p { cursor: text; }
+.fp-history-main, .fp-history-row { cursor: pointer; }
 .fp-history-main { flex: 1; display: grid; grid-template-columns: 132px minmax(0, 1.4fr) minmax(0, 1fr) 60px; gap: 12px; align-items: center; padding: 8px 4px; background: none; border: 0; text-align: left; font-size: 12px; color: var(--fg-2); }
 .fp-history-main .when { color: var(--muted); font-variant-numeric: tabular-nums; }
 .fp-history-main .who,
@@ -774,9 +802,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .endurance-grid .row .num, .endurance-grid .row .mono, .endurance-grid .row .scope, .endurance-grid .thead .h-rate { text-align:left; justify-content:flex-start; align-items:flex-start; }
 .endurance-grid .real-model-chip.manual { border-color:var(--warn); color:var(--warn); background:color-mix(in oklab,var(--warn) 10%,var(--card)); }
 .real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--accent); color:var(--accent); background:var(--accent-soft); justify-content:space-between; }
-.real-model-chip .txt { min-width:0; display:flex; flex-direction:column; gap:3px; }
-.real-model-chip .txt { flex: 1 1 auto; line-height: 1.4; }
-.real-model-chip .nm,.real-model-chip .id { display:block; width:100%; max-width:100%; height:1.4em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
+.real-model-chip .txt { min-width:0; display:flex; flex-direction:row; align-items:baseline; gap:6px; flex: 1 1 auto; line-height: 1.4; }
+.real-model-chip .nm,.real-model-chip .id { display:block; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
+.real-model-chip .id { color:var(--muted); font-size:11px; }
 .model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
 #menu { max-height: min(70vh,540px); overflow:auto; overscroll-behavior:contain; }
 #menu.real-model-picker .tick { color:var(--good); font-weight:700; }
@@ -797,6 +825,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .endurance-grid .row .chip, .endurance-grid .row .scope, .endurance-grid .row .expiry-chip { align-items:center; justify-content:flex-start; text-align:left; }
 .endurance-grid .row .txt { justify-content:center; text-align:left; }
 .endurance-grid .row .mono { text-align:left; }
+/* 固定行高收口：桌面端行高只由 .prow/.mrow 的 height:32px 决定（表头两行约 46px），
+   单元格一律单行截断，任何长文本都不许换行撑高。选择框占满列宽、文字贴左。 */
+.endurance-grid .row > * { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.endurance-grid .thead .h-name { padding-inline-start:20px; }
+.endurance-grid .num .scope, .endurance-grid .num .account-option { width:100%; box-sizing:border-box; justify-content:flex-start; text-align:left; }
+.endurance-grid .row .chip, .endurance-grid .row .scope, .endurance-grid .row .calllimit, .endurance-grid .row .qchip, .endurance-grid .row .ability { padding-block:3px; line-height:1.4; }
 .group-model-picker { width:min(540px,90vw); }
 .model-provider-heading { padding:8px 12px 4px; color:var(--muted); font-size:11px; font-weight:700; }
 .group-model-option { display:flex; align-items:center; gap:8px; padding:7px 12px; cursor:pointer; }
@@ -822,9 +856,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-chip button { border:0; background:transparent; color:var(--muted); cursor:pointer; margin-left:7px; }
 .group-chip.external { position:relative; padding-right:20px; }
 .group-chip.external button { position:absolute; right:2px; top:0; margin:0; padding:0 2px; font-size:10px; line-height:14px; }
-/* 路由组卡片标题栏两行：上行是名称、ID、模型数与操作按钮，下行是两个过滤开关和预览入口。 */
+/* 路由组卡片标题栏两行：上行是名称、ID、模型数与操作按钮，下行是两个过滤开关和预览入口。
+   名称是裸 h3，浏览器默认上下 margin 会把它推出中线，所以这里清 margin 并定行高，
+   让名称/ID/模型数那块与右侧按钮在同一垂直中线上。 */
 .existing-group .group-head { flex-direction:column; align-items:stretch; gap:8px; }
 .group-head-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.group-head-row > h3 { margin:0; font-size:14px; font-weight:600; line-height:1.4; }
 .group-head-tools { gap:12px; }
 /* 模型列表常显全部已启用模型，按状态分色：本组添加的与 magpie 添加的蓝色、 */
 /* 没添加的默认色、被两个勾选项过滤的红色外框；停用/不存在的模型不显示。 */

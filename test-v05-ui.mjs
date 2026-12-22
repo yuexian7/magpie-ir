@@ -9,8 +9,8 @@ function eq(name, got, want) { const same = JSON.stringify(got) === JSON.stringi
 
 const head = html.slice(html.indexOf('<div class="row thead"'), html.indexOf('<div class="tbody"'));
 const headers = [...head.matchAll(/role="columnheader"[^>]*>([^<]*)/g)].map((m) => m[1].trim());
-eq("可用量表十一列", headers, ["供应商", "账号剩余", "最快过期", "1 额度约合 token", "能力评分", "模型倍率", "计费方式", "调用限制", "适用额度", "消耗 token", "消耗额度"]);
-eq("账号 / 模型副标题保留", /账号\s*\/\s*模型/.test(head), true);
+eq("可用量表十一列", headers, ["供应商账号", "剩余额度", "最快过期", "tokens/1额度", "能力评分", "模型倍率", "计费方式", "调用限制", "适用额度", "消耗 token", "消耗额度"]);
+eq("账号 / 模型副标题已删除", /账号\s*\/\s*模型/.test(head), false);
 eq("计费与额度分组跨四列", /group-billing[^>]*>计费与额度/.test(head) && css.includes(".group-billing { grid-column: 6 / span 4; }"), true);
 eq("样本用量分组跨两列", /group-sample[^>]*>样本用量/.test(head) && css.includes(".group-sample { grid-column: 10 / span 2; }"), true);
 
@@ -36,15 +36,15 @@ ok("快照包含配置时间戳", app.includes("irConfigChangedAt: state.irConfi
 ok("配置修改立即触发保存", app.includes("function touchConfig()") && app.includes("scheduleSave();") && /function choosePerUnit[\s\S]*?touchConfig\(\)/.test(app));
 ok("显式方案保存仍可用", app.includes('data-act="save"') && app.includes("await saveScheme(s)"));
 ok("内置方案不可删除但优先级可编辑", app.includes('a === "del" && !s.builtin') && app.includes('data-act="copystep"') && app.includes('data-act="delstep"') && app.includes('data-act="save"'));
-ok("内置名称与 slug 固定", /builtin\s*\?\s*"Smart"/.test(app) && /let slug = builtin \? "Smart"/.test(app));
+ok("内置名称与 slug 固定", app.includes('"builtin-smart": { id: "builtin-smart", name: "smart", slug: "smart" }') && app.includes("let slug = builtin ? def.slug") && app.includes("name: builtin ? def.name"));
 ok("优先级复制删除拖动", app.includes('data-act="copystep"') && app.includes('data-act="delstep"') && app.includes("dragstart") && app.includes("drag-handle"));
 ok("图标居中", css.includes(".icon-btn { width: 32px; height: 32px; padding: 0; display: grid; place-items: center;"));
 
-ok("手动基线只覆盖缺口与折算值", /function applyManualPerUnit[\s\S]*?m\.type === "free" \|\| fixedPerUnit\(r, m\) != null[\s\S]*?samplePerUnit\(m\)[\s\S]*?continue/.test(app) && /m\.perUnitSource = "manual";[\s\S]*?m\.perUnitFrom = null;/.test(app));
+ok("手动基线只覆盖缺口与折算值", /function applyManualPerUnit[\s\S]*?m\.type === "free"\) continue;[\s\S]*?samplePerUnit\(m\)[\s\S]*?continue/.test(app) && /m\.perUnitSource = "manual";[\s\S]*?m\.perUnitFinalSource = "manual";[\s\S]*?m\.perUnitFrom = null;/.test(app) && !app.includes("fixedPerUnit"));
 ok("预览本地覆盖使用安全模型引用", !/quotaLeft = m\.quotaLeft/.test(app) && /if \(row && model\)[\s\S]*?model\.quotaLeft[\s\S]*?model\.expiringAt[\s\S]*?model\.expiringLeft/.test(app));
-ok("预览手动基线也替换折算值", /const rowSample = .*SAMPLE_SOURCES\.includes\(x\.perUnitSource\)/.test(app) && /const keepSample = fixed == null && sample != null && SAMPLE_SOURCES\.includes\(sampleSource\) && sampleSource !== "special"/.test(app) && /const chosen = Number\(overrides\.perUnitDefaults/.test(app) && /perSource = finite\(chosen\) && chosen > 0 \? "manual" : "approx"/.test(app) && /perUnitSource: perSource,[\s\S]*?perUnitFrom,/.test(app));
-ok("近似值选择框仅全部模型有样本或固定值时收起", app.includes('if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";'));
-ok("样本模型不被近似覆盖且混合行允许近似", app.includes('if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);') && app.includes('const chosen = Number(state.perUnitDefaults[r.key]);'));
+ok("预览手动基线也替换折算值", /const rowSample = .*samplePerUnit\(x\)\)/.test(app) && /const keepSample = sample != null && SAMPLE_SOURCES\.includes\(sampleSource\)/.test(app) && /const chosen = Number\(overrides\.perUnitDefaults/.test(app) && /perSource = finite\(chosen\) && chosen > 0 \? "manual" : "approx"/.test(app) && /perUnitSource: perSource,[\s\S]*?perUnitFrom,/.test(app));
+ok("近似值选择框仅全部模型有样本时收起", app.includes('if (models.every((m) => samplePerUnit(m))) return "";'));
+ok("样本模型不被近似覆盖且混合行允许近似", app.includes('if (samplePerUnit(m) || perUnitFinalSourceOf(m) === "manual") return perMix(m);') && app.includes('const chosen = Number(state.perUnitDefaults[r.key]);'));
 ok("已选近似值仍显示并可修改", app.includes('data-perunit-pick=') && app.includes('"≈ " + esc(fmtTok(chosen, cnUnits()))'));
 
 // 五轮探测 UI 已彻底移除；星号只是说明，不是按钮。
@@ -56,7 +56,7 @@ eq("手动近似选项标签精确顺序", chooser ? [...chooser[1].matchAll(/la
 eq("手动近似选项值", chooser ? [...chooser[1].matchAll(/value:\s*(\d+)/g)].map((m) => Number(m[1])) : null, [1, 30000, 500000, 2000000]);
 // R5：选择后仍可修改；整页不再出现「恢复自动」选项，菜单底部只有「恢复默认」
 ok("选择后仍可修改且无恢复自动", app.includes("function perUnitControl") && !app.includes("恢复自动估算") && app.includes("请选择近似值") && app.includes("恢复默认"));
-ok("手动/共享/折算值带不可点击星号", app.includes('class="manual-star"') && app.includes('role="note"') && app.includes('["manual", "shared", "inferred"]') && app.includes("manualSourceTitle"));
+ok("近似标（近似）、IR 标（IR记录）、magpie 数据不标", app.includes("（近似）</span>") && app.includes("（IR记录）</span>") && !app.includes('<sup class="manual-star"'));
 ok("样本不足选择器文案", app.includes("请选择近似值") && app.includes("样本不足时后台按默认近似档（3 万 token / 额度）计算"));
 ok("免费模型立即显示绿色小标", app.includes('class="free-tag"') && app.includes("免费模型不消耗额度") && app.includes("applyOverridesToRows(); renderEndurance();"));
 ok("未知可用量占位文案精确", app.includes("∞（无限多）"));
@@ -92,6 +92,13 @@ ok("模型倍率有出处说明", app.includes("供应商没提供倍率，按�
 // 设置页：开关关掉时不假装这些设置还能改。
 ok("上游异常开关关掉时禁用子项", app.includes("is-off") && app.includes("const guardOn=st.upstreamGuard===true") && app.includes(" disabled"));
 ok("关掉时说明关键词先留着", app.includes("关闭时不检测回复内容"));
+// 设置页新结构：单一「显示」分组、magpie 额度子项、日志按钮、双链接与独立 DIC 节。
+ok("设置页无旧开关与写入分组", !app.includes('data-set="hideEmpty"') && !app.includes('data-set="balanceProbe"') && !app.includes("<h2>写入</h2>") && !app.includes("<h2>数据</h2>"));
+ok("magpie额度读取默认开且带自动记录子项", app.includes("const quotaReadOn = st.magpieQuotaRead !== false;") && app.includes('switchRow("irQuotaRecord"') && app.includes('data-quota-months') && app.includes("个月前的额度记录自动删除"));
+ok("magpie用量自动刷新开关存在", app.includes('switchRow("magpieAutoRefresh"') && app.includes("先让 magpie 刷新一遍全部供应商额度"));
+ok("日志文件夹按钮不露路径", app.includes('data-open-log-dir') && app.includes("打开日志文件夹") && !app.includes('title:state.logFile||""'));
+ok("deepsuck 与 DIC 仓库均为新窗口链接", app.includes('href="https://deepsuck.icu/llm-ranking/" target="_blank"') && app.includes('href="https://github.com/yuexian7/dsh-ir-connect" target="_blank"'));
+ok("模型库结果如实区分成功失败", app.includes("上次刷新成功") && app.includes("上次刷新失败") && app.includes("正在使用"));
 
 console.log("pass:", pass, "fail:", fail);
 process.exit(fail ? 1 : 0);

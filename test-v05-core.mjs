@@ -129,12 +129,11 @@ const fragmented = collect(context({
 eq("碎片窗口参与实测归因", fragmented.rows[0].models[0].perUnitSource, "measured");
 eq("碎片窗口换算率", fragmented.rows[0].models[0].perUnit, 100);
 
-// R1 回归：按「日期」从新往回取，刚好越过 100 的那一整天都要进来，
-// 并且使用这一天的完整日消耗；再往前的日期一律排除。
+// 新规则：不再按 100 次请求截断，索引内全部日期都参与估算（索引只保留 180 天）。
 const window = requestWindowFrom({ reqsByDay: new Map([[TODAY, 40], [YESTERDAY, 50], [DAY2, 60], [DAY3, 10]]) });
-eq("取样窗口只到越界日", [...window.days].sort(), [DAY2, YESTERDAY, TODAY]);
-eq("越界日按整天计入", window.reqs, 150);
-eq("取样窗口起点", window.fromDay, DAY2);
+eq("取样窗口覆盖全部日期", [...window.days].sort(), [DAY3, DAY2, YESTERDAY, TODAY]);
+eq("全部日期的请求数都计入", window.reqs, 160);
+eq("取样窗口起点是最早一天", window.fromDay, DAY3);
 eq("取样窗口终点", window.toDay, TODAY);
 const crossingIx = emptyIndex();
 crossingIx.days[TODAY] = { "p|a|m": cell({ reqs: 40, in: 4000 }) };
@@ -148,8 +147,8 @@ const crossing = collect(context({
   creditsDaily: { "p|a|通用": { days: { [TODAY]: 40, [YESTERDAY]: 50, [DAY2]: 60, [DAY3]: 10 } } },
   ix: crossingIx,
 }));
-eq("越界日用完整日消耗", crossing.rows[0].totalSpend, 150);
-eq("越界日外不记消耗", crossing.rows[0].models[0].spend, 150);
+eq("全部日期的完整日消耗", crossing.rows[0].totalSpend, 160);
+eq("最早一天也记消耗", crossing.rows[0].models[0].spend, 160);
 eq("完整日消耗参与换算", crossing.rows[0].models[0].perUnit, 100);
 
 // Loomy 型账本：没有 days，只有 last.used 的绝对累计用量。
@@ -218,11 +217,11 @@ const precedence = collect(context({
 const precedenceModels = Object.fromEntries(precedence.rows[0].models.map((m) => [m.id, m]));
 eq("实测样本不被手动基线覆盖", precedenceModels.fast.perUnit, 100);
 eq("实测来源保留", precedenceModels.fast.perUnitSource, "measured");
-eq("实测最终来源是样本", precedenceModels.fast.perUnitFinalSource, "sample");
-eq("手动基线仍记录实测备查", precedenceModels.fast.perUnitMeasured, 100);
+eq("实测最终来源仍是 measured", precedenceModels.fast.perUnitFinalSource, "measured");
+eq("实测样本列有真实 tokens/spend", precedenceModels.fast.perUnitSample, { tokens: 1000, spend: 10, from: "self" });
 eq("第二个实测样本保留", precedenceModels.real.perUnit, 5);
-eq("第二个实测最终来源是样本", precedenceModels.real.perUnitFinalSource, "sample");
-eq("第二个实测备查", precedenceModels.real.perUnitMeasured, 5);
+eq("第二个实测最终来源也是 measured", precedenceModels.real.perUnitFinalSource, "measured");
+eq("第二个实测样本列也有真实样本", precedenceModels.real.perUnitSample, { tokens: 100, spend: 20, from: "self" });
 eq("没有样本的模型按倍率折算", precedenceModels.slow.perUnit, 22.3607);
 eq("倍率折算来源", precedenceModels.slow.perUnitSource, "inferred");
 eq("倍率折算最终来源", precedenceModels.slow.perUnitFinalSource, "inferred");
@@ -275,7 +274,7 @@ const paidSpecial = collect(context({
 const paidModel = paidSpecial.rows[0].models[0];
 eq("按量付费先按实测样本", paidModel.perUnit, 100);
 eq("按量付费实测来源", paidModel.perUnitSource, "measured");
-eq("按量付费最终来源是样本", paidModel.perUnitFinalSource, "sample");
+eq("按量付费最终来源是 measured", paidModel.perUnitFinalSource, "measured");
 eq("按量付费用自身额度续航", paidModel.totalTokens, 5000);
 
 const tokenUnit = collect(context({
@@ -286,10 +285,11 @@ const tokenUnit = collect(context({
   perUnitDefaults: { "p|a": 100 },
 }));
 const tokenModel = tokenUnit.rows[0].models[0];
-eq("token 单位额度强制 1", tokenModel.perUnit, 1);
-eq("token 单位样本值留档", tokenModel.perUnitMeasured, 100);
-eq("token 单位不被手动覆盖", tokenModel.perUnitFinalSource, "special");
-eq("token 单位按 1:1 续航", tokenModel.totalTokens, 100);
+eq("token 单位用真实样本而不是强制 1", tokenModel.perUnit, 100);
+eq("token 单位来源是实测", tokenModel.perUnitSource, "measured");
+eq("token 单位最终来源不再是 special", tokenModel.perUnitFinalSource, "measured");
+eq("token 单位的样本列照常填写", tokenModel.perUnitSample, { tokens: 1000, spend: 10, from: "self" });
+eq("token 单位按实测换算率算续航", tokenModel.totalTokens, 10000);
 
 // 专属额度必须用自己的额度，不能拿通用额度做续航分子。
 const exclusive = collect(context({

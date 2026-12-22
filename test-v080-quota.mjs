@@ -245,24 +245,26 @@ const paidCtx = (over = {}) => ctxOf({
     perUnitDefaults: { "p|a": 100 },
   });
   const models = Object.fromEntries(rowOf(collect(c)).models.map((m) => [m.id, m]));
-  eq("行内实测样本不被手动覆盖", [models.a.perUnitSource, models.a.perUnitFinalSource], ["measured", "sample"]);
+  eq("行内实测样本不被手动覆盖", [models.a.perUnitSource, models.a.perUnitFinalSource], ["measured", "measured"]);
+  eq("实测样本的样本列来自自身", models.a.perUnitSample, { tokens: 10000, spend: 10, from: "self" });
   eq("缺数据模型先按倍率折算", [models.b.perUnitSource, models.b.perUnit], ["inferred", 500]);
 }
 
-// 缓存来自真实样本，优先于页面手动近似；token 额度仍固定 1:1。
+// 缓存来自真实样本，优先于页面手动近似；token 额度也走同一套实测规则。
 {
   const identity = rowOf(collect(paidCtx({ ix: ixWith(0), quota: {} }))).models[0];
-  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, at: NOW - DAY } } };
+  const cache = { models: { "p|a|m": { unit: identity.unit, type: identity.type, scope: identity.scope, quotaPool: identity.quotaPool, perUnit: 12345, mix: 12345, factor: 1, source: "measured", rate: 1, tokens: 123450, spend: 10, at: NOW - DAY } } };
   const cached = rowOf(collect(paidCtx({ ix: ixWith(0), quota: {}, estimateCache: cache, perUnitDefaults: { "p|a": 100 } }))).models[0];
   eq("估算缓存先于手动近似", [cached.perUnit, cached.perUnitSource], [12345, "cached"]);
+  eq("缓存命中仍带真实样本", cached.perUnitSample, { tokens: 123450, spend: 10, from: "self", at: NOW - DAY });
 
   const token = rowOf(collect(ctxOf({
     quota: { "p/a": { quota: { windows: [{ name: "token 额度", limit: 100, amount: 0, unit: "tokens", display: "100 tokens" }] } } },
     ix: ixWith(10),
     perUnitDefaults: { "p|a": 100 },
   }))).models[0];
-  eq("token 单位仍然 1:1", [token.perUnit, token.perUnitFinalSource], [1, "special"]);
-  eq("token 单位样本留档备查", token.perUnitMeasured, 100);
+  eq("token 单位使用真实样本而非 1:1", [token.perUnit, token.perUnitSource, token.perUnitFinalSource], [100, "measured", "measured"]);
+  eq("token 单位样本照常填写", token.perUnitSample, { tokens: 1000, spend: 10, from: "self" });
 }
 
 // ── 6. 最快过期：全部额度的全部未来事件，5h/7d 不排除 ────────────────

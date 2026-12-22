@@ -176,9 +176,12 @@
   // 归一后的 schemes，页面优先用它；这里只是「还没拿到 data.js」时的兜底。
   const BUILTIN_SCHEME_ID = "builtin-smart";
   const OLD_BUILTIN_SCHEME_ID = "builtin-endurance";
-  // 与 lib/schemes.mjs 同一条规则：方案名就是 magpie 的策略键。
+  // 内置方案固定三套，顺序即页面展示顺序；name/slug 全小写，与 lib/schemes.mjs BUILTINS 对齐。
+  const BUILTIN_SCHEME_IDS = ["builtin-smart", "builtin-top", "builtin-cheap"];
+  // 与 lib/schemes.mjs 同一条规则：方案名就是 magpie 的策略键，保留名大小写不敏感。
   const SCHEME_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-  const RESERVED_KEYS = ["Smart", "smart", "endurance"];
+  const RESERVED_KEYS = ["Smart", "smart", "top", "cheap", "endurance"];
+  const isReservedKey = (v) => RESERVED_KEYS.some((k) => k.toLowerCase() === String(v == null ? "" : v).trim().toLowerCase());
   const COLS4 = ["billing", "account", "filter", "sort"];
   const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
   const ABILITY_SOURCE_LABELS = { abilityIndex: "能力指数", intelligenceScore: "智力 · 综合分", productivityScore: "生产 · 综合分", coding: "编程", reasoning: "推理", agentic: "智能体", knowledge: "知识", safety: "安全与校准", multimodal: "多模态", software: "软件工程", visual: "视觉生成", agentWorkflow: "Agent 工作流", dataAnalysis: "数据分析", deepResearch: "深度研究", contentCreation: "内容创作" };
@@ -206,16 +209,45 @@
     const n = +Number(value).toFixed(1);
     return String(Number.isInteger(n) ? n : n.toFixed(1));
   }
-  const BUILTIN_STEPS = [
-    ["free", "any", "any", "smartest"],
-    ["freePlan", "any", "expiring24h", "soonest"],
-    ["plan", "any", "expiring24h", "soonest"],
-    ["freePlan", "any", "expiring7d", "soonest"],
-    ["plan", "any", "expiring3d", "expiringEnduranceMost"],
-    ["freePlan", "any", "any", "totalEnduranceMost"],
-    ["plan", "any", "any", "totalEnduranceMost"],
-    ["paid", "any", "any", "durable"],
-  ].map((row) => ({ billing: row[0], account: row[1], filter: row[2], sort: row[3] }));
+  // 三套内置的默认规则（与 lib/schemes.mjs BUILTINS 的 steps 逐条对齐）：
+  // smart 6 步先清临期、top 5 步只看强模型、cheap 10 步逐级兜底。
+  const builtinSteps = (rows) => rows.map((row) => ({ billing: row[0], account: row[1], filter: row[2], sort: row[3] }));
+  const BUILTIN_STEPS_BY_ID = {
+    "builtin-smart": builtinSteps([
+      ["any", "dropWeak", "expiring24h", "soonest"],
+      ["freePlanAndPlan", "dropWeak", "expiring3d", "expiringEnduranceMost"],
+      ["freePlanAndPlan", "any", "expiring24h", "soonest"],
+      ["freeAndFreePlan", "dropWeak", "any", "smartest"],
+      ["freePlanAndPlan", "any", "expiring7d", "expiringEnduranceMost"],
+      ["any", "any", "any", "totalEnduranceMost"],
+    ]),
+    "builtin-top": builtinSteps([
+      ["any", "keepStrong", "expiring24h", "soonest"],
+      ["freeAndFreePlan", "keepStrong", "any", "smartest"],
+      ["any", "dropWeak", "expiring24h", "smartest"],
+      ["freeAndFreePlan", "any", "any", "smartest"],
+      ["any", "any", "any", "smartest"],
+    ]),
+    "builtin-cheap": builtinSteps([
+      ["free", "dropWeak", "any", "smartest"],
+      ["freePlan", "any", "expiring24h", "soonest"],
+      ["plan", "any", "expiring24h", "expiringEnduranceMost"],
+      ["free", "any", "any", "smartest"],
+      ["freePlan", "any", "expiring7d", "durable"],
+      ["plan", "any", "expiring3d", "durable"],
+      ["freePlan", "any", "any", "durable"],
+      ["plan", "any", "any", "durable"],
+      ["paid", "any", "any", "durable"],
+      ["any", "any", "any", "durable"],
+    ]),
+  };
+  const BUILTIN_DEFS = {
+    "builtin-smart": { id: "builtin-smart", name: "smart", slug: "smart" },
+    "builtin-top": { id: "builtin-top", name: "top", slug: "top" },
+    "builtin-cheap": { id: "builtin-cheap", name: "cheap", slug: "cheap" },
+  };
+  // 兼容旧引用名：没指定套别时的兜底步数取 smart 那套。
+  const BUILTIN_STEPS = BUILTIN_STEPS_BY_ID[BUILTIN_SCHEME_ID];
 
   function columnKeys(key) {
     const cols = (state.data && state.data.ruleColumns) || [];
@@ -244,7 +276,7 @@
     else if (oldSub) sort = pickVal("sort", oldSub);
     return { billing: pickVal("billing", oldMain), account: "any", filter, sort };
   }
-  function slugUsable(v) { return SCHEME_KEY.test(v) && RESERVED_KEYS.indexOf(v) < 0; }
+  function slugUsable(v) { return SCHEME_KEY.test(v) && !isReservedKey(v); }
   function schemeSlug(raw, id) {
     const name = String((raw && raw.name) || "").trim();
     if (slugUsable(name)) return name;
@@ -258,41 +290,69 @@
     const s = String(name == null ? "" : name).trim();
     if (!s) return "方案名不能为空";
     if (!SCHEME_KEY.test(s)) return "方案名只能用字母、数字和 . _ -，并且要以字母或数字开头（例如 new1、kimi-fast）";
-    if (RESERVED_KEYS.indexOf(s) >= 0) return "「" + s + "」是内置方案占用的名字，换一个";
+    if (isReservedKey(s)) return "「" + s + "」是内置方案占用的名字，换一个";
     if (state.schemes.some((x) => x.id !== selfId && x.name === s)) return "方案名不能重复";
     return "";
   }
   function nextSchemeName() {
     const used = new Set(state.schemes.map((x) => String(x.name || "")));
     let n = 1;
-    while (used.has("new" + n) || RESERVED_KEYS.indexOf("new" + n) >= 0) n++;
+    while (used.has("new" + n) || isReservedKey("new" + n)) n++;
     return "new" + n;
+  }
+  // 认出一条旧数据属于哪套内置：先按 id（builtin-endurance 是 smart 的前身），
+  // 再按 builtin:true 时的名字/slug 收养旧 top/cheap。三套都认不出兜底为 smart。
+  function builtinDefOfLocal(s) {
+    if (!s) return null;
+    let id = String(s.id || "");
+    if (id === OLD_BUILTIN_SCHEME_ID) id = BUILTIN_SCHEME_ID;
+    if (BUILTIN_DEFS[id]) return BUILTIN_DEFS[id];
+    if (s.builtin === true) {
+      const lower = String(s.name || "").trim().toLowerCase();
+      const byName = BUILTIN_SCHEME_IDS.find((x) => BUILTIN_DEFS[x].name === lower);
+      if (byName) return BUILTIN_DEFS[byName];
+      const slugLower = String(s.slug || "").trim().toLowerCase();
+      const bySlug = BUILTIN_SCHEME_IDS.find((x) => BUILTIN_DEFS[x].slug === slugLower);
+      if (bySlug) return BUILTIN_DEFS[bySlug];
+      return BUILTIN_DEFS[BUILTIN_SCHEME_ID];
+    }
+    return null;
   }
   function normalizeSchemesLocal(raw) {
     const arr = Array.isArray(raw) ? raw : [];
-    const isBuiltin = (s) => !!(s && (s.id === BUILTIN_SCHEME_ID || s.id === OLD_BUILTIN_SCHEME_ID || s.builtin === true));
-    const hasBuiltin = arr.some(isBuiltin);
-    const list = hasBuiltin ? arr.slice() : [{ id: BUILTIN_SCHEME_ID, builtin: true, enabled: true }].concat(arr);
+    // 三套内置始终排在最前；旧数据里同套的那条被收养（保留用户改过的 steps/enabled），
+    // 缺的用默认规则补齐。不管 options 里存没存过，页面上都先有这三套。
+    const used = new Set();
+    const head = BUILTIN_SCHEME_IDS.map((bid) => {
+      const def = BUILTIN_DEFS[bid];
+      const found = arr.find((s) => { const d = builtinDefOfLocal(s); return d && d.id === bid && !used.has(s); });
+      if (found) used.add(found);
+      return found || { id: bid, name: def.name, slug: def.slug, builtin: true, enabled: true };
+    });
+    const rest = arr.filter((s) => !used.has(s) && !builtinDefOfLocal(s));
+    const list = head.concat(rest);
     const seen = new Set();
     const slugs = new Set();
     return list.map((s, i) => {
-      const builtin = isBuiltin(s);
+      const def = builtinDefOfLocal(s);
+      const builtin = !!def;
       let id = String((s && s.id) || "s-" + i);
       if (id === OLD_BUILTIN_SCHEME_ID) id = BUILTIN_SCHEME_ID;
+      if (builtin) id = def.id;
       if (seen.has(id)) id = id + "-" + i;
       seen.add(id);
       const rawSteps = Array.isArray(s && s.steps) ? s.steps : [];
       const steps = rawSteps.map(migrateStep4);
-      let slug = builtin ? "Smart" : schemeSlug(s, id);
+      let slug = builtin ? def.slug : schemeSlug(s, id);
       if (slugs.has(slug)) { let k = 2; while (slugs.has(slug + "-" + k)) k++; slug = slug + "-" + k; }
       slugs.add(slug);
       return {
         id,
-        name: builtin ? "Smart" : String((s && s.name) || "new" + (i + 1)).trim().slice(0, 40) || "new" + (i + 1),
+        name: builtin ? def.name : String((s && s.name) || "new" + (i + 1)).trim().slice(0, 40) || "new" + (i + 1),
         builtin,
         enabled: !(s && s.enabled === false),
         slug,
-        steps: steps.length ? steps : (builtin ? BUILTIN_STEPS.map((x) => ({ ...x })) : [{ ...COL_DEFAULTS }]),
+        steps: steps.length ? steps : (builtin ? BUILTIN_STEPS_BY_ID[def.id].map((x) => ({ ...x })) : [{ ...COL_DEFAULTS }]),
       };
     });
   }
@@ -733,14 +793,13 @@
     const cur = $("#page-" + state.tab);
     if (cur) store.set("scroll." + state.tab, cur.scrollTop);
     state.tab = page;
-    syncBridgePolling();
     store.set("tab", page);
     for (const p of PAGES) {
       const el = $("#page-" + p);
       if (el) el.classList.toggle("on", p === page);
     }
     for (const b of $$("[data-go]")) b.classList.toggle("on", b.dataset.go === page);
-    if(page === "settings") renderSettings();
+    if(page === "settings") { renderSettings(); void readBridgeOnce(); }
     // 指纹历史在宿主那边，进这个标签页时才去读一次。
     if (page === "fingerprint") {
       if (!state.fingerprintsLoaded) {
@@ -751,7 +810,6 @@
       renderFingerprint();
       // 再读一次最新任务快照，别让刚连通的目录等到下次轮询才出现。
       void loadJobs().then(() => { if (state.tab === "fingerprint") renderFingerprint(); });
-      syncFpCatalogPolling();
     }
     // 设置页没有菜单栏，只留一个页标题（R10）
     $("#tabs").style.display = "";
@@ -856,20 +914,15 @@
   // 新设置按账号隔离；读取兼容旧的供应商/API模型级标记。
   const callLimitKeyOf = (r, m) => modelKeyOf(r, m);
   const usablePerUnit = (m) => !!m && m.type !== "free" && finite(m.perUnit) && m.perUnit > 0;
-  const tokenUnit = (r) => /^tokens?$/i.test(String(r?.unit || "").trim());
-  // 样本来源：实测、共享分摊，以及沿用上一次刷新存下来的估算。
-  // “inferred” 是按同行倍率折算；它优先于页面手动近似值，不是最终手动值。
-  const SAMPLE_SOURCES = ["measured", "shared", "cached", "inferred", "special"];
-  const samplePerUnit = (m) => usablePerUnit(m) && SAMPLE_SOURCES.includes(m.perUnitSource);
+  // 样本来源：magpie 实测/共享分摊/沿用上次刷新（measured/shared/cached）、
+  // 按同行倍率折算（inferred）、IR 自动记录的额度样本（ir）、宿主最终口径 sample。
+  // 额度单位是 token 也不再固定 1:1——页面不自己造换算率，值只来自样本或近似档。
+  const SAMPLE_SOURCES = ["measured", "shared", "cached", "inferred", "ir", "sample"];
+  const samplePerUnit = (m) => usablePerUnit(m) && (SAMPLE_SOURCES.includes(m.perUnitSource) || SAMPLE_SOURCES.includes(m.perUnitFinalSource));
   const rowHasSample = (r) => (r?.models || []).some((m) => samplePerUnit(m));
   const hasQuotaData = (r) => !!r && (finite(r.totalLeft) || (Array.isArray(r.quotas) && r.quotas.length > 0));
-  // 只有额度单位本来就是 token 时才固定 1:1。按量付费并不等于 1 额度=1 token：
-  // 很多供应商的“额度”是积分/美元，必须跟套餐一样先样本、再手动近似值。
-  function fixedPerUnit(r, m) {
-    if (!m || m.type === "free") return null;
-    if (tokenUnit(r)) return 1;
-    return null;
-  }
+  // 最终来源口径：优先宿主的 perUnitFinalSource，没有才回退 perUnitSource（旧数据）。
+  const perUnitFinalSourceOf = (m) => (m && (m.perUnitFinalSource || m.perUnitSource)) || "";
   function modelEndurance(r, m) {
     if (!m || m.type === "free") return INFINITE_ENDURANCE;
     const quota = finite(m.quotaLeft) ? m.quotaLeft : finite(r?.totalLeft) ? r.totalLeft : null;
@@ -877,9 +930,9 @@
     // 余额真的是 0 时续航就是 0；模型自己的专属额度不为 0 时按专属额度算，
     // 这条已经在 m.quotaLeft 里（recomputeScope 按适用额度重算过）。
     const per = shownPerUnit(r, m);
-    // 宿主的 totalTokens 按它自己的算法算（固定算法 / 样本 / 后台默认档）；
+    // 宿主的 totalTokens 按它自己的算法算（样本 / 后台默认档）；
     // 页面手选近似值时算法不同，必须用 quota × 页面折算值重算，不能沿用宿主值。
-    const hostBasis = fixedPerUnit(r, m) != null || samplePerUnit(m);
+    const hostBasis = samplePerUnit(m);
     let tokens = hostBasis && finite(m.totalTokens) && m.totalTokens > 0 ? m.totalTokens : null;
     if (tokens == null && quota != null && quota > 0 && per > 0) tokens = quota * per;
     if (quota === 0) return '<span class="mono">0 token</span>';
@@ -993,7 +1046,7 @@
     }).join("");
   }
 
-  // 供应商行的最快过期：可像「账号剩余」一样选择用哪份额度。
+  // 供应商行的最快过期：可像「剩余额度」一样选择用哪份额度。
   // 不展开时直接显示自动识别或用户手动选中的那一份，不再重复供应商原文。
   function expiryCandidates(r) {
     const amountOf = (q) => (q.expiringLeft == null ? q.left : q.expiringLeft);
@@ -1026,10 +1079,10 @@
       inner + '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
   }
 
-  // 模型行的最快过期：按 1 额度约耗 token 估算这份最快过期额度还能跑多少 token。
+  // 模型行的最快过期：按 tokens/1额度 估算这份最快过期额度还能跑多少 token。
   function modelExpiryCell(r, m) {
     if (m.type === "free") return '<span class="expiry-empty">无</span>';
-    // 供应商改了「1 额度约耗 Tokens」后，续航 token 要跟着一起折算，
+    // 供应商改了「tokens/1额度」后，续航 token 要跟着一起折算，
     // 不能还亮着宿主上一次按旧基线算出来的数。
     const per = shownPerUnit(r, m);
     const estimable = per > 0;
@@ -1040,7 +1093,7 @@
       (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
   }
 
-  // 「账号剩余」选择框：按钮本身就是剩余额度（数字 + 单位），
+  // 「剩余额度」选择框：按钮本身就是剩余额度（数字 + 单位），
   // 不再上面一个大数字、下面再一个选择框把单位显示两遍；明细放进 title / aria。
   function quotaChip(r) {
     const cn = cnUnits();
@@ -1061,40 +1114,67 @@
       : "剩余 " + fmtNum(q ? q.left : r.totalLeft, cn) + (unitText ? " " + unitText : "");
     const name = String((q || list[0]).name || "额度");
     return '<button class="qchip on' + manual + '" type="button" data-quota="' + esc(r.key) + '" aria-label="' +
-      esc("账号剩余 " + fmtNum(r.totalLeft, cn) + (unitText ? " " + unitText : "") + "，取自「" + name + "」：" + detail + "；点击可以换一份额度") + '" title="' +
+      esc("剩余额度 " + fmtNum(r.totalLeft, cn) + (unitText ? " " + unitText : "") + "，取自「" + name + "」：" + detail + "；点击可以换一份额度") + '" title="' +
       esc("剩余取自「" + name + "」：" + detail + "。点击可以换一份额度") + '">' + numHtml + "</button>";
   }
 
   // 「请选择近似值」：样本算不出换算率时的选择框。点开是四档内置近似值。
   function perUnitChooser(r, label) {
-    return '<button class="perunit-choice ask" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="为 ' + esc(r.providerName || r.providerId) + ' 选择 1 额度约合 Tokens" title="数据不足，选一个近似值继续估算">' + esc(label || "请选择近似值") + "</button>";
+    return '<button class="perunit-choice ask" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="为 ' + esc(r.providerName || r.providerId) + ' 选择 tokens/1额度" title="数据不足，选一个近似值继续估算">' + esc(label || "请选择近似值") + "</button>";
   }
 
-  // 供应商行的「1 额度约耗 Tokens」：
-  //   有样本估算数据        → 整格留空（模型行直接报估算值，不需要再选）；
-  //   计费方式/额度单位固定 → 整格留空（算法已定，没有可选的）；
-  //   用户选过近似值        → 选择框显示所选数值；
-  //   其余                  → 选择框显示「请选择近似值」。
+  // 供应商行的续航 tokens（tokens/1额度）选择框：
+  //   所有模型都有样本估算数据 → 整格留空（模型行直接报估算值，不需要再选）；
+  //   用户选过近似值          → 选择框显示所选数值；
+  //   其余                    → 选择框显示「请选择近似值」。
+  // 不再有「额度单位是 token 就固定 1:1」：值只来自样本或近似档。
   // 选择框只放在供应商行：模型行按「近似值 × 倍率」折算，不各自再选一次。
   function perUnitControl(r) {
     const models = (r.models || []).filter((m) => m.type !== "free");
     if (!models.length) return "";
-    // 所有模型都有自身/倍率样本或固定算法时才收起选择框。
+    // 所有模型都有自身/倍率/IR 样本时才收起选择框。
     // 混合行的缺口仍可选择或修改近似值，不覆盖其它模型的样本。
-    if (models.every((m) => samplePerUnit(m) || fixedPerUnit(r, m) != null)) return "";
+    if (models.every((m) => samplePerUnit(m))) return "";
     const chosen = Number(state.perUnitDefaults[r.key]);
     if (finite(chosen) && chosen > 0) {
-      return '<button class="perunit-choice on' + (chosen!==30000?" manual":"") + '" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="1 额度约合 Tokens：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
+      return '<button class="perunit-choice on' + (chosen!==30000?" manual":"") + '" type="button" data-perunit-pick="' + esc(r.key) + '" aria-label="tokens/1额度：' + esc(fmtTok(chosen, cnUnits())) + '，点击修改" title="手动指定的近似值；点开可修改">' +
         "≈ " + esc(fmtTok(chosen, cnUnits())) + '<span class="pu-unit"> token（近似）</span></button>';
     }
     return perUnitChooser(r, "请选择近似值");
+  }
+
+  // 样本两列的取值：宿主给的 perUnitSample（tokens/spend/from）优先，
+  // 没有时回退行内 m.tokens/m.spend——但只在最终来源是非近似时才算数，
+  // 近似值算出的数不能冒充样本消耗。
+  function modelSampleOf(m) {
+    const samp = m && m.perUnitSample && typeof m.perUnitSample === "object" ? m.perUnitSample : null;
+    if (samp && (finite(samp.tokens) || finite(samp.spend))) return samp;
+    if (["measured", "shared", "inferred", "cached", "ir", "sample"].includes(perUnitFinalSourceOf(m))) {
+      return finite(m.tokens) || finite(m.spend) ? { tokens: m.tokens, spend: m.spend, from: "self" } : null;
+    }
+    return null;
+  }
+  // 供应商行样本合计：IR 记录的样本（from:"ir"）只用于 tokens/1额度 的说明与
+  // 校验，不进合计；其余按模型样本相加。没有任何样本时显示「—」，不凑数。
+  function sampleTotalsOf(r) {
+    let tokens = null, spend = null;
+    for (const m of r.models || []) {
+      const s = modelSampleOf(m);
+      if (!s) continue;
+      const fromIr = s.from === "ir";
+      const tok = fromIr ? (finite(m.tokens) ? m.tokens : null) : (finite(s.tokens) ? s.tokens : null);
+      const spd = fromIr ? (finite(m.spend) ? m.spend : null) : (finite(s.spend) ? s.spend : null);
+      if (tok != null) tokens = (tokens || 0) + tok;
+      if (spd != null) spend = (spend || 0) + spd;
+    }
+    return { tokens, spend };
   }
 
   function provRow(r) {
     const open = state.open.has(r.key);
     const cn = cnUnits();
     // 数字和单位各自不可分割，只有换行点落在两者之间，不会把「墨点」拆开。
-    // 账号剩余：有可切换的明细时就是一个选择框（数字 + 单位一体），
+    // 剩余额度：有可切换的明细时就是一个选择框（数字 + 单位一体），
     // 没有明细时直接报数；不再数字和选择框上下摆两遍。
     const total = quotaChip(r) ||
       (finite(r.totalLeft)
@@ -1102,11 +1182,16 @@
         : !hasQuotaData(r) && (r.models || []).length > 0 && r.models.every(m => m.type === "free") ? INFINITE_ENDURANCE : UNESTIMABLE_ENDURANCE);
     const quota = null;
     const perUnit = perUnitControl(r);
+    // 供应商名一行放不下时先缩小字号（CSS .nm-sm/.nm-md），仍放不下才由 CSS 省略；
+    // 账号名中间省略保尾 4 位，完整名留在 title 里。
+    const nmLen = String(r.providerName || "").length;
+    const nmCls = nmLen > 24 ? " nm-sm" : nmLen > 16 ? " nm-md" : "";
+    const totals = sampleTotalsOf(r);
     return (
       '<div class="row prow' + (open ? " open" : "") + '" data-row="' + esc(r.key) + '" role="row">' +
         '<div class="pname" role="rowheader"><button class="p-toggle" type="button" aria-expanded="' + open + '" aria-label="展开或收起 ' + esc(r.providerName || r.providerId) + ' 的模型">' +
           '<svg class="caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 5 4.5-5 4.5"/></svg>' +
-          '<span class="txt"><span class="nm" title="' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '">' + esc(r.providerName) + "</span>" +
+          '<span class="txt"><span class="nm' + nmCls + '" title="' + esc(r.providerName + (r.account ? " · " + r.account : "")) + '">' + esc(r.providerName) + "</span>" +
           (r.account ? '<span class="acct" title="' + esc(r.account) + '">' + esc(midEllipsis(r.account)) + "</span>" : "") + "</span>" +
         "</button></div>" +
         cellNum(total, quota, "", "r", " balance", "total") +
@@ -1117,8 +1202,8 @@
         cellNum(accountOptionChip(r, "typeOverrides")) +
         cellNum(accountOptionChip(r, "callLimits")) +
         cellNum(accountOptionChip(r, "scopes")) +
-        cellNum(finite(r.totalTokens) && (r.totalTokens > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtTok(r.totalTokens, cn)) + "</span>" : null, null, null, "r") +
-        cellNum(finite(r.totalSpend) && (r.totalSpend > 0 || (r.models || []).some((m) => shownPerUnit(r, m) > 0)) ? '<span class="mono">' + esc(fmtNum(r.totalSpend, cn)) + "</span>" : null, null, null, "r") +
+        cellNum(totals.tokens != null ? '<span class="mono">' + esc(fmtTok(totals.tokens, cn)) + "</span>" : '<span class="dim" title="没有可用的样本数据">—</span>', null, null, "r") +
+        cellNum(totals.spend != null ? '<span class="mono">' + esc(fmtNum(totals.spend, cn)) + "</span>" : '<span class="dim" title="没有可用的样本数据">—</span>', null, null, "r") +
       "</div>"
     );
   }
@@ -1214,12 +1299,11 @@
   }
   function shownPerUnit(r, m) {
     if (!m || m.type === "free") return null;
-    const fixed = fixedPerUnit(r, m);
-    if (fixed != null) return fixed;
-    // 宿主已经给出最终来源：样本 / 缓存 / 折算 / 手动近似，页面只负责显示。
+    // 宿主已经给出最终来源：样本 / 缓存 / 折算 / IR 记录 / 手动近似，页面只负责显示。
     // 只有宿主用兜底近似档（approx）时，才让用户在供应商行选近似值覆盖。
-    if (samplePerUnit(m) || m.perUnitSource === "manual") return perMix(m);
-    if (m.perUnitSource === "approx" || !m.perUnitSource) {
+    // 额度单位是 token 也不固定 1:1，值只来自样本、倍率折算或近似档。
+    if (samplePerUnit(m) || perUnitFinalSourceOf(m) === "manual") return perMix(m);
+    if (perUnitFinalSourceOf(m) === "approx" || !m.perUnitSource) {
       const chosen = Number(state.perUnitDefaults[r.key]);
       const base = finite(chosen) && chosen > 0 ? chosen : 30000;
       return finite(m.rate) && m.rate > 0 ? base / m.rate : base;
@@ -1227,9 +1311,7 @@
     return null;
   }
   function shownPerUnitTitle(r, m) {
-    const fixed = fixedPerUnit(r, m);
-    if (fixed != null) return "额度单位就是 token，固定按 1 额度 ≈ 1 token 计算";
-    if (m.perUnitSource !== "approx") return perMixTitle(m);
+    if (perUnitFinalSourceOf(m) !== "approx") return perMixTitle(m);
     const chosen = Number(state.perUnitDefaults[r.key]);
     const base = finite(chosen) && chosen > 0 ? chosen : 30000;
     const rate = finite(m.rate) && m.rate > 0 ? "×" + (+m.rate.toFixed(3)) : "×1（没有倍率）";
@@ -1249,32 +1331,27 @@
     if (source === "manual") return "手动指定的近似数值，标注（近似）";
     if (source === "approx") return "样本不足时后台按默认近似档（3 万 token / 额度）计算；页面上仍是「请选择近似值」";
     if (source === "cached") return "沿用上一次刷新保存的本模型样本估算值";
-    if (source === "special") return "供应商或额度单位已经明确的固定换算方式";
+    if (source === "ir") return "IR 自动记录的额度样本换算，标注（IR记录）";
     if (source === "shared") return "根据本模型消耗数据与每日额度账本估算";
-    if (source === "inferred") return "按同供应商其它模型的历史样本与倍率换算，带 * 标识";
+    if (source === "inferred") return "按同供应商其它模型的历史样本与倍率换算";
     return "根据请求与额度样本实测";
   }
-  // 模型这一格：固定算法 → 样本（含沿用的估算）→ 手选近似值 × 倍率 → 未知。
+  // 模型这一格：样本（含沿用的估算与倍率折算）→ 手选近似值 × 倍率 → 未知。
   // 选择框不在模型行：供应商行选一次，整排按倍率折算，避免每行各选各的。
+  // 值下方小字只标两种例外：近似档/手动近似标（近似），IR 自动记录标（IR记录）；
+  // magpie 样本、共享、缓存与倍率折算都是 magpie 数据，不标，避免满屏记号。
   function perCell(r, m) {
     if (m.type === "free") return '<span class="free-value" title="免费模型不消耗额度">免费</span>';
-    const fixed = fixedPerUnit(r, m) != null;
-    const chosen = Number(state.perUnitDefaults[r.key]);
-    const hasChoice = finite(chosen) && chosen > 0;
     // 未选择也先用默认 3 万计算，不把近似档伪装成实测。
     const shown = shownPerUnit(r, m);
     if (!(shown > 0)) return UNESTIMABLE_ENDURANCE;
     const num = '<span class="mono" title="' + esc(shownPerUnitTitle(r, m)) + '">≈ ' + esc(fmtTok(shown, cnUnits())) + "</span>";
-    if (fixed) return num;
-    // 缓存沿用原始来源：本模型样本无标记，其它模型倍率换算才加右上角星号。
-    const source = m.perUnitSource === "cached" ? (m.perUnitCachedSource || "measured") : m.perUnitSource;
-    if (source === "inferred") {
-      const from = m.perUnitFrom;
-      const title = manualSourceTitle(source) + (from ? "；基准模型 " + from.id + "（倍率 " + from.rate + "）" : "");
-      return '<span class="perv">' + num + '<sup class="manual-star" role="note" aria-label="' + esc(title) + '" title="' + esc(title) + '">*</sup></span>';
-    }
-    if (source === "manual" || (!samplePerUnit(m) && hasChoice)) return num +
-      '<span class="pu-unit" title="手动指定的近似值">（近似）</span>';
+    const fin = perUnitFinalSourceOf(m);
+    // .num 是纵向 flex，数字和标记必须包在一行里，否则会被上下堆成两行顶破固定行高。
+    if (fin === "approx" || fin === "manual") return '<span class="perv">' + num +
+      '<span class="pu-unit" title="手动指定的近似值">（近似）</span></span>';
+    if (fin === "ir") return '<span class="perv">' + num +
+      '<span class="pu-unit" title="IR 自动记录的额度样本换算">（IR记录）</span></span>';
     return num;
   }
   function perColumn(r, m) {
@@ -1504,12 +1581,29 @@
     const cn = cnUnits();
     const per = shownPerUnit(r, m);
     const poor = m.type !== "free" && !(per > 0);
-    const poorFlag = poor ? '<span class="warnflag" title="没有可用的实际用量或近似值，无法计算 1 额度约合 token；请在供应商行选择近似值">数据不足</span>' : "";
-    // 样本耗额只报真实记录；换算率不能反推出并伪装成样本消耗。
-    const spend = finite(m.spend) && m.spend !== 0 ? '<span class="mono">' + esc(fmtNum(m.spend, cn)) + "</span>"
-      : m.type === "free" || m.tokens === 0 ? '<span class="mono">0</span>' : '<span class="dim" title="请求未记录耗额，不能由换算率反推样本消耗">未记录</span>';
-    const tok = per > 0 && finite(m.tokens) ? '<span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span>" : "";
-    const tokSub = m.tokens > 0 && m.cacheHit != null ? esc("命中 " + fmtPct(m.cacheHit)) : "";
+    const poorFlag = poor ? '<span class="warnflag" title="没有可用的实际用量或近似值，无法计算 tokens/1额度；请在供应商行选择近似值">数据不足</span>' : "";
+    // 样本两列：优先宿主 perUnitSample（tokens/spend/from），回退行内 m.tokens/m.spend；
+    // 非近似来源却没有样本时显示「—」，不拿换算率反推出数字冒充样本消耗。
+    // inferred 的值来自基准模型样本 × 倍率，title 说明来历；from 记录样本出处。
+    const samp = modelSampleOf(m);
+    const sampFrom = samp && samp.from ? String(samp.from) : "";
+    const sampTitle = (what) => {
+      if (perUnitFinalSourceOf(m) === "inferred") {
+        const f = m.perUnitFrom;
+      return "按基准模型样本 × 倍率换算" + (f && f.id ? "（基准 " + f.id + "）" : "") + "；本格是样本" + what;
+      }
+      return "样本" + what + (sampFrom && sampFrom !== "self" ? "（来源 " + sampFrom + "）" : "");
+    };
+    const tokVal = samp && finite(samp.tokens) ? samp.tokens : null;
+    const spendVal = samp && finite(samp.spend) ? samp.spend : null;
+    const spend = spendVal != null ? '<span class="mono" title="' + esc(sampTitle("消耗额度")) + '">' + esc(fmtNum(spendVal, cn)) + "</span>"
+      : m.type === "free" ? '<span class="mono" title="免费模型不消耗额度">0</span>'
+      : '<span class="dim" title="没有可用的样本数据">—</span>';
+    // 缓存命中率跟在 token 数同一行（行高固定，不再上下两行）。
+    const cacheSub = (!sampFrom || sampFrom === "self") && m.tokens > 0 && m.cacheHit != null ? ' <span class="dim">命中 ' + esc(fmtPct(m.cacheHit)) + "</span>" : "";
+    const tok = tokVal != null ? '<span class="perv"><span class="mono" title="' + esc(sampTitle("消耗 token")) + '">' + esc(fmtTok(tokVal, cn)) + "</span>" + cacheSub + "</span>"
+      : m.type === "free" && finite(m.tokens) && m.tokens > 0 ? '<span class="perv"><span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span>" + cacheSub + "</span>"
+      : '<span class="dim" title="没有可用的样本数据">—</span>';
     const { total } = modelWindows(r, m, cn);
     const freeTag = m.type === "free" ? '<span class="free-tag" title="免费模型，不消耗额度">免费</span>' : "";
     // 指纹页指定过实际模型的，模型行上留个记号，免得看到能力/价格对不上时莫名其妙。
@@ -1529,12 +1623,12 @@
         '<div class="num" role="cell">' + typeChip(r, m) + "</div>" +
         '<div class="num" role="cell">' + callLimitChip(r, m) + "</div>" +
         '<div class="num" role="cell">' + scopeChip(r, m) + "</div>" +
-        cellNum(tok, tokSub, null, "r") + cellNum(spend, null, null, "r") +
+        cellNum(tok, null, null, "r") + cellNum(spend, null, null, "r") +
       "</div>"
     );
   }
 
-  // 模型行的「账号剩余」= 该模型按适用额度还能跑多少 token。
+  // 模型行的「剩余额度」= 该模型按适用额度还能跑多少 token。
   function modelWindows(r, m, cn) {
     return { total: cellNum(modelEndurance(r, m), null, null, "r", " balance", "total") };
   }
@@ -1596,12 +1690,10 @@
         : '<div class="empty-card"><span class="t">还没有数据</span><span class="d">插件正在读取 magpie 的请求记录，稍等片刻。</span></div>';
       return;
     }
-    const hideEmpty = state.settings.hideEmpty === true;
     let html = "";
     let shown = 0;
     for (const r of d.rows) {
       let models = r.models;
-      if (hideEmpty) models = models.filter((m) => m.perUnit != null || m.tokens > 0);
       if (!models.length) continue;
       shown++;
       html += provRow(r);
@@ -1986,11 +2078,11 @@
   });
 
   // 账号级近似换算率：UI 立即派生 default/rate，不等宿主刷新。
-  // 优先级：固定算法（paid / token 单位）＞ 样本 ＞ 手选近似值。
+  // 优先级：样本（含倍率折算与 IR 记录）＞ 手选近似值。不再有 token 单位固定 1:1。
   function applyManualPerUnit(r, baseline) {
     if (!finite(baseline) || baseline <= 0) return;
     for (const m of r.models || []) {
-      if (m.type === "free" || fixedPerUnit(r, m) != null) continue;
+      if (m.type === "free") continue;
       if (samplePerUnit(m)) continue;
       const per = finite(m.rate) && m.rate > 0 ? baseline / m.rate : baseline;
       if (!finite(per) || per <= 0) continue;
@@ -1998,6 +2090,7 @@
       m.perUnitMix = per;
       m.perUnitMixFactor = 1;
       m.perUnitSource = "manual";
+      m.perUnitFinalSource = "manual";
       m.perUnitManual = baseline;
       m.perUnitFrom = null;
       recomputeScope(r, m);
@@ -2543,7 +2636,7 @@
           (s.builtin ? '<span class="scheme-name">' + esc(s.name) + ' <span class="builtin-label">内置</span></span>' : '<input class="nm" data-act="rename" value="' + esc(s.name) + '" maxlength="40" aria-label="方案名称">') +
           (unsaved ? '<span class="unsaved">未保存</span>' : "") +
           '<span class="spacer"></span>' +
-          (s.builtin ? "" : '<button class="switch' + (s.enabled !== false ? " on" : "") + '" type="button" data-act="toggle" title="启用方案" aria-label="启用方案"></button>') +
+          '<button class="switch' + (s.enabled !== false ? " on" : "") + '" type="button" data-act="toggle" title="启用方案" aria-label="启用方案"></button>' +
           '<button class="btn" type="button" data-act="preview" title="看清楚这个方案在 magpie 现有路由组里会怎么排">预览路由顺序</button>' +
           '<button class="btn" type="button" data-act="copy">复制</button>' +
           (unsaved ? '<button class="btn primary" type="button" data-act="save"' + (errors.length ? " disabled" : "") + '>保存</button>' : "") +
@@ -2712,19 +2805,15 @@
         let perUnitFrom = info.perUnitFrom || model.perUnitFrom || null;
         // 与额度页同一算法：这一行只要有任何样本估算数据，就不再采用手选
         // 近似值或默认近似值；样本这次没读到，才回到近似值。
-        const rowSample = !!(row && Array.isArray(row.models) && row.models.some((x) => usablePerUnit(x) && SAMPLE_SOURCES.includes(x.perUnitSource)));
-        const fixed = tokenUnit(row) ? 1 : null;
+        // 额度单位是 token 也不固定 1:1，预览和续航页用同一套口径。
+        const rowSample = !!(row && Array.isArray(row.models) && row.models.some((x) => samplePerUnit(x)));
         const chosen = Number(overrides.perUnitDefaults?.[row.key]);
         const sample = usablePerUnit(model) ? model.perUnit : null;
-        const sampleSource = model.perUnitSource || info.perUnitSource || "none";
-        const keepSample = fixed == null && sample != null && SAMPLE_SOURCES.includes(sampleSource) && sampleSource !== "special";
-        const baseline = fixed != null ? fixed
-          : keepSample ? null
-            : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
-        if (type !== "free" && fixed != null) {
-          perUnit = fixed; perUnitMix = fixed;
-          perSource = "fixed"; perUnitFrom = null;
-        } else if (type !== "free" && !keepSample && finite(baseline) && baseline > 0) {
+        const sampleSource = model.perUnitSource || model.perUnitFinalSource || info.perUnitSource || "none";
+        const keepSample = sample != null && SAMPLE_SOURCES.includes(sampleSource);
+        const baseline = keepSample ? null
+          : finite(chosen) && chosen > 0 ? chosen : DEFAULT_PER_UNIT;
+        if (type !== "free" && !keepSample && finite(baseline) && baseline > 0) {
           perUnit = finite(model.rate) && model.rate > 0 ? baseline / model.rate : baseline;
           perUnitMix = perUnit;
           perSource = finite(chosen) && chosen > 0 ? "manual" : "approx";
@@ -3300,15 +3389,15 @@
     if (!raw) return "按顺序";
     const slug = schemeSlugOf(raw);
     if (slug) {
-      // 旧版本的内置方案键（endurance，以及短暂存在过的小写 smart）；
-      // 宿主仍为它们供着别名，显示上直接当成 Smart。
-      if (slug.toLowerCase() === "smart" || slug === "endurance") return "Smart";
       const hit = state.schemes.find((x) => String(x.slug).toLowerCase() === slug.toLowerCase());
       if (hit && hit.name) return hit.name;
+      // 旧键显示新名：endurance 是 smart 的前身；压缩策略不是方案，按它的名字显示。
+      if (slug.toLowerCase() === "smart" || slug === "endurance") return "smart";
+      if (slug.toLowerCase() === "ircompact") return "压缩续航优先";
       // 方案被删掉或键对不上：说实话，别拿别的名字糊过去。
       return "未识别的方案（" + slug + "）";
     }
-    if (/^(endurance|smart)$/i.test(raw)) return "Smart";
+    if (/^(endurance|smart)$/i.test(raw)) return "smart";
     const builtin = { order: "按顺序", rotate: "轮询", usage: "用量", pace: "周期续航", weight: "权重", free: "免费优先" };
     return builtin[raw] || raw;
   }
@@ -3321,10 +3410,10 @@
     if (slug) {
       const hit = state.schemes.find((s) => String(s.slug).toLowerCase() === slug.toLowerCase());
       if (hit) return schemeRoutingId(hit.slug);
-      if (slug.toLowerCase() === "smart" || slug === "endurance") return schemeRoutingId("Smart");
+      if (slug.toLowerCase() === "smart" || slug === "endurance") return schemeRoutingId("smart");
       return schemeRoutingId(slug);
     }
-    if (/^(endurance|smart)$/i.test(v)) return schemeRoutingId("Smart");
+    if (/^(endurance|smart)$/i.test(v)) return schemeRoutingId("smart");
     if (state.schemes.some((s) => s.slug === v)) return schemeRoutingId(v);
     return v;
   }
@@ -3418,7 +3507,7 @@
   function groupPreviewScheme(g) {
     const raw = String(groupSettingValue(g, "routing") ?? "");
     let slug = schemeSlugOf(raw);
-    if (!slug && /^(endurance|smart)$/i.test(raw)) slug = "Smart";
+    if (!slug && /^(endurance|smart)$/i.test(raw)) slug = "smart";
     if (!slug) return null;
     return state.schemes.find((s) => String(s.slug).toLowerCase() === slug.toLowerCase()) || null;
   }
@@ -3912,8 +4001,18 @@
     cancelling: false,
   };
   function fpCatalog() {
-    const cat = state.jobs?.fpCatalog;
+    const cat = fpCatalogBest();
     return cat && Array.isArray(cat.providers) ? cat.providers : [];
+  }
+  // 指纹目录优先读本地缓存（data.js 的 fpCatalog，宿主启动就发布）；jobs.fpCatalog
+  // 只有在 at 更晚时才用——点「刷新模型列表」后新列表先落到 jobs，data.js 还没有重算。
+  // 目录不再靠定时轮询：进入指纹页读一次 jobs，点按钮才 bounded 轮询等新 at。
+  function fpCatalogBest() {
+    const pick = (cat) => (cat && Array.isArray(cat.providers) && cat.providers.length ? cat : null);
+    const local = pick(state.data?.fpCatalog);
+    const live = pick(state.jobs?.fpCatalog);
+    if (local && live) return Number(live.at || 0) > Number(local.at || 0) ? live : local;
+    return local || live || state.jobs?.fpCatalog || state.data?.fpCatalog || null;
   }
   function fpFlatModels() {
     const out = [];
@@ -3967,6 +4066,111 @@
   function fpDecisionName(decision) {
     const labels = { scored: "已生成候选排名", partial: "部分样本候选排名", unknown: "未匹配到已知型号", ambiguous: "型号不可区分", unscorable: "有效样本不足，无法评分", not_model: "不像模型输出" };
     return labels[decision] || (decision ? "未知判定（" + decision + "）" : "未提供判定");
+  }
+  // 指纹页匹配 magpie 已启用模型：DSH 目录里的模型 id 形如 "freepi/deepseek-v4.1-flash"
+  // 或裸 id；用 provider 前缀（去掉 -plugin、忽略大小写）+ 模型名（忽略大小写、
+  // 把 . _ 当 -、去掉日期/租户后缀后相等优先，其次包含匹配）在 rows 里找已启用模型。
+  // DSH 官方模型或用户自配模型匹配不到时显示 "-"，而不是硬套到某个 magpie 模型上。
+  function fpNormId(value) { return String(value ?? "").toLowerCase().replace(/[._/]+/g, "-"); }
+  function fpCoreModelId(modelId) {
+    // 去掉租户后缀（@/# 之后）和日期后缀（-1017 / -20260101）。
+    const plain = fpNormId(modelId).replace(/[@#].*$/, "");
+    const stripped = plain.replace(/-(\d{4,})(?:-\d{2,})*$/, "");
+    return stripped && stripped !== plain ? stripped : plain;
+  }
+  function fpTrimProvider(value) {
+    // 去掉 -plugin、忽略大小写与空格，兼容 "FreePi" 这种显示名。
+    return String(value ?? "").trim().toLowerCase().replace(/\s+/g, "").replace(/-plugin$/, "");
+  }
+  function fpFindMagpieModel(providerId, modelId) {
+    const raw = String(modelId ?? "");
+    const slash = raw.lastIndexOf("/");
+    const plain = fpNormId(slash >= 0 ? raw.slice(slash + 1) : raw);
+    if (!plain) return null;
+    const core = fpCoreModelId(plain);
+    // 模型 id 自带的前缀优先（freepi/deepseek...）；多级前缀取最后一段；裸 id 用 DSH provider id。
+    const wanted = [];
+    const addProvider = (value) => { const text = fpTrimProvider(value); if (text && !wanted.includes(text)) wanted.push(text); };
+    if (slash > 0) { const prefix = raw.slice(0, slash); addProvider(prefix); addProvider(prefix.slice(prefix.lastIndexOf("/") + 1)); }
+    addProvider(providerId);
+    const providerMatch = (r) => !wanted.length || wanted.includes(fpTrimProvider(r.providerId)) || wanted.includes(fpTrimProvider(r.providerName));
+    let strippedHit = null, containsHit = null;
+    for (const r of state.data?.rows || []) {
+      if (!providerMatch(r)) continue;
+      for (const m of r.models || []) {
+        if (m.off || m.disabled) continue;
+        const ids = [m.apiId, m.id].filter(Boolean).map((x) => fpNormId(x));
+        if (ids.includes(plain)) return { r, m };
+        if (!strippedHit && ids.some((id) => fpCoreModelId(id) === core || fpNormId(id) === core)) strippedHit = { r, m };
+        if (!containsHit) {
+          for (const id of ids) { if (id && (plain.includes(id) || id.includes(plain) || core.includes(id) || id.includes(core))) { containsHit = { r, m }; break; } }
+        }
+      }
+    }
+    return strippedHit || containsHit;
+  }
+  function fpActualNameOfModel(m) {
+    if (!m) return "-";
+    if (m.actual?.name) return m.actual.name;
+    if (m.actual?.id) return m.actual.id;
+    if (m.realModel?.name) return m.realModel.name;
+    if (m.realModel?.id) return m.realModel.id;
+    const entries = state.data?.modelLibraryEntries || [];
+    const autoIds = [Array.isArray(m.realModelCandidates) ? m.realModelCandidates[0] : null, m.realModelAutomatic?.id].filter(Boolean);
+    for (const autoId of autoIds) {
+      const entry = entries.find((x) => x.id === autoId);
+      if (entry?.name) return entry.name;
+      if (entry?.id) return entry.id;
+    }
+    return "-";
+  }
+  function fingerActualModel(row) {
+    if (!row) return "-";
+    // row 已经是 magpie 模型对象时直接取它的实际模型；指纹选择行/测试记录则先匹配。
+    if (row.actual || row.realModel || row.realModelAutomatic || (Array.isArray(row.realModelCandidates) && row.realModelCandidates.length)) return fpActualNameOfModel(row);
+    const hit = fpFindMagpieModel(row.providerId || row.provider, row.modelId || row.model);
+    return hit ? fpActualNameOfModel(hit.m) : "-";
+  }
+  // 测试结果里只有 magpie 已启用模型才显示「实际模型 + 设为实际模型」：
+  // 匹配不到的那一行和按钮都不出现，避免给 DSH 官方/自配模型误写 magpie 映射。
+  function fpActualRowHtml(record) {
+    const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
+    if (!hit) return "";
+    const { r, m } = hit;
+    const name = fpActualNameOfModel(m);
+    const am = state.actualModels || {};
+    const cur = am[realModelKey(r, m)] || am[r.providerId + "||" + m.id] || am[r.key + "|" + m.id];
+    const actualId = m.actual?.id || m.realModel?.id || m.realModelAutomatic?.id || (Array.isArray(m.realModelCandidates) ? m.realModelCandidates[0] : null);
+    const already = !!cur && name !== "-" && (cur.id === actualId || cur.name === name);
+    const keyAttr = esc(realModelKey(r, m));
+    const button = already
+      ? '<button class="btn" type="button" data-fp-set-actual="' + keyAttr + '" disabled>已是实际模型</button>'
+      : name === "-" ? "" /* 库条目没有落到这个模型上，没有可写入的实际模型，别给死按钮。 */
+      : '<button class="btn" type="button" data-fp-set-actual="' + keyAttr + '">设置为实际模型</button>';
+    return '<div class="fp-actual"><span>实际模型：' + esc(name) + '</span>' + button + '</div>';
+  }
+  function fpSetActualFromRecord(record) {
+    const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
+    if (!hit) return false;
+    const { r, m } = hit;
+    const name = fpActualNameOfModel(m);
+    if (!name || name === "-") return false;
+    const entryId = m.actual?.id || m.realModel?.id || m.realModelAutomatic?.id || (Array.isArray(m.realModelCandidates) ? m.realModelCandidates[0] : null);
+    const entry = entryId ? (state.data?.modelLibraryEntries || []).find((x) => x.id === entryId) : null;
+    const key = realModelKey(r, m);
+    state.actualModels = asMap(state.actualModels);
+    for (const legacy of [r.key + "|" + m.id, r.providerId + "||" + m.id]) { delete state.actualModels[legacy]; state.dirtyKeys.actualModels.add(legacy); }
+    state.actualModels[key] = { id: entry?.id || entryId || name, name: entry?.name || name, at: Date.now() };
+    state.dirtyKeys.actualModels.add(key);
+    applyRealModelFeedback(); renderEndurance(); renderGroups(); if (previewState.scheme) renderRoutePreviewBody(); touchConfig();
+    return true;
+  }
+  function fpRecordByActualKey(key) {
+    for (const record of state.fingerprints || []) {
+      const hit = fpFindMagpieModel(record.providerId || record.provider, record.modelId || record.model);
+      if (hit && realModelKey(hit.r, hit.m) === key) return record;
+    }
+    return null;
   }
   async function fpStart() {
     if (state.fpBusy || fpState.confirming) return;
@@ -4047,6 +4251,31 @@
     toast("已取消测试，DIC 会中断当前回答并把三个会话归档", "good");
   }
   // 手动更新参考库：下载到临时文件再替换，失败不动旧缓存。
+  // 点「刷新模型列表」才重新问 DIC 一次：写新的 irFpCatalogAt 后最多轮询 10 秒读 jobs 快照，
+  // 看到 fpCatalog.at 变化（或新目录）就重画；没有变化也不常驻定时器，下次点按钮再来。
+  async function fpCatalogRefresh() {
+    const beforeAt = Number(fpCatalogCacheAt() || 0);
+    const token = Date.now();
+    state.options = { ...state.options, irFpCatalogAt: token };
+    await flushSave(false);
+    toast("正在获取模型列表…");
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      let snap = null;
+      try { snap = await readJobsSnapshot(); } catch { continue; }
+      const next = snap?.fpCatalog || null;
+      if (next && Array.isArray(next.providers) && next.providers.length) {
+        state.jobs = { ...state.jobs, fpCatalog: next };
+        if (Number(next.at || 0) !== beforeAt) { if (state.tab === "fingerprint") renderFingerprint(); toast("模型列表已更新"); return; }
+      }
+      if (state.tab !== "fingerprint") return;
+    }
+    if (state.tab === "fingerprint") renderFingerprint();
+  }
+  function fpCatalogCacheAt() {
+    return Number(fpCatalogBest()?.at || 0);
+  }
   async function fpBankRefresh() {
     const job = state.jobs?.fpbank || {};
     if (job.phase === "running") return;
@@ -4078,11 +4307,15 @@
     const running = job.phase === "running" || fpState.cancelling;
     const records = state.fingerprints || [];
     const bankHead = '<span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
+      '<button class="btn" type="button" data-fp-catalog-refresh title="重新向 DIC 获取模型列表并保存到本机">刷新模型列表</button>' +
       '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button>';
     const openRecord = fpState.open == null ? (records[0] || null) : (records.find((r) => r.at === fpState.open) || null);
     if (!models.length) {
+      const emptyText = state.jobs?.bridge?.connected === true
+        ? "还没获取模型列表：点右上角「刷新模型列表」重新获取。"
+        : "还没获取模型列表：先在本机 DSH 启用「IR连接」（DIC），点「刷新模型列表」重试";
       box.innerHTML = '<section class="fp-card"><div class="fp-head"><h2>模型指纹</h2><div class="fp-head-side">' + bankHead + '</div></div>' +
-        '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">先在本机 DSH 启用「IR连接」（DIC）插件并完成连通测试；连上后这里会列出 DSH 可用的模型和思考档位。</span></div></section>' +
+        '<div class="empty-card"><span class="t">还没有可测试的模型</span><span class="d">' + emptyText + '</span></div></section>' +
         (openRecord ? fpResultCard(openRecord) : "") + (records.length ? fpHistoryCard(records) : "");
       return;
     }
@@ -4138,7 +4371,7 @@
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
           (running ? '<button class="btn danger-text" id="fpCancel" type="button"' + (fpState.cancelling ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : "取消测试") + '</button>' : "") +
         '</div>' +
-        (selected ? '<p class="fp-pin">将请求：<b>' + esc((selected.providerName || selected.provider) + " / " + (selected.name || selected.model)) + '</b>' + (effort ? ' · 思考档位 <b>' + esc(effort) + '</b>' : ' · 默认思考档位') + '</p>' : "") +
+        (selected ? '<p class="fp-pin">当前设置的实际模型为：<b>' + esc(fingerActualModel({ providerId: selected.provider, modelId: selected.model })) + '</b>' + (effort ? ' · 思考档位 <b>' + esc(effort) + '</b>' : ' · 默认思考档位') + '</p>' : "") +
         progress + dialogueHtml +
       '</section>' +
       (openRecord ? fpResultCard(openRecord)
@@ -4159,6 +4392,7 @@
     return '<section class="fp-card">' +
       '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + (record.reasoningEffort ? ' · 思考档位 ' + esc(record.reasoningEffort) : "") + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
       '<p class="setting-note">相似度仅表示参考库内的匹配程度，不代表实际型号已确认，也不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型。</p>' +
+      fpActualRowHtml(record) +
       (results.length ? '<div class="fp-results">' + rows + '</div>' : '<p class="setting-note">这一轮没有得出可比对的模型：' + esc(fpDecisionName(record.decision)) + '。</p>') +
       (samples ? '<div class="fp-samples"><span class="dim">每次回答的数字数 / 要求数</span>' + samples + '</div>' : "") +
       '</section>';
@@ -4194,6 +4428,13 @@
     if (e.target.closest("#fpStart")) { fpStart(); return; }
     if (e.target.closest("#fpRetry")) { fpRetry(); return; }
     if (e.target.closest("#fpCancel")) { fpCancel(); return; }
+    if (e.target.closest("[data-fp-catalog-refresh]")) { void fpCatalogRefresh(); return; }
+    const setActual = e.target.closest("[data-fp-set-actual]");
+    if (setActual) {
+      const record = fpRecordByActualKey(setActual.dataset.fpSetActual);
+      if (record && fpSetActualFromRecord(record)) { toast("已设为实际模型", "good"); renderFingerprint(); }
+      return;
+    }
     if (e.target.closest("[data-fp-bank]")) { fpBankRefresh(); return; }
     const open = e.target.closest("[data-fp-open]");
     if (open) { fpState.open = fpState.open === Number(open.dataset.fpOpen) ? null : Number(open.dataset.fpOpen); renderFingerprint(); return; }
@@ -4279,84 +4520,81 @@
 
 
   // ── 设置 ────────────────────────────────────────────
-  // 指纹页的模型目录来自 DIC 上报的任务快照：停在指纹页时低频看一眼，
-  // 连通或换模型后目录一变就重画，不必切页或刷新。
-  const FP_CATALOG_POLL_MS = 4000;
-  let fpCatalogPollTimer = 0;
-  let fpCatalogPollGeneration = 0;
-  function fpCatalogVisible() { return state.tab === "fingerprint" && !document.hidden; }
-  async function pollFpCatalog(generation) {
-    if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
-    try {
-      const snapshot = await readJobsSnapshot();
-      if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
-      const next = snapshot.fpCatalog || null;
-      if (Number(next && next.at || 0) !== Number(state.jobs && state.jobs.fpCatalog && state.jobs.fpCatalog.at || 0)) {
-        state.jobs = { ...state.jobs, fpCatalog: next };
-        renderFingerprint();
-      }
-    } catch { /* 保留旧目录，下次再试。 */ }
-    if (generation !== fpCatalogPollGeneration || !fpCatalogVisible()) return;
-    fpCatalogPollTimer = setTimeout(() => pollFpCatalog(generation), FP_CATALOG_POLL_MS);
-  }
-  function syncFpCatalogPolling() {
-    clearTimeout(fpCatalogPollTimer);
-    const generation = ++fpCatalogPollGeneration;
-    if (fpCatalogVisible()) void pollFpCatalog(generation);
-  }
-  document.addEventListener("visibilitychange", syncFpCatalogPolling);
-  addEventListener("pagehide", () => { clearTimeout(fpCatalogPollTimer); fpCatalogPollGeneration++; });
-  addEventListener("pageshow", syncFpCatalogPolling);
-  const BRIDGE_POLL_MS = 5000;
-  const BRIDGE_STALE_MS = 45000;
-  let bridgePollTimer = 0;
-  let bridgePollGeneration = 0;
+  // 本机 DSH 连通状态与指纹模型目录都只读 state.jobs 快照：
+  //   · 进入设置页只读一次 jobs（go() 里调用 readBridgeOnce）；点「测试连通性」后
+  //     最多轮询 10 秒等结果，没有常驻定时器；
+  //   · 指纹目录来自 data.js 的本地缓存（state.data.fpCatalog）与 jobs.fpCatalog，
+  //     进入指纹页只读一次 jobs，点「刷新模型列表」才写 token 并 bounded 轮询。
+  // 之前每 5 秒/4 秒的轮询会让 DIC 的 health 改写 jobs、模型列表闪烁，也违背
+  // 「连上就停」的宿主约定（宿主不再发无谓的健康检查）。
+  let bridgeReadSeq = 0;
+  let bridgeTestSeq = 0;
   let bridgeMarkup = "";
-  function bridgePageVisible() { return state.tab === "settings" && !document.hidden; }
+  const BRIDGE_TEST_WAIT_MS = 10000;
+  const BRIDGE_TEST_POLL_MS = 1000;
   function updateBridgeStatus() {
-    const el = document.getElementById("bridgeInfo");
+    const el = document.getElementById("bridgeStatus");
     if (!el) return;
     const next = bridgeStatusMarkup();
     if (next !== bridgeMarkup) { el.innerHTML = next; bridgeMarkup = next; }
   }
-  async function pollBridgeStatus(generation) {
-    if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+  // 进入设置页只读一次 jobs：拿到宿主最新写下的 bridge 就重画这一块。
+  async function readBridgeOnce() {
+    const seq = ++bridgeReadSeq;
+    if (state.tab !== "settings") return;
     try {
       const snapshot = await readJobsSnapshot();
-      if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+      if (seq !== bridgeReadSeq || state.tab !== "settings") return;
       if (!pendingJobs.has("bridge")) state.jobs = { ...state.jobs, bridge: snapshot.bridge || null };
-    } catch { /* 保留旧时间戳，超过有效期自动降为未确认。 */ }
-    if (generation !== bridgePollGeneration || !bridgePageVisible()) return;
+    } catch { /* 保留旧状态，不假装掉线也不伪造已连接。 */ }
+    if (seq !== bridgeReadSeq || state.tab !== "settings") return;
     updateBridgeStatus();
-    bridgePollTimer = setTimeout(() => pollBridgeStatus(generation), BRIDGE_POLL_MS);
   }
-  function syncBridgePolling() {
-    clearTimeout(bridgePollTimer);
-    const generation = ++bridgePollGeneration;
-    if (bridgePageVisible()) {
+  // 点了「测试连通性」后最多等 10 秒：读 jobs 快照，直到同一个 token 的测试结果落地。
+  // 没有常驻定时器；超时给明确结论并清掉待回音，之后可再点按钮重试。
+  async function pollBridgeStatus(token) {
+    const seq = ++bridgeTestSeq;
+    const deadline = Date.now() + BRIDGE_TEST_WAIT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, BRIDGE_TEST_POLL_MS));
+      if (seq !== bridgeTestSeq) return;
+      let snapshot = null;
+      try { snapshot = await readJobsSnapshot(); } catch { continue; }
+      if (seq !== bridgeTestSeq) return;
+      const b = snapshot?.bridge || null;
+      if (!b || Number(b.token || 0) !== Number(token)) continue;
+      state.jobs = { ...state.jobs, bridge: b };
+      if (b.phase !== "testing") { pendingJobs.delete("bridge"); updateBridgeStatus(); return; }
       updateBridgeStatus();
-      void pollBridgeStatus(generation);
     }
+    if (seq !== bridgeTestSeq) return;
+    pendingJobs.delete("bridge");
+    state.jobs = { ...state.jobs, bridge: { ...(state.jobs?.bridge || {}), phase: "error", connected: false, error: "连通性测试超时：本机 DSH 没有在 10 秒内回应，再点一次「测试连通性」重试" } };
+    updateBridgeStatus();
+    toast("连通性测试超时，请再点一次「测试连通性」", "bad");
   }
-  document.addEventListener("visibilitychange", syncBridgePolling);
-  addEventListener("pagehide", () => { clearTimeout(bridgePollTimer); bridgePollGeneration++; });
-  addEventListener("pageshow", syncBridgePolling);
   function bridgeStatusMarkup() {
     const bridge = state.jobs?.bridge || {};
-    const checkedAt = Number(bridge.checkedAt) || 0;
-    const expiresAt = Number(bridge.expiresAt) || (checkedAt ? checkedAt + BRIDGE_STALE_MS : 0);
-    const stale = !expiresAt || Date.now() >= expiresAt;
-    const linkTest = bridge.linkTest || {};
-    const origin = linkTest.from === "magpie-ir" ? "IR" : (linkTest.from === "dsh-ir-connect" || linkTest.from === "dsh-upstream-auto-continue") ? "DSH" : "";
-    const recentTest = origin && Number(linkTest.at) > 0 ? '<p class="setting-note">最近双向测试 · ' + origin + " 发起 · " + esc(fmtTime(linkTest.at) || "") + " · " + (linkTest.phase === "verified" ? "已通过" : linkTest.phase === "testing" ? "正在验证" : "未通过（已过期）") + "</p>" : "";
     const testing = bridge.phase === "testing";
-    const online = !testing && !stale && (bridge.connected === true || bridge.phase === "connected");
-    const text = testing ? "正在测试" : stale ? "未确认（状态已过期）" : online ? "已连接" : bridge.phase === "error" ? "连接异常" : "未连接";
-    return '<div class="bridge-status" role="status" aria-live="polite"><span class="bridge-lamp' + (online ? ' online' : !testing && !stale && bridge.phase === 'error' ? ' error' : '') + '" aria-hidden="true"></span><b>本机 DSH</b><span>' + text + '</span>' +
+    const online = !testing && bridge.connected === true;
+    // 只有宿主明确写 phase=error 才是「连接异常」；正常的未连通 phases=disconnected，
+    // 即使 error 里带着「未连接」也不该把灯打红。
+    const failed = !testing && !online && bridge.phase === "error";
+    const text = testing ? "正在测试" : online ? "已连接" : failed ? "连接异常" : "未连接";
+    const checked = fmtTime(bridge.checkedAt) || "";
+    const errorText = String(bridge.error || "");
+    const detail = online
+      ? '<p class="setting-note bridge-detail">已连接' + (bridge.peer ? ' · ' + esc(bridge.peer) : '') + (checked ? ' · 检查时间 ' + esc(checked) : '') + '</p>'
+      : testing
+        ? '<p class="setting-note bridge-detail">正在测试本机 DSH 的「IR连接」（DIC）连通性，最多等 10 秒。</p>'
+        : '<p class="setting-note bridge-detail">需在本机 DSH 安装并启用 DIC 插件（点名称打开仓库）</p>';
+    return '<div class="bridge-status" role="status" aria-live="polite"><span class="bridge-lamp' + (online ? ' online' : failed ? ' error' : '') + '" aria-hidden="true"></span>' +
+      '<a class="link bridge-name" href="https://github.com/yuexian7/dsh-ir-connect" target="_blank" rel="noopener noreferrer">IR连接（DIC）</a>' +
+      '<span class="bridge-text">' + text + '</span>' +
       '<button class="btn" type="button" data-bridge-test' + (testing ? ' disabled' : '') + '>' + (testing ? '<span class="rp-spin" aria-hidden="true"></span> 测试中…' : '测试连通性') + '</button></div>' +
-      (bridge.checkedAt ? '<p class="setting-note">上次检查 ' + esc(fmtTime(bridge.checkedAt) || '') + (bridge.peer ? ' · ' + esc(bridge.peer) : '') + '</p>' : '') +
-      recentTest + (bridge.error ? '<p class="setting-note warning-note">' + esc(bridge.error) + '</p>' : '') +
-      (!online ? '<p class="setting-note warning-note">未检测到「IR连接」（DIC）DSH 插件。请先在本机 DSH 安装并启用它，再点「测试连通性」。离线时仍保留异常检测与暂停使用；测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '<p class="setting-note">本机 DSH 已连接，上游异常自动继续与指纹测试由本机连接服务（IR连接）负责。</p>');
+      detail +
+      (!online && !testing && errorText && errorText !== "未连接" ? '<p class="setting-note warning-note">' + esc(errorText) + '</p>' : '') +
+      (!online && !testing ? '<p class="setting-note">测试仅检查本机服务，不请求模型、不消耗账号额度。</p>' : '');
   }
   // ── 路由范围配置与最近观察记录（R20）
   // 范围是保存的配置，不是执行凭证；观察记录必须与实际动作区分。
@@ -4514,6 +4752,31 @@
     if (rank(a) !== rank(b)) return rank(a) > rank(b) ? a : b;
     return (Number(a.token) || 0) >= (Number(b.token) || 0) ? a : b;
   }
+  // 模型库刷新结果按宿主写的 phase 如实显示：成功/失败的时间统一用 finishedAt ?? updatedAt，
+  // 不用 fetchedAt（那是数据源自身的抓取时间）。失败时旧缓存的信息仍取 modelLibrary。
+  function libraryDeltaText(delta) {
+    const n = Number(delta);
+    if (delta == null || !Number.isFinite(n)) return "较上次 —";
+    return "较上次 " + (n > 0 ? "+" : "") + n;
+  }
+  function libraryResultHtml(job, lib) {
+    const when = fmtTime(job.finishedAt || job.updatedAt) || "时间未知";
+    if (job.phase === "ready" || job.phase === "done") {
+      const count = job.count != null ? job.count : lib?.count;
+      let delta = Number.isFinite(Number(job.countDelta)) ? Number(job.countDelta) : null;
+      if (delta == null && Number.isFinite(Number(job.previousCount)) && Number.isFinite(Number(count))) delta = Number(count) - Number(job.previousCount);
+      return '<p class="setting-note library-result library-ok">上次刷新成功 · ' + esc(when) + ' · ' + esc(count != null ? count : "?") + ' 个模型（' + esc(libraryDeltaText(delta)) + '）· 数据截止 ' + esc(job.dataDate || lib?.dataDate || "暂无数据日期") + '</p>';
+    }
+    if (job.phase === "error") {
+      const oldAt = fmtTime(lib?.fetchedAt) || "尚未获取";
+      const oldCount = lib?.count != null ? "，" + lib.count + " 个模型" : "";
+      return '<p class="setting-note warning-note library-result library-bad">上次刷新失败：' + esc(job.error || "未知错误") + '（' + esc(when) + '），正在使用 ' + esc(oldAt) + ' 的旧数据' + esc(oldCount) + '（数据截止 ' + esc(lib?.dataDate || "暂无数据日期") + '）</p>';
+    }
+    if (job.phase === "cancelled") {
+      return '<p class="setting-note library-result library-cancelled">上次刷新已取消（' + esc(when) + '），正在使用 ' + esc(fmtTime(lib?.fetchedAt) || "尚未获取") + ' 的旧数据</p>';
+    }
+    return "";
+  }
   function renderSettings(focusKey) {
     // 开关/写入状态变化会整块重画设置页；记住滚动位置，避免用户在长列表
     // 里改一个开关就被弹回顶部。勾选压缩模型不再走整页重画。
@@ -4544,23 +4807,28 @@
     // 只去掉同一 session 后续请求中重复附带的图片；识图仍完全由 magpie 负责。
     const imgOn = state.settings.imageDedupe !== false;
     const normalizeOn = state.settings.imageNormalize === true;
-    // 九行平铺在大屏上右侧全空，读不出分组。拆成三张卡片：显示、数据、写入（R18）。
-    const groups=[
-      {t:"显示",rows:[
-        {k:"units",b:"数字单位",s:"跟随 magpie 设置",v:cn?"万 / 亿":"K / M / B"},
-        {k:"hideEmpty",b:"隐藏没有数据的模型",s:"只显示能算出可用量的模型",toggle:true,v:st.hideEmpty===true}
-      ]},
-      {t:"数据",rows:[
-        {k:"balanceProbe",b:"余额补查",s:"手动刷新时请求一次 magpie 的全量额度刷新",toggle:true,v:st.balanceProbe===true},
-        {k:"archive",b:"请求存档",s:"续航估算依赖 magpie 的请求记录",v:d?(d.archiveOn?"已开启":"未开启"):"尚未获取"},
-        {k:"ver",b:"插件版本",s:"检查时间 "+(fmtTime(state.checked)||"尚未获取"),v:d?d.v:"尚未获取"},
-        {k:"log",b:"日志文件",s:"记录用户操作与时间；最多 1 MB，超出自动删除最早记录",v:state.logFile||"尚未获取",title:state.logFile||""}
-      ]},
-      {t:"写入",rows:[
-        {k:"safe",b:"配置写入范围",s:"路由组方案点了保存才写入 providers.json；每次写入前保留备份",v:"点了保存才写"}
-      ]}
-    ];
-    const rows=groups.flatMap((g)=>g.rows);
+    // 设置页只保留一个「显示」分组：原来的「数据」「写入」并入这里；已撤下的旧开关不再出现。
+    const autoRefreshOn = st.magpieAutoRefresh === true;
+    const quotaReadOn = st.magpieQuotaRead !== false;
+    const quotaRecordOn = st.irQuotaRecord === true;
+    const quotaMonths = [1, 2, 3, 6, 12].includes(Number(st.irQuotaRecordMonths)) ? Number(st.irQuotaRecordMonths) : 3;
+    const switchRow = (k, label, note, on) => '<div class="set-row"><div class="lbl"><b>' + esc(label) + '</b><span>' + note + '</span></div><button class="switch' + (on ? " on" : "") + '" type="button" role="switch" aria-checked="' + (on ? "true" : "false") + '" data-set="' + k + '" aria-label="' + esc(label) + '"></button></div>';
+    // magpie额度读取关闭时，子项（自动记录额度、时效）整套不显示：它们只在这条数据链路里生效。
+    const quotaRecordHtml = quotaReadOn
+      ? '<div class="set-subrows">' +
+      switchRow("irQuotaRecord", "IR自动记录额度", "开启后，每次 magpie 额度刷新后自动记录每个供应商账户的额度，并按请求记录判断是否是该模型的消耗额度，填入续航估算的样本数据，估算出更准确的「tokens/1额度」。", quotaRecordOn) +
+        '<div class="set-row set-subrow' + (quotaRecordOn ? "" : " is-off") + '"><div class="lbl"><b>自动记录计算时效</b><span>' + quotaMonths + ' 个月前的额度记录自动删除，且不再参与估算</span></div>' +
+        '<select data-quota-months aria-label="自动记录计算时效"' + (quotaRecordOn ? "" : " disabled") + '>' + [1, 2, 3, 6, 12].map((n) => '<option value="' + n + '"' + (n === quotaMonths ? " selected" : "") + '>' + n + ' 个月</option>').join("") + '</select></div>' +
+        '</div>'
+      : "";
+    const displaySection = '<section class="set-group set-display-group"><div class="set-group-head"><h2>显示</h2></div><div class="set-group-body">' +
+      '<div class="set-row"><div class="lbl"><b>数字单位</b><span>跟随 magpie 设置</span></div><span class="val">' + esc(cn ? "万 / 亿" : "K / M / B") + '</span></div>' +
+      switchRow("magpieAutoRefresh", "magpie用量自动刷新", "刷新插件数据时，先让 magpie 刷新一遍全部供应商额度，结束后再重新读取插件数据", autoRefreshOn) +
+      switchRow("magpieQuotaRead", "magpie额度读取", "开启后才会读取 magpie 记录的供应商账号的模型消耗数据并进行用量估算；关闭后不读取、不统计样本数据，「tokens/1额度」只看近似值。", quotaReadOn) +
+      quotaRecordHtml +
+      '<div class="set-row"><div class="lbl"><b>插件版本</b><span>检查时间 ' + esc(fmtTime(state.checked) || "尚未获取") + '</span></div><span class="val">' + esc(d ? d.v : "尚未获取") + '</span></div>' +
+      '<div class="set-row"><div class="lbl"><b>日志</b><span>记录所有插件动作与时间；上限 10000 条，满了先删最旧的 5000 条</span></div><button class="btn" type="button" data-open-log-dir>打开日志文件夹</button></div>' +
+      '</div></section>';
     let progress="等待下载";
     if(job.phase==="downloading")progress="已接收 "+Math.round((job.receivedBytes||0)/1024)+" KB"+(job.totalBytes?" / "+Math.round(job.totalBytes/1024)+" KB":"");
     else if(job.phase==="parsing")progress="正在解析";
@@ -4576,17 +4844,14 @@
     // 只呈现旧配置有效值；渲染绝不自动写入设置。
     const messageOn=st.messageGuard===true;
     const messageKeywords=Array.isArray(st.messageKeywords)?st.messageKeywords:[];
-    const rowHtml=(r)=>{
-      const ctl=r.toggle?'<button class="switch'+(r.v?" on":"")+'" type="button" data-set="'+r.k+'" aria-label="'+esc(r.b)+'"></button>':'<span class="val"'+(r.title?' title="'+esc(r.title)+'"':"")+'>'+esc(r.v)+"</span>";
-      return '<div class="set-row"><div class="lbl"><b>'+esc(r.b)+"</b><span>"+esc(r.s)+"</span></div>"+ctl+"</div>";
-    };
     $("#settings").innerHTML=
       '<div class="settings-col settings-col-left">' +
-groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+esc(g.t)+"</h2></div><div class=\"set-group-body\">"+g.rows.map(rowHtml).join("")+"</div></section>").join("")+
+      displaySection +
       '<section class="set-group"><div class="set-group-head"><h2>模型库数据</h2><span class="set-head-actions">'+cancelBtn+'<button class="btn" type="button" data-library-refresh'+(busy?" disabled":"")+'>'+(busy?"更新中…":"手动刷新")+"</button></span></div>"+
-      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>模型数量</span><b>'+esc(lib.count!=null?lib.count+' 个 · '+libraryCountChange(lib):'尚未获取')+'</b><span>数据截止</span><b>'+esc(lib.dataDate||'暂无数据日期')+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+
-      '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 deepsuck.icu 模型库；刷新完成后会提示模型数量。</p>'+
+      '<div class="set-group-body"><div class="library-stats"><span>上次获取</span><b>'+esc(fmtTime(lib.fetchedAt||job.fetchedAt)||"尚未获取")+'</b><span>模型数量</span><b>'+esc(lib.count!=null?lib.count+' 个 · '+libraryCountChange(lib):'尚未获取')+'</b><span>数据截止</span><b>'+esc(lib.dataDate||'暂无数据日期')+'</b><span>状态</span><b>'+esc(progress)+'</b></div>'+bar+libraryResultHtml(job,lib)+
+      '<p class="setting-note">首次加载自动下载，之后每 7 天更新。价格与评分来自 <a class="link" href="https://deepsuck.icu/llm-ranking/" target="_blank" rel="noopener noreferrer">deepsuck.icu</a> 模型库；刷新完成后会提示模型数量。</p>'+
       '<p class="setting-note"><b>能力评分</b>：可用量页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当参照；之后每次刷新模型库，按 新参照分 ÷ 旧参照分 × 原值（四舍五入、夹在 0–100）同步，并重新挑参照。例：A=60，参照 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
+      '<section class="set-group bridge-group"><div class="set-group-head"><h2>IR连接（DIC）</h2></div><div class="set-group-body" id="bridgeStatus">'+bridgeStatusMarkup()+'</div></section>'+
 '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
       '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按可用量从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
@@ -4601,7 +4866,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       routeScopeHtml() +
       classificationSettingsHtml() +
       '</div><div class="settings-col settings-col-right">' +
-      '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-group-body" id="bridgeInfo">'+bridgeStatusMarkup()+'</div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
+      '<section class="set-group upstream-group"><div class="set-group-head"><h2>上游异常处理</h2></div><div class="set-subsection"><div class="set-subhead"><h3>上游回复（content）异常时跳过</h3><button class="switch'+(guardOn?" on":"")+'" type="button" role="switch" aria-checked="'+(guardOn?"true":"false")+'" data-set="upstreamGuard" aria-label="上游回复（content）异常时跳过"></button></div>'+
       '<div class="set-group-body'+(guardOn?"":" is-off")+'"><div class="set-row"><div class="lbl"><b>检测上限</b><span>仅扫描回复开头，超出后停止检测</span></div><input type="number" data-set="upstreamLimit" value="'+esc(st.upstreamLimit||100)+'" min="1" max="10000"'+(guardOn?"":" disabled")+'><span class="unit-label">token</span></div>'+
       '<div class="keyword-add"><label for="newKeyword">关键词</label><input id="newKeyword" type="text" placeholder="例如：API 不可调用"'+(guardOn?"":" disabled")+'><button class="btn" type="button" data-keyword-add'+(guardOn?"":" disabled")+'>添加</button></div>'+
       '<div class="keywords">'+keywords.map((k,i)=>'<span class="keyword">'+esc(k)+'<button type="button" data-keyword-del="'+i+'" aria-label="删除关键词"'+(guardOn?"":" disabled")+'>×</button></span>').join("")+'</div>'+
@@ -4655,7 +4920,13 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       renderSettings();
       const saved=await flushSave(false);
       if(!saved){pendingJobs.delete("bridge");state.jobs={...state.jobs,bridge:{phase:"error",connected:false,error:"连通性测试请求未保存，请重试",token}};renderSettings();return;}
-      clearTimeout(jobPollTimer);pollJobs();return;
+      // 只为自己这次测试做最多 10 秒的有界轮询；不启动通用任务轮询，避免常驻定时器。
+      void pollBridgeStatus(token);return;
+    }
+    if(e.target.closest("[data-open-log-dir]")){
+      // 只写 token，真实路径不进页面；宿主认到新 token 就打开文件夹（同一 token 只开一次）。
+      state.options={...state.options,irOpenLogDir:Date.now()};
+      await flushSave(false);toast("已请求打开日志文件夹");return;
     }
     if(e.target.closest("[data-library-cancel]")){
       const job={...(state.jobs?.library||{})},previousOptions=state.options,cancelAt=Date.now();
@@ -4741,7 +5012,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
     const k=b.dataset.set;
     // 每个开关只写自己那一个键：上游正文检测（upstreamGuard）与错误处理
     // （messageGuard）互不牵连，想只开一个就只开一个。
-    const previous = (k === "imageDedupe"||k === "retryRoute") ? state.settings[k] !== false : state.settings[k] === true;
+    const previous = (k === "imageDedupe"||k === "retryRoute"||k === "magpieQuotaRead") ? state.settings[k] !== false : state.settings[k] === true;
     state.settings={...state.settings,[k]:!previous};
     b.classList.toggle("on", state.settings[k]===true);
     // 压缩开关也是草稿：只改本地，点「保存」才写宿主；避免勾一下就跑一次刷新。
@@ -4751,14 +5022,19 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
       return;
     }
     touchConfig();
-    if(k==="hideEmpty")renderEndurance();
-    if(k==="upstreamGuard"||k==="messageGuard"||k==="imageDedupe"||k==="imageNormalize"||k==="retryRoute")renderSettings(k);
-    const SWITCH_NAMES={hideEmpty:"隐藏空模型",balanceProbe:"余额补查",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送",imageNormalize:"JPEG 标准化",retryRoute:"重发时自动换模型"};
+    if(k==="upstreamGuard"||k==="messageGuard"||k==="imageDedupe"||k==="imageNormalize"||k==="retryRoute"||k==="magpieQuotaRead"||k==="irQuotaRecord")renderSettings(k);
+    const SWITCH_NAMES={magpieQuotaRead:"magpie额度读取",magpieAutoRefresh:"magpie用量自动刷新",irQuotaRecord:"IR自动记录额度",upstreamGuard:"上游回复异常跳过",messageGuard:"上游错误处理",compressOn:"上下文压缩模型",imageDedupe:"图片重复发送",imageNormalize:"JPEG 标准化",retryRoute:"重发时自动换模型"};
     const on=state.settings[k]===true;
     toast((SWITCH_NAMES[k]||"设置")+(on?"已开启":"已关闭"));
   });
   $("#settings").addEventListener("change",(e)=>{
     if (e.target.closest("[data-classification]")) { classificationInput(e); return; }
+    const quotaMonthsSel=e.target.closest("[data-quota-months]");
+    if(quotaMonthsSel){
+      const months=Number(quotaMonthsSel.value);
+      if([1,2,3,6,12].includes(months)){state.settings={...state.settings,irQuotaRecordMonths:months};touchConfig();toast("自动记录计算时效已改为 "+months+" 个月");}
+      return;
+    }
     const effort=e.target.closest("[data-compress-effort]");
     if(effort){state.compressEffort=normalizeCompressEffort(effort.value);effort.value=state.compressEffort;updateCompressSummary();return;}
     const pick=e.target.closest("[data-compress]");
@@ -4894,6 +5170,7 @@ groups.map((g)=>'<section class="set-group"><div class="set-group-head"><h2>'+es
         state.irConfigChangedAt = Math.max(Number(opts.irConfigChangedAt) || 0, state.irConfigChangedAt);
       }
     } catch (err) { note(err); }
+    if (!window.__IR_FP_CATALOG_ASKED__) { window.__IR_FP_CATALOG_ASKED__ = true; state.options = { ...state.options, irFpCatalogAt: Date.now() }; void flushSave(false); }
     // 先显示上次缓存（index.html 里已经加载过 data.js），再试一次带缓存最新的数据。
     state.loaded = false;
     applyData();

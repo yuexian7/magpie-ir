@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.19.1";
+const VERSION = "0.20.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -156,18 +156,27 @@ async function writeLibraryProgress(job) {
 async function syncLibraryProgressUnlocked(job) {
   if (!job) return;
   const current = await readLibraryProgress();
+  // 轮询同一份终态时不要重写进度脚本：内容一样就不擦磁盘、不触发页面重画。
+  if (current && JSON.stringify(current) === JSON.stringify(job)) return;
   // 终态优先：同一 token（或更新 token）的终态必须清掉残留的 downloading；
   // 旧 token 的终态不能盖掉新一轮已经写下的进度。
   if (!current || newerLibraryJob(job, current) === job ||
       isLibraryTerminal(job) && Number(job.token || 0) >= Number(current.token || 0)) await writeLibraryProgress(job);
 }
 async function syncLibraryProgress(job) {
-  return withLibraryGuard(LIBRARY_JOB,async()=>{
-    const authoritative=await readJSONFile(LIBRARY_JOB);
-    if(authoritative&&Number(authoritative.token)>Number(job?.token))return;
-    if(authoritative?.phase==="cancelled"&&authoritative.token===job?.token&&job.phase!=="cancelled")return;
-    await syncLibraryProgressUnlocked(job);
-  });
+  try {
+    return await withLibraryGuard(LIBRARY_JOB,async()=>{
+      const authoritative=await readJSONFile(LIBRARY_JOB);
+      if(authoritative&&Number(authoritative.token)>Number(job?.token))return false;
+      if(authoritative?.phase==="cancelled"&&authoritative.token===job?.token&&job.phase!=="cancelled")return false;
+      try { await syncLibraryProgressUnlocked(job); return true; }
+      catch (err) { log.warn("library progress write failed", { msg: err?.message }); return false; }
+    });
+  } catch (err) {
+    // 进度脚本只是展示；写不进去不能拖垮权威 job 与 jobs.js 的终态传播。
+    log.warn("library progress sync failed", { msg: err?.message });
+    return false;
+  }
 }
 async function writeLibraryJob(job) {
   return withLibraryGuard(LIBRARY_JOB,async()=>{
@@ -175,7 +184,8 @@ async function writeLibraryJob(job) {
     if(current&&Number(current.token)>Number(job.token))return false;
     if(current&&current.phase==="cancelled"&&current.token===job.token)return false;
     await writeAtomic(LIBRARY_JOB, JSON.stringify(job));
-    await syncLibraryProgressUnlocked(job);return true;
+    await syncLibraryProgressUnlocked(job).catch((err)=>log.warn("library progress write failed",{msg:err?.message}));
+    return true;
   });
 }
 async function writeLibraryJobIfAllowed(job) {
@@ -183,7 +193,8 @@ async function writeLibraryJobIfAllowed(job) {
     const current = await readJSONFile(LIBRARY_JOB);
     if (current && !acceptLibraryJob(current, job)) return false;
     await writeAtomic(LIBRARY_JOB, JSON.stringify(job));
-    await syncLibraryProgressUnlocked(job);return true;
+    await syncLibraryProgressUnlocked(job).catch((err)=>log.warn("library progress write failed",{msg:err?.message}));
+    return true;
   });
 }
 async function writeLibraryCancelMarker(token, at = Date.now()) {
@@ -251,6 +262,10 @@ async function writeEstimates(estimates) {
       factor: Number((value.factor > 0 ? value.factor : 1).toPrecision(4)),
       source: String(value.source || "measured"),
       rate: num(value.rate) || 0,
+      // 缓存必须带上真实样本的 tokens/spend（实测用自身、inferred 用基准模型、
+      // cached 沿用上一份）。少了它们，下次读缓存会因为没有样本而全部失效。
+      tokens: num(value.tokens) || 0,
+      spend: num(value.spend) || 0,
       at: num(value.at) || now,
       unit: value.unit || "", type: value.type || "", scope: value.scope || "general",
       quotaPool: value.quotaPool || "", from: value.from || null,
@@ -408,11 +423,13 @@ import { make, noteUsage, markGuardHit } from "./routing-core.mjs";
 const DATA = ${json};
 export const requestModelHints = ${modelHints};
 export const strategies = make(DATA);
-// 旧键只给仍写着 IR/smart / IR/endurance 的路由组使用。非枚举属性不会
-// 出现在 magpie 的路由方式选择器里，因此不会再出现两个 IR/Smart。
+// 旧键只给仍写着 IR/Smart、IR/endurance、IR/IRCompact 的路由组使用。非枚举
+// 属性不会出现在 magpie 的路由方式选择器里，运行时仍命中同一策略。
 for (var ai = 0; ai < (DATA.aliases || []).length; ai++) {
   var key = DATA.aliases[ai];
-  if (!strategies[key] && strategies.Smart) Object.defineProperty(strategies, key, { value: strategies.Smart, enumerable: false, configurable: true });
+  var al = String(key).toLowerCase();
+  var target = (al === "ircompact" ? strategies.ircompact : strategies.smart);
+  if (!Object.prototype.hasOwnProperty.call(strategies, key) && target) Object.defineProperty(strategies, key, { value: target, enumerable: false, configurable: true });
 }
 export function onUsage(row, options) { try { noteUsage(row); } catch (e) {} }
 
@@ -889,6 +906,17 @@ async function refresh(options, reason, readOpts = {}) {
   const cfg = options?.configDir || null;
   if (!cfg) { log.warn("no config dir"); return null; }
   const t0 = Date.now();
+  // 「magpie 用量自动刷新」：手动刷新时先让 magpie 把所有供应商的额度问一遍，
+  // 等它结束再采集——接下来读到的 quotas.json 就是新余额，额度记录记的也是新
+  // 快照。boot 不触发：宿主起得太频繁，不能每次都去问各家余额。
+  // 失败只记日志，不能因为余额没问成就不刷新数据。
+  if (reason === "manual" && options?.settings?.magpieAutoRefresh === true) {
+    try {
+      const { refreshMagpieQuotas } = await import("./lib/probe.mjs");
+      const res = await refreshMagpieQuotas(cfg, { timeoutMs: 60_000, log: (msg, data) => log.op("magpie.quotas.refresh", { msg, ...data }) });
+      if (!res.ok) log.warn("magpie quota refresh failed", { error: res.error, status: res.status });
+    } catch (err) { log.warn("magpie quota refresh failed", { msg: err?.message }); }
+  }
   // 在任何文件解析之前采样：刷新期间文件又被写时，保存的是旧签名，
   // watcher/boot 下一拍会发现差异并补跑，不会把中途状态误记为已完成。
   const providerSig = await providerSigOf(cfg);
@@ -969,29 +997,79 @@ async function refresh(options, reason, readOpts = {}) {
     // 估算缓存：上次刷新存下来的样本换算率。样本这次没取到时直接沿用，
     // 页面不必等一次重新读取才显示数字。
     const estimateCache = await readJSONFile(ESTIMATES);
-    data = collect({
+    // 两个额度开关都由宿主读设置后交给引擎：「读取 magpie 额度」关掉就完全不碰
+    // usage 归因（perUnit 只剩手动/默认近似）；「IR 自动记录额度」只在读取开启
+    // 时才有意义，记录的是同一次读取到的窗口/余额快照。
+    const magpieQuotaRead = stored.settings?.magpieQuotaRead !== false;
+    const irQuotaRecord = stored.settings?.irQuotaRecord === true;
+    const monthsRaw = Math.floor(Number(stored.settings?.irQuotaRecordMonths));
+    // 额度记录保留 1..24 个月，缺省 3 个月；填错就按默认走，不因此报错。
+    const irMonths = Number.isFinite(monthsRaw) && monthsRaw >= 1 && monthsRaw <= 24 ? monthsRaw : 3;
+    const ctx = {
       providersJson, pluginProviders, quota, quotaHistory, creditsDaily, settings, ix,
       typeOverrides, scopes, quotaPicks, perUnitDefaults, quotaFlips,
+      magpieQuotaRead, irQuotaRecord, irQuotaRecordMonths: irMonths,
       estimateCache: estimateCache && typeof estimateCache.models === "object" ? estimateCache.models : null,
-    });
-    const learning=st.quotaLearning?.version===1?structuredClone(st.quotaLearning):emptyQuotaLearning();
-    let recorded=false;
-    for(const row of data.rows){
-      const entry=findQuota(quota,row.providerId,row.account,""),q=entry?.quota;
-      const at=Date.parse(String(q?.readAt||q?.updatedAt||entry?.at||"").replace(/(\.\d{3})\d+/,"$1"));
-      if(!(at>0)||at>Date.now())continue;
-      const requests=quotaUsageCounters(ix,row.providerId,row.account,at);
-      for(const window of row.quotas||[]){
-        if(window.ratioAmbiguous||window.flipActive||window.isEst||!Number.isFinite(window.left))continue;
-        const raw=q?.windows?.[Number(String(window.id).replace(/^w/,""))];
-        const dirty=raw?.recharged===true||raw?.checkin===true||raw?.granted===true||q?.recharged===true;
-        const epoch=raw?.resetsAt||raw?.runsOutAt||null;
-        recorded=recordQuotaSnapshot(learning,{provider:row.providerId,account:row.account,window:window.name,unit:window.unit||row.unit,pool:window.id,at,balance:window.left,total:Number.isFinite(raw?.limit)&&raw.limit>0?window.total:null,epoch,dirty,requests,usageAt:Date.now()})||recorded;
+    };
+    data = collect(ctx);
+    const { emptyIrQuotaRecord, recordIrQuotaSnapshot, pruneIrQuotaRecord, learnIrQuotaSamples } = await import("./lib/ir-quota-record.mjs");
+    const { pruneQuotaLearning } = await import("./lib/quota-learning.mjs");
+    const learning = magpieQuotaRead && st.quotaLearning?.version === 1 ? structuredClone(st.quotaLearning) : null;
+    // IR 记录关掉后不再记录，但旧快照仍按保留月数裁剪：状态文件不会无限长。
+    const irState = st.irQuotaRecord?.version === 1 ? structuredClone(st.irQuotaRecord) : (irQuotaRecord ? emptyIrQuotaRecord() : null);
+    let recorded = false, irRecorded = false;
+    const rowsLogged = [];
+    if (learning || irState) {
+      for (const row of data.rows) {
+        const entry = findQuota(quota, row.providerId, row.account, ""), q = entry?.quota;
+        const at = Date.parse(String(q?.readAt || q?.updatedAt || entry?.at || "").replace(/(\.\d{3})\d+/, "$1"));
+        if (!(at > 0) || at > Date.now()) continue;
+        const requests = quotaUsageCounters(ix, row.providerId, row.account, at);
+        let windows = 0;
+        for (const window of row.quotas || []) {
+          if (window.ratioAmbiguous || window.flipActive || window.isEst || !Number.isFinite(window.left)) continue;
+          const raw = q?.windows?.[Number(String(window.id).replace(/^w/, ""))];
+          const snapshot = {
+            provider: row.providerId, account: row.account, window: window.name, unit: window.unit || row.unit,
+            pool: window.id, at, balance: window.left,
+            total: Number.isFinite(raw?.limit) && raw.limit > 0 ? window.total : null,
+            epoch: raw?.resetsAt || raw?.runsOutAt || null,
+            dirty: raw?.recharged === true || raw?.checkin === true || raw?.granted === true || q?.recharged === true,
+            requests, usageAt: Date.now(),
+          };
+          // 同一个额度快照重复读到不算新样本：record*Snapshot 自己按 at 去重，
+          // 所以这里只认返回值——没有新快照就不写 state。
+          if (learning && recordQuotaSnapshot(learning, snapshot)) recorded = true;
+          if (irState && irQuotaRecord && recordIrQuotaSnapshot(irState, snapshot)) { irRecorded = true; windows += 1; }
+        }
+        if (windows) rowsLogged.push({ provider: row.providerId, account: row.account, windows });
       }
     }
-    if(recorded)await mutateState(s=>{s.quotaLearning=learning;});
-    const quotaLearningSamples=learnQuotaIntervals(learning);
-    if(quotaLearningSamples.length)data=collect({providersJson,pluginProviders,quota,quotaHistory,creditsDaily,settings,ix,typeOverrides,scopes,quotaPicks,perUnitDefaults,quotaFlips,quotaLearningSamples,estimateCache:estimateCache?.models||null});
+    // 两份记录用同一个保留口径（irQuotaRecordMonths，缺省 3 个月）：都是「最近
+    // 几个月的额度变化」，有效期不一致只会让人看不懂。原地裁剪，删掉的条数记日志。
+    const irPruned = irState ? pruneIrQuotaRecord(irState, irMonths) : 0;
+    const learningPruned = learning ? pruneQuotaLearning(learning, irMonths) : 0;
+    if (recorded || learningPruned || irRecorded || irPruned) {
+      // .ir-state.json 已经很大：只有真的写了新快照/裁掉旧快照时写一次。
+      await mutateState((s) => {
+        if (learning && (recorded || learningPruned)) s.quotaLearning = learning;
+        if (irState && (irRecorded || irPruned)) s.irQuotaRecord = irState;
+      });
+    }
+    if (learningPruned) log.op("quota.prune", { source: "magpie", removed: learningPruned, months: irMonths });
+    if (irPruned) log.op("quota.prune", { source: "ir", removed: irPruned, months: irMonths });
+    // 一轮刷新里同一供应商只记一行，别让频繁的 quota 刷新把日志刷爆。
+    for (const row of rowsLogged) log.op("quota.record", row);
+    const quotaLearningSamples = learning ? learnQuotaIntervals(learning) : [];
+    // IR 样本只用来补换算率，引擎只在 irQuotaRecord 打开时消费这批样本。
+    const irQuotaSamples = irQuotaRecord && irState ? learnIrQuotaSamples(irState) : [];
+    if (quotaLearningSamples.length || irQuotaSamples.length) {
+      data = collect({
+        ...ctx,
+        ...(quotaLearningSamples.length ? { quotaLearningSamples } : {}),
+        ...(irQuotaSamples.length ? { irQuotaSamples } : {}),
+      });
+    }
   } catch (err) {
     log.error("collect failed", { msg: err?.message, stack: String(err?.stack || "").split("\n").slice(0, 4).join(" | ") });
     try {
@@ -1093,15 +1171,21 @@ async function refresh(options, reason, readOpts = {}) {
     for (const [key, value] of Object.entries(avoidInfo)) avoid[key] = value.until;
     // DSH 单次恢复顺序只在桥接服务内保存，不合并进全局策略。
     // magpie 里还写着旧键的路由组：把旧键继续供着，别让它们掉回「按顺序」。
+    // 方案键名统一小写（smart/top/cheap/ircompact）。旧组还写着 Smart/endurance/
+    // IRCompact 时补不可枚举别名：运行时仍命中同一策略，选择器里不会多出一项。
     const served = new Set(schemes.map((x) => x.slug));
+    const servedLower = new Set(schemes.map((x) => String(x.slug).toLowerCase()));
     const aliases = [];
+    const seenAlias = new Set();
+    const addAlias = (key) => { if (key && !served.has(key) && !servedLower.has(key.toLowerCase()) && !seenAlias.has(key)) { seenAlias.add(key); aliases.push(key); } };
+    const KNOWN = new Map([["smart", "smart"], ["top", "top"], ["cheap", "cheap"], ["ircompact", "ircompact"]]);
     for (const g of visibleGroups) {
       const raw = String(g?.routing || "").trim();
       const slug = raw.startsWith(ROUTING_PREFIX + "/") ? raw.slice(ROUTING_PREFIX.length + 1) : raw.startsWith("IR/") ? raw.slice(3) : raw;
-      // endurance 是改名前的键：旧路由组仍写着它，补一个隐藏别名即可。
-      // 旧组里可能写着 IR/smart 或 IR/endurance；两者都补成不可枚举别名：
-      // 运行时查得到，路由方式选择器不会多出一个 IR/Smart。
-      if ((slug === "endurance" || slug === "smart") && !served.has(slug)) aliases.push(slug);
+      // endurance 是改名前的键：旧组里还写着它时，补别名指向现在的 smart。
+      if (slug === "endurance") addAlias("endurance");
+      // Smart/IRCompact 这类旧大小写：底层策略名已是小写，只认小写后缀时补别名。
+      else if (KNOWN.has(slug.toLowerCase())) { if (slug !== slug.toLowerCase()) addAlias(slug); }
     }
     const compactGroupId = String(st.compressGroup || "ir-compress");
     const compactGroup = visibleGroups.find((g) => g && g.id === compactGroupId && Array.isArray(g.members) && g.members.length > 0);
@@ -1156,6 +1240,9 @@ async function refresh(options, reason, readOpts = {}) {
   }
   await writeIfChanged(join(PAGE,"observations.js"),"window.__IR_ACTIVITY__ = "+JSON.stringify({activity})+";\n");
 
+  // 本地模型列表缓存（.ir-fp-catalog.json）：内容很小，直接读一次放进 payload。
+  const { readFpCatalog: readFpCatalogCache } = await fpCatalogLib();
+  const fpCatalog = await readFpCatalogCache(DIR);
   const payload = {
     v: VERSION,
     providerSig,
@@ -1191,6 +1278,8 @@ async function refresh(options, reason, readOpts = {}) {
     groupPlans,
     // 指纹参考库：只报已知的构建时间，页面不会为了看这个去读/下载参考库。
     fpBank: st.fpBank || null,
+    // DIC 上报的模型列表：本地缓存里有什么就报什么，页面启动不必等 DIC 在线。
+    fpCatalog,
     currentGroups: publicGroups,
     groupSettingsSchema: [...GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)), {
       key: "abilitySource", label: "能力来源", type: "segments",
@@ -1270,20 +1359,9 @@ async function refresh(options, reason, readOpts = {}) {
     }
   } catch (err) { log.warn("state write failed", { msg: err?.message }); }
 
-  // 余额兜底：默认关闭。开启后只在 boot/manual 时问一次，
-  // 避免自动探测反过来触发 magpie 的全量额度刷新。
-  const probeEnabled = (stored.settings && stored.settings.balanceProbe === true) || stored.balanceProbe === true;
-  if (probeEnabled && (reason === "manual" || reason === "boot")) {
-    try {
-      const probedAt = st.probedAt || (st.probedAt = {});
-      const due = dueForProbe({ ix, rows: data.rows, probedAt });
-      if (due.length) {
-        if (await probeOnce(cfg, due, Date.now(), probedAt, log.info)) {
-          await mutateState((s) => { s.probedAt = { ...probedAt }; });
-        }
-      }
-    } catch (err) { log.error("probe failed", { msg: err?.message }); }
-  }
+  // 余额兜底探测已删除：页面不再提供这个开关，而 GET /v1/magpie/quotas 会
+  // 触发 magpie 现问各家余额（正是「等待插件宿主」超时的来源）。现在只有用户
+  // 在设置里打开 magpieAutoRefresh 时，手动刷新的开头才问这一次，见函数入口。
 
   // 记下读取前看到的目录/额度指纹：下次 boot 只要它们没变就继续跳过。
   try {
@@ -1420,7 +1498,14 @@ function updateJob(kind, patch, epoch = null) {
       jobsCache={...disk,...jobsCache};
     }
     const previous = jobsCache[kind] || {};
-    jobsCache[kind] = kind==="library" ? {...patch,updatedAt:patch.updatedAt||Date.now()} : { ...previous, ...patch, updatedAt: Date.now() };
+    const next = kind==="library" ? {...patch,updatedAt:patch.updatedAt||Date.now()} : { ...previous, ...patch, updatedAt: Date.now() };
+    // 轮询每 10 秒都会走一次 library 分支；状态没变就绝不重写 jobs，
+    // 否则页面每拍都会看到「新」快照而被整块重画（闪烁）。
+    if(kind==="library"&&JSON.stringify(previous)===JSON.stringify(next)){
+      await writeIfChanged(JOBS_JS, "window.__IR_JOBS__ = " + JSON.stringify(jobsCache).replace(/</g, "\\u003c") + ";\n");
+      return;
+    }
+    jobsCache[kind] = next;
     if (patch.phase && patch.phase !== previous.phase) {
       log.op("job." + kind, { phase: patch.phase, token: patch.token ?? previous.token ?? null,
         providerId: patch.providerId || previous.providerId || "", modelId: patch.modelId || previous.modelId || "" });
@@ -1436,8 +1521,13 @@ async function manageModelLibrary(options, force, run) {
   if(options.disableModelLibrary)return;
   const requested=num(options.irLibraryRefreshAt)||0,cancelRequest=num(options.irLibraryCancelAt)||0;
   const st=await loadState(),now=Date.now();
-  const job=await readJSONFile(LIBRARY_JOB);
+  let job=await readJSONFile(LIBRARY_JOB);
   let newManual=force&&requested>(st.lastLibraryToken||0);
+  // 一次刷新最多两次尝试（原始 + 自动重试一次）。锁/心跳判断给足 60 秒，
+  // 但锁缺失、token 不符或 pid 已死必须立即收尾，不能等满 180 秒。
+  const MAX_ATTEMPTS=2,RETRY_DELAY_MS=30000,DEAD_WAIT_MS=60000,EXHAUSTED_COOLDOWN_MS=30*60_000;
+  const note=(level,msg,data)=>{try{if(typeof log==="undefined"||!log)return;const fn=log[level];if(typeof fn==="function")fn(msg,data);}catch{}};
+  const op=(action,data)=>{try{if(typeof log==="undefined"||!log)return;const fn=log.op;if(typeof fn==="function")fn(action,data);}catch{}};
 
   // 取消是用户的终态：同步权威文件、jobs.js 和页面进度脚本；不碰旧缓存，
   // 不调用 run()，所以不会应用模型库带来的路由组新增，也不改旧时间。
@@ -1469,16 +1559,57 @@ async function manageModelLibrary(options, force, run) {
   }
   if(job&&["downloading","parsing"].includes(job.phase)){
     const workerLock=await readLibraryLock(LIBRARY_LOCK);
-    const workerAlive=workerLock&&Number(workerLock.token)===Number(job.token)&&libraryLockActive(workerLock,now);
-    if(workerAlive||now-(job.updatedAt||0)<180000){await updateJob("library",job);return;}
-    if(job.token)await writeLibraryCancelMarker(job.token,now);
-    const terminal=terminalLibraryJob(job,"error",{error:"下载进程中断或超时；旧缓存保留，请手动重试",downloaded:false});
-    // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
-    if(!await writeLibraryJobIfAllowed(terminal))return;
-    await syncLibraryProgress(terminal);
-    await updateJob("library",terminal);
-    if(job.token)await releaseLibraryLock(LIBRARY_LOCK,job.token);
-    await mutateState(s=>{s.lastLibraryAttemptAt=now;});return;
+    const lockToken=Number(workerLock?.token)||0,lockMatches=!!workerLock&&lockToken===Number(job.token);
+    const lockActive=lockMatches&&libraryLockActive(workerLock,now);
+    const jobAge=Math.max(0,now-(Number(job.updatedAt)||now));
+    // 同一 token 的锁还在跳：下载者活着，进度慢不能误杀（120 秒总预算由 worker 管）。
+    if(lockActive){await updateJob("library",job);return;}
+    const pid=Number(workerLock?.pid)||0;
+    let pidDead=false;
+    if(lockMatches&&pid>0&&typeof process!=="undefined"&&typeof process.kill==="function"){
+      try{process.kill(pid,0);}catch(err){pidDead=err?.code!=="EPERM";}
+    }
+    // 锁匹配但心跳停了，可能是进程还活着只是卡住；给满 60 秒再判错。锁缺失、
+    // 锁属于别的 token、pid 已死都是确定的死亡证据，下一次 tick 立刻收尾。
+    if(lockMatches&&!pidDead&&jobAge<DEAD_WAIT_MS){await updateJob("library",job);return;}
+    // worker 可能已经写好终态，只是权威 job 文件被 Windows 占用没落盘；页面进度
+    // 里有更晚的终态时先回填，避免把成功结果误判成失败。
+    const progress=await readLibraryProgress();
+    const healed=newerLibraryJob(job,progress);
+    if(healed&&healed!==job&&isLibraryTerminal(healed)&&Number(healed.token)>=Number(job.token)){
+      if(await writeLibraryJobIfAllowed(healed).catch(()=>false))job=healed;
+      else job=(await readJSONFile(LIBRARY_JOB))||healed;
+      await syncLibraryProgress(job);
+      await updateJob("library",job);
+      if(lockMatches&&!lockActive)await releaseLibraryLock(LIBRARY_LOCK,lockToken).catch(()=>{});
+      op("library.heal",{token:job.token,phase:job.phase,pid:pid||null});
+      if(job.phase==="downloading"||job.phase==="parsing"||job.phase==="error")return;
+    }else{
+      const ageSec=Math.round(jobAge/1000);
+      const beat=Number(workerLock?.beatAt??workerLock?.updatedAt)||0;
+      const lockNote=!workerLock?"锁文件已不存在"
+        :!lockMatches?"锁属于另一个任务（token="+lockToken+"）"
+        :pidDead?"下载进程 pid="+pid+" 已退出"
+        :"锁心跳已停止 "+Math.max(0,Math.round((now-beat)/1000))+" 秒（pid="+(pid||"未记录")+"）";
+      const terminal=terminalLibraryJob(job,"error",{error:"模型库下载进程已中断："+lockNote+"，已 "+ageSec+" 秒没有进度；旧缓存保留，可手动刷新或等待自动重试",downloaded:false,failure:"worker-dead",maxAttempts:MAX_ATTEMPTS});
+      // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
+      if(!await writeLibraryJobIfAllowed(terminal).catch(()=>false))return;
+      await syncLibraryProgress(terminal);
+      await updateJob("library",terminal);
+      await releaseLibraryLock(LIBRARY_LOCK,job.token).catch(()=>{});
+      await mutateState(s=>{s.lastLibraryAttemptAt=now;});
+      op("library.dead",{token:job.token,pid:pid||null,ageMs:jobAge,lock:lockNote});
+      note("warn","library worker interrupted",{token:job.token,error:terminal.error});
+      // 本 tick 只负责把「确定死了」写成终态；自动重试/手动新 token 留给下一次
+      // tick，避免同一拍里刚判错又拉起 worker，页面看到两次下载状态。
+      return;
+    }
+  }
+  let retryDue=false,retryAttempt=0,failedAt=0;
+  if(job&&job.phase==="error"){
+    failedAt=Number(job.finishedAt||job.updatedAt)||0;
+    retryAttempt=Math.max(1,Number(job.attempt)||1);
+    retryDue=Number(st.libraryRetryOf)!==Number(job.token)&&retryAttempt<MAX_ATTEMPTS&&now-failedAt>=RETRY_DELAY_MS;
   }
   if(job&&["ready","error"].includes(job.phase)){
     const current=job.token===requested || job.automatic&&!newManual;
@@ -1496,13 +1627,24 @@ async function manageModelLibrary(options, force, run) {
       // 旧版这里只写 jobs.js；单独的进度脚本保持 downloading，页面永远更新中。
       await syncLibraryProgress(job);
       if(!job.automatic){await mutateState(s=>{s.lastLibraryToken=job.token;});newManual=false;}
-      if(job.phase==="error"&&now-(job.updatedAt||0)<60000)return;
+      // 失败后 30 秒由自动重试接管；这段时间之外仍允许手动刷新随时重开。
+      if(job.phase==="error"&&!retryDue&&now-failedAt<60000)return;
     }
   }
   const meta=await readModelLibraryMeta(MODEL_LIBRARY);
   const due=!meta||now-meta.fetchedAt>=MODEL_LIBRARY_TTL;
-  if(libraryBusy||!newManual&&(!due||now-(st.lastLibraryAttemptAt||0)<60000))return;
-  const automatic=!newManual,token=automatic?now:requested;
+  const attemptsUsed=job&&job.phase==="error"?Math.max(1,Number(job.attempt)||1):0;
+  // 已经用掉自动重试（或重试任务的 job 写入失败过）时，不能每 60 秒再开一轮；
+  // 手动刷新永远可以重开，自动刷新要等 30 分钟冷却，避免无限重试。
+  const retryAlready=job&&job.phase==="error"&&Number(st.libraryRetryOf)===Number(job.token);
+  const exhausted=job&&job.phase==="error"&&(attemptsUsed>=MAX_ATTEMPTS||retryAlready)&&now-failedAt<EXHAUSTED_COOLDOWN_MS;
+  if(libraryBusy||!newManual&&!retryDue&&(exhausted||!due||now-(st.lastLibraryAttemptAt||0)<60000))return;
+  // 用户刚点了手动刷新时优先用用户 token；不能把这次点击改写成上一轮失败的自动重试。
+  const retryNow=retryDue&&!newManual;
+  // 自动任务（含自动重试）必须保证 token 比旧 job 大；否则单调闸门会让新
+  // worker 直接「superseded」，用户看到的就是永远不动。
+  const automatic=!newManual;
+  const token=automatic?Math.max(now,(Number(job?.token)||0)+1):requested;
   // 跨宿主只允许一个下载者。锁由 worker 续心跳；宿主只负责抢锁和清死锁。
   const held=await readLibraryLock(LIBRARY_LOCK);
   if(held&&libraryLockActive(held,now)){
@@ -1514,11 +1656,13 @@ async function manageModelLibrary(options, force, run) {
     if(job&&isLibraryTerminal(job))await updateJob("library",job);
     return;
   }
-  const initial={phase:"downloading",token,automatic,receivedBytes:0,totalBytes:null,error:"",updatedAt:now};
+  const initial={phase:"downloading",token,automatic,receivedBytes:0,totalBytes:null,error:"",updatedAt:now,attempt:retryNow?(Math.max(1,Number(job?.attempt)||1)+1):1,maxAttempts:MAX_ATTEMPTS};
+  if(retryNow)initial.retryOf=Number(job?.token)||0;
   let spawned=false;
   libraryBusy=true;
   try {
-    await writeLibraryJob(initial);
+    // 权威文件里已经有更新 token 时不要拉起一个必然 superseded 的 worker。
+    if(await writeLibraryJob(initial)===false){await releaseLibraryLock(LIBRARY_LOCK,token).catch(()=>{});return;}
     await syncLibraryProgress(initial);
     await updateJob("library",initial);
     const {spawn}=await import("node:child_process");
@@ -1526,27 +1670,58 @@ async function manageModelLibrary(options, force, run) {
     const stderrFile=join(DIR,".ir-library-worker-"+token+".log"),stderrHandle=await open(stderrFile,"a");
     let child;
     try{child=spawn(runner,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:["ignore","ignore",stderrHandle.fd]});}finally{await stderrHandle.close();}
-    log.info("library.spawn",{token,pid:child.pid||null,runner});
+    log.info("library.spawn",{token,pid:child.pid||null,runner,attempt:initial.attempt,retryOf:initial.retryOf||null});
+    // op 级：用户反馈「刷新没反应」时，日志能证明到底有没有拉起 worker。
+    op(retryNow?"library.retry":"library.spawn",{token,pid:child.pid||null,runner,attempt:initial.attempt,retryOf:initial.retryOf||null,automatic});
     child.once("exit",(code,signal)=>{
       void (async()=>{
-        const current=await readJSONFile(LIBRARY_JOB);
-        if(Number(current?.token)!==token||isLibraryTerminal(current))return;
-        // 保留真实退出原因，避免等待三分钟后仅报泛化超时。日志不回传任意文本/凭据。
-        const terminal=terminalLibraryJob(current,"error",{error:"模型库下载进程退出（code="+String(code)+", signal="+String(signal||"none")+"）；旧缓存保留",exitCode:code,exitSignal:signal||null,stderrFile:basename(stderrFile),downloaded:false});
-        if(!await writeLibraryJobIfAllowed(terminal))return;
-        await syncLibraryProgress(terminal);await updateJob("library",terminal);await releaseLibraryLock(LIBRARY_LOCK,token);
-      })().catch(()=>{});
+        try{
+          if(typeof clearFileCache==="function")clearFileCache();
+          const current=await readJSONFile(LIBRARY_JOB);
+          if(!current||Number(current.token)!==token)return;
+          if(isLibraryTerminal(current)){
+            // worker 自己已经写好终态：立即同步展示文件，不等下一拍轮询。
+            await syncLibraryProgress(current);await updateJob("library",current);await releaseLibraryLock(LIBRARY_LOCK,token);
+            op("library.exit",{token,pid:child.pid||null,code,signal:signal||null,phase:current.phase});
+            return;
+          }
+          // worker 可能只把成功兜底写进了 library-progress.js（权威 job 被占用）。
+          // 迟到的 exit 不能把它改写成 error；能回填就回填，不能就留给下一拍重试。
+          let healed=null;
+          try{const progress=await readLibraryProgress();healed=newerLibraryJob(current,progress);}catch{}
+          if(healed&&healed!==current&&isLibraryTerminal(healed)&&Number(healed.token)>=Number(current.token)){
+            if(await writeLibraryJobIfAllowed(healed).catch(()=>false)){
+              await syncLibraryProgress(healed);await updateJob("library",healed);await releaseLibraryLock(LIBRARY_LOCK,token);
+              op("library.heal",{token:healed.token,phase:healed.phase,pid:child.pid||null});
+            }
+            op("library.exit",{token,pid:child.pid||null,code,signal:signal||null,phase:healed.phase,healed:true});
+            return;
+          }
+          // 用户取消可能先写标记、worker 还没来得及写 cancelled 就被结束。
+          let cancelToken=0;
+          try{if(typeof LIBRARY_CANCEL!=="undefined"){const marker=await readJSONFile(LIBRARY_CANCEL);cancelToken=Number(marker?.token)||0;}}catch{}
+          const cancelled=cancelToken>=token;
+          // 保留真实退出原因，下一次 boot 不用再猜。日志不回传任意文本/凭据。
+          const terminal=terminalLibraryJob(current,cancelled?"cancelled":"error",{error:cancelled?"已取消，继续使用原有数据":"模型库下载进程已退出（code="+String(code)+", signal="+String(signal||"none")+"）；旧缓存保留，可手动刷新或等待自动重试",exitCode:code,exitSignal:signal||null,stderrFile:basename(stderrFile),downloaded:false,failure:cancelled?"cancelled":"worker-exit",maxAttempts:MAX_ATTEMPTS});
+          if(!await writeLibraryJobIfAllowed(terminal).catch(()=>false))return;
+          await syncLibraryProgress(terminal);await updateJob("library",terminal);await releaseLibraryLock(LIBRARY_LOCK,token);
+          op("library.exit",{token,pid:child.pid||null,code,signal:signal||null,phase:terminal.phase});
+          if(!cancelled)note("warn","library worker exited",{token,code,signal:signal||null});
+        }catch(err){note("warn","library exit handling failed",{token,msg:err?.message});}
+      })();
     });
     child.once("error",err=>{
-      const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+err.message});
+      const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+(err?.message||String(err)),downloaded:false,failure:"spawn-error",spawnCode:err?.code||""});
+      op("library.spawn-error",{token,msg:err?.message||String(err)});
       void writeLibraryJobIfAllowed(terminal).then((wrote)=>{if(!wrote)return;return syncLibraryProgress(terminal).then(()=>updateJob("library",terminal)).then(()=>releaseLibraryLock(LIBRARY_LOCK,token));}).catch(()=>{});
     });child.unref();
     spawned=true;
-    await mutateState(s=>{s.lastLibraryAttemptAt=now;if(!automatic)s.lastLibraryToken=token;});
+    await mutateState(s=>{s.lastLibraryAttemptAt=now;if(!automatic)s.lastLibraryToken=token;if(retryNow)s.libraryRetryOf=Number(job?.token)||0;});
   } catch(err) {
     // worker 已经起来了就让它自己写终态；这时释放锁/写 error 会制造第二个下载者。
     if(spawned){log.warn("library state update failed",{msg:err?.message});return;}
-    const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+(err?.message||String(err))});
+    const terminal=terminalLibraryJob(initial,"error",{error:"无法启动模型库下载："+(err?.message||String(err)),downloaded:false,failure:"spawn-error",spawnCode:err?.code||""});
+    op("library.spawn-error",{token,msg:err?.message||String(err)});
     if(await writeLibraryJobIfAllowed(terminal).catch(()=>false)){
       await syncLibraryProgress(terminal).catch(()=>{});
       await updateJob("library",terminal).catch(()=>{});
@@ -1819,6 +1994,9 @@ async function manageGroupEdit(options, run) {
     const publishGroup=id=>{const group=before.groups.find(g=>g.id===id);return group?{...group,abilitySource:publishedAbilitySource}:null;};
     const createdGroup=req.create===true?publishGroup(requestedIds[0]):null;
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, createdModelFilters:createdGroup?{noChat:false,imageOnly:false,filter:true,months:6}:null, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:publishGroup(renameTo)}:null });
+  // 任务状态已经记了 job.groupsEdit；这里补一条明确的操作日志便于回看。ids/token 都在本次提交里。
+  // 个别离线测试只注入最小宿主上下文（没有 logger）；补日志失败不能把已完成的编辑翻成 error。
+  try { log.op("route-groups.edit", { token, ids: [...ids], created: req.create === true, deleted: req.delete === true }); } catch {}
     try {await run("manual", { forceSave: true });}
     catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {
@@ -1919,60 +2097,314 @@ function jobHeartbeat(kind, token, epoch = null) {
 // 指纹长采样不在共享 Bun 宿主里发送：原静态页确认后提交一次性意图，
 // 独立 Node 工作进程经本机网关发题；静态进度读取与取消不依赖网页联网。
 // 本机 DSH 桥接：服务是独立常驻进程（宿主是短命的），这里只负责发现/拉起、
-// 推送设置和跑一次真正的往返测试。状态写进 jobs.bridge 供设置页显示指示灯。
+// 推送设置，然后「按需」问一次连通性和模型列表。
+//
+// 为什么不再每 5 秒轮询：DIC 的 health 每问一次都会改写 jobs.bridge /
+// jobs.fpCatalog，页面跟着重画，模型列表就时不时空白一下。现在：
+//   · 本地状态说已连通 → 一个请求都不发（连上就永久停）；
+//   · 只有设置页点了「测试连通性」（新的 irBridgeTestAt）才跑一次真实往返；
+//   · 模型列表只在页面给了新的 irFpCatalogAt 时问一次，拿到非空列表就落盘并停；
+//   · 没连通 / 列表没拿到 → 每 1 秒重试一次（unref 定时器，不阻塞宿主）；
+//   · 任何真实请求失败（fpStart/fpStatus/fpCatalog/bridgeStatus）＝掉线：
+//     状态改回未连通并重新开始 1 秒重试，页面自然显示未连接。
+const BRIDGE_RETRY_MS = 1000;
 let bridgeLaunch = null;
-let bridgeTestedAt = 0;
+let bridgeModulePromise = null;
+let bridgeBooted = false;        // 本实例是否已经拉起过服务并读过状态
+let bridgeMissing = false;       // 缺桥接组件：重试没意义，等用户重装插件
+let bridgeConnected = false;     // 缓存的连通状态（成功后不再发请求）
+let bridgePeer = "";
+let bridgeError = "";
 let bridgeCheckedAt = 0;
-let bridgeDigest = "";
-async function manageBridge(options, epoch = null) {
+let bridgeService = { serviceStarted: false, running: false };
+let bridgeTestedAt = 0;          // 已处理到的 irBridgeTestAt
+let bridgeCatalogToken = 0;      // 已成功拿到列表的 irFpCatalogAt
+let bridgeRetryTimer = null;
+let bridgeLastAttemptAt = 0;     // 上一次真正发请求的时间（1 秒节流用）
+let logDirToken = 0;             // 已处理到的 irOpenLogDir
+let fpCatalogModule = null;
+
+// 桥接模块与本地模型列表缓存都只在真正用到时加载，宿主启动路径不为它们多做解析。
+function bridgeModule() {
+  if (!bridgeModulePromise) bridgeModulePromise = import("./lib/bridge-host.mjs");
+  return bridgeModulePromise;
+}
+function fpCatalogLib() {
+  if (!fpCatalogModule) fpCatalogModule = import("./lib/fp-catalog.mjs");
+  return fpCatalogModule;
+}
+
+// 页面按 jobs.bridge 渲染：只在 phase/connected/peer/error 真的变了时写，
+// 不因为每次多了一个时间戳就把页面重画一遍。
+function bridgeJobChanged(prev, next) {
+  return (prev.phase || "") !== (next.phase || "") || (prev.connected === true) !== (next.connected === true)
+    || String(prev.peer || "") !== String(next.peer || "") || String(prev.error || "") !== String(next.error || "")
+    || Number(prev.token || 0) !== Number(next.token || 0)
+    || JSON.stringify(prev.linkTest || null) !== JSON.stringify(next.linkTest || null);
+}
+async function publishBridge(patch, epoch = null) {
+  if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return false;
+  if (!jobsCache) jobsCache = readJSON(JOBS) || {};
+  const prev = jobsCache.bridge || {};
+  const next = { ...prev, ...patch };
+  if (!bridgeJobChanged(prev, next)) return false;
+  await updateJob("bridge", { ...patch, at: Number(patch.checkedAt) || Date.now() }, epoch);
+  return true;
+}
+
+// 连通状态存进插件自己的状态文件：宿主是短命的，下次起来看到「已连通」
+// 就不该再问一遍。只记页面需要的几个事实，不复制 DIC 的任何数据。
+async function rememberBridge(patch) {
+  await mutateState((s) => {
+    const prev = s.bridge && typeof s.bridge === "object" ? s.bridge : {};
+    s.bridge = { ...prev, ...patch, at: Date.now() };
+  });
+}
+
+function clearBridgeRetry() {
+  if (bridgeRetryTimer) { clearTimeout(bridgeRetryTimer); bridgeRetryTimer = null; }
+}
+// 没连通 / 模型列表还没拿到时的 1 秒重试。只用一个 unref 定时器，不占住宿主。
+function scheduleBridgeRetry(options, epoch = null, run = null) {
+  if (bridgeRetryTimer || pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
+  bridgeRetryTimer = setTimeout(() => {
+    bridgeRetryTimer = null;
+    Promise.resolve(manageBridge(options, epoch, run)).catch(() => {}).finally(() => {
+      // 这一拍可能被 1 秒节流挡下、或和别的调用撞车：只要还需要，就把下一拍排上。
+      if (bridgeNeedsWork(options)) scheduleBridgeRetry(options, epoch, run);
+    });
+  }, BRIDGE_RETRY_MS);
+  if (bridgeRetryTimer.unref) bridgeRetryTimer.unref();
+}
+// 还需要继续问吗？连上且两个 token 都处理完 → 永久停。
+function bridgeNeedsWork(options) {
+  if (pluginDisposed || bridgeMissing) return false;
+  if (!bridgeBooted) return true;
+  if ((num(options?.irBridgeTestAt) || 0) > bridgeTestedAt) return true;
+  if ((num(options?.irFpCatalogAt) || 0) > bridgeCatalogToken) return true;
+  return !bridgeConnected;
+}
+
+async function markBridgeOnline(info = {}, epoch = null) {
+  const now = Date.now();
+  bridgeConnected = true; bridgeError = ""; bridgePeer = String(info.peer || bridgePeer || "");
+  bridgeCheckedAt = num(info.checkedAt) || now;
+  await rememberBridge({ connected: true, peer: bridgePeer, checkedAt: bridgeCheckedAt, lastError: "" });
+  const changed = await publishBridge({ phase: "connected", connected: true, peer: bridgePeer, error: "",
+    checkedAt: bridgeCheckedAt, verifiedAt: num(info.verifiedAt) || 0, ...bridgeService,
+    ...(info.linkTest ? { linkTest: info.linkTest } : {}),
+    ...(num(info.token) ? { token: num(info.token) } : {}) }, epoch);
+  if (changed) log.op("bridge.connected", { peer: bridgePeer, checkedAt: bridgeCheckedAt });
+  clearBridgeRetry();   // 连上就停：之后不再发健康检查
+  return changed;
+}
+async function markBridgeOffline(info = {}, epoch = null) {
+  const now = Date.now();
+  bridgeConnected = false;
+  bridgeError = String(info.error || bridgeError || "未连接").slice(0, 200);
+  bridgeCheckedAt = num(info.checkedAt) || now;
+  await rememberBridge({ connected: false, peer: bridgePeer, checkedAt: bridgeCheckedAt, lastError: bridgeError });
+  const changed = await publishBridge({ phase: info.phase || "disconnected", connected: false, peer: bridgePeer,
+    error: bridgeError, checkedAt: bridgeCheckedAt, ...bridgeService,
+    ...(num(info.token) ? { token: num(info.token) } : {}) }, epoch);
+  if (changed) log.op("bridge.disconnected", { error: bridgeError });
+  return changed;
+}
+
+// 本地缓存里的模型列表：宿主一起来就放进 jobs.fpCatalog，页面不必等 DIC 在线；
+// 内容没变就不写（页面按 at 判断要不要重画）。
+async function publishCachedCatalog(epoch = null) {
+  const lib = await fpCatalogLib();
+  const cached = await lib.readFpCatalog(DIR);
+  if (!cached.providers.length) return false;
+  if (!jobsCache) jobsCache = readJSON(JOBS) || {};
+  const prev = jobsCache.fpCatalog || {};
+  if (Number(prev.at || 0) === Number(cached.at || 0)) return false;
+  await updateJob("fpCatalog", { at: cached.at, providers: cached.providers }, epoch);
+  return true;
+}
+
+// data.js 里的 fpCatalog 也要跟上（页面首屏直接读它）。run("config") 在刷新正忙
+// 时会被直接跳过、config 又没有 manual 那种补跑，所以这里等它空下来再试几次。
+async function refreshDataAfterCatalog(run) {
+  for (let i = 0; i < 20 && !pluginDisposed; i++) {
+    if (await run("config", { forceSave: true })) return;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+// 问一次模型列表。只有拿到非空 providers 才算成功：落盘、发布 jobs，并让
+// data.js 也重算一份（页面首屏读的 payload.fpCatalog 来自本地缓存）。
+// 空列表/失败返回 false，交给 1 秒重试。
+async function fetchBridgeCatalog(mod, token, epoch = null, run = null) {
+  const catalog = await mod.fpCatalog({ pluginDir: DIR });
+  if (catalog?.ok !== true) {
+    // 连接类失败＝掉线，状态改回未连通（重试仍在 finally 里排）。
+    if (mod.bridgeConnectionFailed?.(catalog)) await markBridgeOffline({ error: String(catalog.error || "桥接请求失败") }, epoch);
+    return false;
+  }
+  const providers = Array.isArray(catalog.providers) ? catalog.providers : [];
+  if (!providers.length) return false;   // DIC 还没上报过列表
+  const lib = await fpCatalogLib();
+  const saved = await lib.writeFpCatalog(DIR, { at: catalog.at, providers });
+  if (!saved) return false;
+  bridgeCatalogToken = Math.max(bridgeCatalogToken, token);
+  await mutateState((s) => { s.lastFpCatalogToken = Math.max(num(s.lastFpCatalogToken) || 0, token); });
+  await updateJob("fpCatalog", { at: saved.at, providers: saved.providers }, epoch);
+  log.op("bridge.catalog", { token, at: saved.at, providers: saved.providers.length,
+    models: saved.providers.reduce((n, p) => n + p.models.length, 0) });
+  // data.js 里的 fpCatalog 是页面首屏用的：趁这次落盘重算一份。
+  if (run) void refreshDataAfterCatalog(run);
+  return true;
+}
+
+// 未连通时探一次状态。连上就记下来并停；没连上由重试定时器继续。
+async function probeBridge(mod, epoch = null) {
+  const status = await mod.bridgeStatus({ pluginDir: DIR });
+  if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return false;
+  if (status?.connected === true) {
+    await markBridgeOnline({ peer: status.peer, checkedAt: status.checkedAt, verifiedAt: status.verifiedAt, linkTest: status.linkTest }, epoch);
+    return true;
+  }
+  await markBridgeOffline({ error: status?.error || "未连接", checkedAt: status?.checkedAt, phase: "disconnected" }, epoch);
+  return false;
+}
+
+async function manageBridge(options, epoch = null, run = null, flags = null) {
+  if (pluginDisposed) return;
+  if (epoch != null && epoch !== activeHostEpoch) return;   // 旧宿主留下的定时器不再干活
   const testToken = num(options?.irBridgeTestAt) || 0;
-  if (bridgeLaunch) return;
-  // 每 10 秒的待办轮询不该反复拉起进程或重写状态文件；有新的测试 token 时立刻跑。
-  const digest = JSON.stringify(options?.settings || {});
-  if (testToken <= bridgeTestedAt && bridgeDigest === digest && Date.now() - bridgeCheckedAt < 5_000) return;
-  bridgeDigest = digest; bridgeCheckedAt = Date.now();
+  const catalogToken = num(options?.irFpCatalogAt) || 0;
+  const pending = testToken > bridgeTestedAt || catalogToken > bridgeCatalogToken;
+  // 轻量 watcher 每秒会走到这里：只负责发现新 token，没有就立刻返回，不发任何请求。
+  if (flags?.tokensOnly && !pending) return;
+  if (bridgeMissing) return;
+  if (bridgeBooted && bridgeConnected && !pending) return;   // 连上且没有新动作：不读文件也不发请求
+  if (bridgeLaunch) return bridgeLaunch;
+  // 未连通/列表没拿到时，boot、待办轮询和 1 秒定时器都会调到这里：距上次尝试
+  // 不足 1 秒就等下一拍，免得调用方一多就把「1 秒重试」变成密集轰炸。
+  if (bridgeBooted && Date.now() - bridgeLastAttemptAt < BRIDGE_RETRY_MS) return;
+  bridgeLastAttemptAt = Date.now();
   const task = (async () => {
     try {
-      const mod = await import("./lib/bridge-host.mjs");
-      const started = await mod.ensureBridge({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
-      if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
-      if (started.reason === "missing_runner") {
-        await updateJob("bridge", { phase:"error", connected:false, checkedAt:Date.now(), error:"缺少本机桥接组件，请完整安装 IR 插件。" }, epoch);
-        return;
-      }
-      const settings = options?.settings || {};
-      const keywords = Array.isArray(settings.upstreamKeywords) ? settings.upstreamKeywords : [];
-      await mod.publishBridgeState({ pluginDir: DIR, configDir: options?.configDir || "", settings, keywords });
-      const state = await loadState();
-      bridgeTestedAt = Math.max(bridgeTestedAt, num(state.lastBridgeTestAt) || 0);
-      if (testToken && testToken > bridgeTestedAt) {
-        bridgeTestedAt = testToken;
-        await mutateState(s => { s.lastBridgeTestAt = testToken; });
-        await updateJob("bridge", { phase: "testing", token: testToken, connected: false, error: "" }, epoch);
-        const result = await mod.testBridge({ pluginDir: DIR, token: testToken });
-        await updateJob("bridge", { phase: result.connected ? "connected" : "error", token: testToken,
-          connected: result.connected === true, peer: result.peer || "", linkTest: result.linkTest || null, checkedAt: result.checkedAt || Date.now(),
-          error: result.connected ? "" : String(result.error || "未连接") }, epoch);
-        return;
-      }
-      const status = await mod.bridgeStatus({ pluginDir: DIR });
-      await updateJob("bridge", { phase: status.phase, connected: status.connected === true, peer: status.peer || "",
-        checkedAt: status.checkedAt || Date.now(), verifiedAt: status.verifiedAt || 0, linkTest: status.linkTest || null, error: status.error || "",
-        serviceStarted: started.started === true, running: started.running === true }, epoch);
-      try {
-        if (typeof mod.fpCatalog === "function") {
-          const catalog = await mod.fpCatalog({ pluginDir: DIR });
-          if (catalog?.ok && Number(jobsCache?.fpCatalog?.at || 0) !== Number(catalog.at || 0)) {
-            await updateJob("fpCatalog", { at: catalog.at || 0, providers: catalog.providers || [] }, epoch);
-          }
+      const mod = await bridgeModule();
+      if (!bridgeBooted) {
+        // 启动：缓存里的模型列表先发布；再拉起桥接服务并推设置。一个实例只做一次。
+        await publishCachedCatalog(epoch);
+        const started = await mod.ensureBridge({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
+        if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
+        if (started.reason === "missing_runner") {
+          bridgeMissing = true;
+          await publishBridge({ phase: "error", connected: false, error: "缺少本机桥接组件，请完整安装 IR 插件。" }, epoch);
+          log.op("bridge.missing-runner", {});
+          return;
         }
-      } catch {}
+        bridgeBooted = true;
+        bridgeService = { serviceStarted: started.started === true, running: started.running === true };
+        const settings = options?.settings || {};
+        const keywords = Array.isArray(settings.upstreamKeywords) ? settings.upstreamKeywords : [];
+        await mod.publishBridgeState({ pluginDir: DIR, configDir: options?.configDir || "", settings, keywords });
+        const st = await loadState();
+        bridgeTestedAt = Math.max(bridgeTestedAt, num(st.lastBridgeTestAt) || 0);
+        bridgeCatalogToken = Math.max(bridgeCatalogToken, num(st.lastFpCatalogToken) || 0);
+        logDirToken = Math.max(logDirToken, num(st.lastLogDirToken) || 0);
+        const cached = st.bridge && typeof st.bridge === "object" ? st.bridge : null;
+        // 上次宿主已经确认过「已连通」：直接认为已连通，不再发任何健康检查。
+        if (cached?.connected === true) await markBridgeOnline({ peer: cached.peer, checkedAt: num(cached.checkedAt) || num(cached.at) || Date.now() }, epoch);
+      }
+      // 1) 设置页点了「测试连通性」：才跑一次真实往返。
+      if (testToken > bridgeTestedAt) {
+        bridgeTestedAt = testToken;
+        await mutateState((s) => { s.lastBridgeTestAt = Math.max(num(s.lastBridgeTestAt) || 0, testToken); });
+        await publishBridge({ phase: "testing", token: testToken, connected: false, error: "" }, epoch);
+        const result = await mod.testBridge({ pluginDir: DIR, token: testToken });
+        if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
+        log.op("bridge.test", { token: testToken, connected: result?.connected === true });
+        if (result?.connected === true) {
+          await markBridgeOnline({ peer: result.peer, checkedAt: result.checkedAt, verifiedAt: result.verifiedAt, linkTest: result.linkTest, token: testToken }, epoch);
+        } else {
+          await markBridgeOffline({ phase: "error", token: testToken, error: String(result?.error || "未连接") }, epoch);
+        }
+        return;
+      }
+      // 2) 新的模型列表 token：问一次，拿到非空列表就落盘并停（否则 finally 排 1 秒重试）。
+      if (catalogToken > bridgeCatalogToken) await fetchBridgeCatalog(mod, catalogToken, epoch, run);
+      // 3) 没连通才探一次；连上就永久停。
+      if (!bridgeConnected) await probeBridge(mod, epoch);
     } catch (err) {
-      await updateJob("bridge", { phase: "error", connected: false, error: String(err?.message || err).slice(0, 200) }, epoch);
-    } finally { if (bridgeLaunch === task) bridgeLaunch = null; }
+      log.warn("bridge manage failed", { msg: err?.message });
+      if (!bridgeBooted) bridgeMissing = true;   // 启动就失败：重试只会刷日志
+      await publishBridge({ phase: "error", connected: false, error: String(err?.message || err).slice(0, 200) }, epoch);
+    } finally {
+      if (bridgeLaunch === task) bridgeLaunch = null;
+      if (!pluginDisposed && (epoch == null || epoch === activeHostEpoch)) {
+        if (bridgeNeedsWork(options)) scheduleBridgeRetry(options, epoch, run);
+        else clearBridgeRetry();
+      }
+    }
   })();
   bridgeLaunch = task;
   await task;
+}
+
+// 真实请求失败 = 掉线。fpStart/fpStatus/fpCatalog/bridgeStatus 返回连接类错误时
+// 调它：把缓存改回未连通并重新开始 1 秒重试，页面就会显示未连接。
+// 业务性失败（404 找不到任务、409 忙）不算掉线，不能因此把灯打红。
+async function bridgeRequestFailed(result, options, epoch = null) {
+  const mod = await bridgeModule();
+  if (!mod.bridgeConnectionFailed?.(result)) return false;
+  const error = String(result?.error || "桥接请求失败");
+  bridgeBooted = true;
+  await markBridgeOffline({ error, phase: "disconnected" }, epoch);
+  log.op("bridge.offline", { reason: error });
+  if (options) scheduleBridgeRetry(options, epoch, null);
+  return true;
+}
+
+// 指纹任务启动前的连通等待：缓存已连通直接过；否则最多等 15 秒，期间沿用
+// 1 秒重试。超时还是原来那句提示。
+async function waitBridgeConnected(epoch = null) {
+  if (bridgeConnected) return true;
+  if (!bridgeBooted) {
+    try { const st = await loadState(); if (st?.bridge?.connected === true) return true; } catch {}
+  }
+  const mod = await bridgeModule();
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !pluginDisposed && (epoch == null || epoch === activeHostEpoch)) {
+    await new Promise((r) => setTimeout(r, BRIDGE_RETRY_MS));
+    if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return false;
+    const status = await mod.bridgeStatus({ pluginDir: DIR });
+    if (status?.connected === true) {
+      bridgeBooted = true;
+      await markBridgeOnline({ peer: status.peer, checkedAt: status.checkedAt, verifiedAt: status.verifiedAt, linkTest: status.linkTest }, epoch);
+      return true;
+    }
+  }
+  return bridgeConnected;
+}
+
+// 设置页「打开日志文件夹」：页面只写一个时间戳 token，真实路径只留在宿主里。
+// 同一 token 只开一次（状态里记着，宿主重启后也不会再弹）；spawn 失败只记日志。
+async function openLogDir(options) {
+  const token = num(options?.irOpenLogDir) || 0;
+  if (!token || token <= logDirToken || pluginDisposed) return;
+  const st = await loadState();
+  logDirToken = Math.max(logDirToken, num(st.lastLogDirToken) || 0);
+  if (token <= logDirToken) return;
+  logDirToken = token;
+  await mutateState((s) => { s.lastLogDirToken = Math.max(num(s.lastLogDirToken) || 0, token); });
+  if (process.platform !== "win32") { log.op("log.dir.open", { ok: false, reason: "unsupported-platform" }); return; }
+  // 自动化测试只验证「动作发生了一次」，不真的弹资源管理器。
+  if (process.env.IR_OPEN_DIR_DRYRUN === "1") { log.op("log.dir.open", { ok: true, dry: true }); return; }
+  try {
+    const { spawn } = await import("node:child_process");
+    const child = spawn("explorer.exe", [DIR], { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", (err) => log.warn("open log dir failed", { msg: err?.message }));
+    child.unref();
+    log.op("log.dir.open", { ok: true });
+  } catch (err) {
+    log.op("log.dir.open", { ok: false, error: String(err?.message || err) });
+  }
 }
 
 let fpServiceLaunch = null;
@@ -2091,18 +2523,20 @@ async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
   if (!model) return fail("这个测试请求没有指定模型，请重新选择模型后再试。");
   const rounds = Math.max(1, Math.min(3, Math.floor(Number(request.rounds) || 1)));
   // 先确认本机 IR连接（DIC）确实连通，再把请求模型、思考档位、测试内容交出去。
-  let connected = false;
-  for (let i = 0; i < 24 && current(); i++) {
-    const status = await mod.bridgeStatus({ pluginDir: DIR });
-    if (status.connected) { connected = true; break; }
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  // 缓存说已连通就直接过（连上之后不再发健康检查）；否则最多等 15 秒，期间
+  // 沿用 1 秒重试，超时还是同一句提示。
+  if (!current()) return;
+  const connected = await waitBridgeConnected(hostEpoch);
   if (!current()) return;
   if (!connected) return fail("本机 DSH 的「IR连接」（DIC）插件还没连通。请先在 DSH 设置里启用它并点「测试连通性」，再回来开始测试。");
   const started = await mod.fpStart({ pluginDir: DIR, token, model, rounds });
-  if (!started.ok || !started.job) return fail(started.error === "fingerprint_busy"
-    ? "另一次指纹测试还在进行中，请等它结束或先取消那一次。"
-    : "没能把测试请求交给本机桥接服务，请重新打开插件页后再试。");
+  if (!started.ok || !started.job) {
+    // 连不上桥接＝掉线：顺手把页面上的灯改回未连通（业务性失败不会）。
+    await bridgeRequestFailed(started, options, hostEpoch);
+    return fail(started.error === "fingerprint_busy"
+      ? "另一次指纹测试还在进行中，请等它结束或先取消那一次。"
+      : "没能把测试请求交给本机桥接服务，请重新打开插件页后再试。");
+  }
   let job = started.job;
   let cancelSent = false;
   let readFailures = 0;
@@ -2117,7 +2551,10 @@ async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
     if (Date.now() > deadline) { await mod.fpCancel({ pluginDir: DIR, token }); return fail("这次指纹测试超过时限，已请求停止。"); }
     await new Promise((r) => setTimeout(r, FP_UI_POLL_MS));
     const next = await mod.fpStatus({ pluginDir: DIR, token });
-    if (!next.ok) { readFailures += 1; if (readFailures > 24) return fail("读不到本机桥接服务里的测试进度，这次测试已中断。"); continue; }
+    if (!next.ok) {
+      await bridgeRequestFailed(next, options, hostEpoch);
+      readFailures += 1; if (readFailures > 24) return fail("读不到本机桥接服务里的测试进度，这次测试已中断。"); continue;
+    }
     if (!next.job) return fail("本机桥接服务里的这次测试不见了（服务可能已重启），请重新开始。");
     readFailures = 0; job = next.job;
   }
@@ -2212,7 +2649,7 @@ async function manageFpBank(options, run) {
 // ---------------------------------------------------------------- 上下文压缩
 // 插件不再往每个路由组写 compact 规则。压缩模型保存在插件自己的状态里，
 // 保存时只维护一个专用路由组 ir-compress：成员就是勾选的模型，routing 指向
-// 内置的 IRCompact（按续航排序）。中间件只在「原请求没有可用的组级压缩规则」
+// 内置的 ircompact（按续航排序）。中间件只在「原请求没有可用的组级压缩规则」
 // 时把压缩请求改到该组；组级 compact 规则仍由 magpie 自己优先处理。
 let compressBusy = false;
 const COMPRESS_MARK = "IR 插件：上下文压缩模型（自动维护）";
@@ -2299,7 +2736,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "lo
     while (groups.some((g) => g && g.id === candidate)) candidate = base + "-" + (++n);
     let name = "IR 压缩模型", k = 2;
     while (groups.some((g) => g && String(g.name || "").toLowerCase() === name.toLowerCase())) name = "IR 压缩模型 " + (k++);
-    group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: ROUTING_PREFIX + "/IRCompact", affinity: "turn", rules: [] };
+    group = { id: candidate, name, note: COMPRESS_MARK, members: [], match: [], placed: [], routing: ROUTING_PREFIX + "/ircompact", affinity: "turn", rules: [] };
     groups.push(group);
     created = 1;
   }
@@ -2314,7 +2751,7 @@ function applyCompressGroup(groups, prevGid, prevGroup, on, models, effort = "lo
   group.members = [];
   group.placed = [];
   group.match = [];
-  group.routing = ROUTING_PREFIX + "/IRCompact";
+  group.routing = ROUTING_PREFIX + "/ircompact";
   group.effort = ""; // 推理强度按 agent；档位由自定义 levels 限定
   group.levels = [effort];
   group.affinity = "off";
@@ -2419,6 +2856,8 @@ async function manageCompressRule(options, run) {
     });
     if (changed || stateChanged) await run("manual", { forceSave: true });
     await updateJob("compress", { phase: "done", token, added: result.created, removed: removedRules + result.removedGroup, count: keptModels.length, models: keptModels.slice(), effort, on: on && keptModels.length > 0, error: "", dropped: dead });
+  // 任务状态已经记了 job.compress；这里补一条明确的操作日志便于回看。
+  try { log.op("compression.save", { token, on: on && keptModels.length > 0, count: keptModels.length, added: result.created, removed: removedRules + result.removedGroup, dropped: dead.length }); } catch {}
   } catch (err) {
     await updateJob("compress", { phase: "error", token, error: String((err && err.message) || err).slice(0, 300) });
   } finally { compressBusy = false; }
@@ -2518,8 +2957,11 @@ export default function IntelligentRoutingPlugin(input, options) {
     await manageFingerprintAction(opts);
     await manageFpBank(opts, run);
     await manageCompressRule(opts, run);
+    // 页面点过的「打开日志文件夹」：只写 token，真实路径留在宿主里。
+    void openLogDir(opts);
     // Companion startup/tests must never gate a data refresh on this short-lived host.
-    void manageBridge(opts, hostEpoch);
+    // 桥接只按 token/缓存决定要不要问 DIC，连上之后这里什么也不做。
+    void manageBridge(opts, hostEpoch, run);
   };
   const boot = async () => {
     if (disposed) return;
@@ -2560,7 +3002,14 @@ export default function IntelligentRoutingPlugin(input, options) {
   void publishObservations(opts,true);
   const observationsWatch=setInterval(()=>{if(!disposed)void publishObservations(opts,true);},5000);
   if(observationsWatch.unref)observationsWatch.unref();timers.push(observationsWatch);
-  const bridgeWatch = setInterval(() => { if (!disposed) void manageBridge(opts, hostEpoch); }, 5000);
+  // 桥接与本地动作的轻量 watcher：每秒只看内存里的 token，不发任何健康检查。
+  // 页面写了新的 irBridgeTestAt / irFpCatalogAt / irOpenLogDir 时，最多 1 秒就被
+  // 看到；已连通且没有新 token 时 manageBridge 立刻返回（不读文件、不发请求）。
+  const bridgeWatch = setInterval(() => {
+    if (disposed) return;
+    void openLogDir(opts);
+    void manageBridge(opts, hostEpoch, run, { tokensOnly: true });
+  }, 1000);
   if (bridgeWatch.unref) bridgeWatch.unref();
   timers.push(bridgeWatch);
 

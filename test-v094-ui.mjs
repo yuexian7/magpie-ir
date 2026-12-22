@@ -54,6 +54,10 @@ assert.match(box.innerHTML, /id="fpModel"/);
 assert.match(box.innerHTML, /id="fpEffort"/);
 assert.match(box.innerHTML, /group\/ir-all/);
 assert.match(box.innerHTML, /思考档位/);
+// Pin line now names the actual model (matched against magpie rows; '-' when unmatched).
+assert.match(box.innerHTML, /当前设置的实际模型为：<b>-<\/b>/);
+assert.match(box.innerHTML, /data-fp-catalog-refresh/);
+assert.match(box.innerHTML, /刷新模型列表/);
 
 // Failure keeps a manual retry and never starts one by itself.
 for (const phase of ['error', 'timeout']) {

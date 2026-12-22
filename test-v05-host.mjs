@@ -65,7 +65,7 @@ const payload = () => {
   const j = text.lastIndexOf("};");
   return i < 0 || j < 0 ? null : JSON.parse(text.slice(i + marker.length, j + 1));
 };
-await waitFor(() => existsSync(join(WORK, "routing.mjs")) && routing().includes('"name":"Smart"'), "boot routing");
+await waitFor(() => existsSync(join(WORK, "routing.mjs")) && routing().includes('"name":"smart"'), "boot routing");
 await waitFor(() => {
   const data = payload();
   return data && Array.isArray(data.previewGroups) && data.routingData && data.perUnitDefaults;
@@ -106,8 +106,9 @@ publish();
 await waitFor(() => routing().includes("已保存方案") && routing().includes("makeGuard"), "saved strategy and guard");
 const generated = await import(pathToFileURL(join(WORK, "routing.mjs")).href + "?v=" + Date.now());
 ok("策略已注册", !!generated.strategies["custom1"]);
-ok("旧 IR/smart 别名仍指回 Smart", generated.strategies.smart === generated.strategies.Smart);
-ok("大小写别名不出现在策略选择器", !Object.keys(generated.strategies).includes("smart") && !Object.keys(generated.strategies).includes("endurance"));
+ok("内置 smart 是真实可枚举策略", typeof generated.strategies.smart === "function" && Object.keys(generated.strategies).includes("smart"));
+ok("旧别名不出现在策略选择器", !Object.keys(generated.strategies).includes("Smart") && !Object.keys(generated.strategies).includes("endurance") && !Object.keys(generated.strategies).includes("IRCompact"));
+ok("旧 IR/smart 仍可用", !generated.strategies.Smart || generated.strategies.Smart === generated.strategies.smart);
 ok("检测钩子已生成", typeof generated.onEvent === "function" && typeof generated.onResponse === "function");
 const ctx = { state: {} };
 generated.onResponse({ choices: [{ message: { content: "API不可调用" } }] }, ctx);
