@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.1";
+const VERSION = "0.20.2";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -966,7 +966,7 @@ async function refresh(options, reason, readOpts = {}) {
       const backup=join(DIR,"backups");await mkdir(backup,{recursive:true});await writeFile(join(backup,"providers-lowercase-"+Date.now()+".json"),original,"utf8");
       await writeAtomic(file,JSON.stringify(migration.config,null,2)+"\n");clearFileCache(file);
     }
-    await mutateState(s=>{for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupAbilitySources","groupModelAbilitySources","compressGroup"])if(Object.hasOwn(migration.state,key))s[key]=migration.state[key];});
+    await mutateState(s=>{for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll","groupAbilitySources","groupModelAbilitySources","compressGroup"])if(Object.hasOwn(migration.state,key))s[key]=migration.state[key];});
     providersJson=migration.config;st=migration.state;
   }
   const stored = options || {};
@@ -1303,6 +1303,8 @@ async function refresh(options, reason, readOpts = {}) {
     groupModelOwnership: st.groupModelOwnership || {},
     groupModelFilters: st.groupModelFilters || {},
     groupModelProviders: st.groupModelProviders || {},
+    // 「全选」标记：直接勾了顶部全选的组，模型库之后新增的条目也会自动跟上。
+    groupModelSelectAll: st.groupModelSelectAll || {},
     modelLibraryEntries: modelLibrary?.models || [],
     modelLibrary: modelLibrary ? { fetchedAt: modelLibrary.fetchedAt, count: modelLibrary.count, previousCount: modelLibrary.previousCount ?? null, countDelta: modelLibrary.countDelta ?? null, dataDate: modelLibrary.dataDate, updatedAt: modelLibrary.updatedAt } : null,
     // rows 不带 ttft，避免每次请求的轻微延迟变化弄脏缓存；页面与路由
@@ -1783,7 +1785,7 @@ async function syncGroupModels(options, run, explicit=false) {
     // 不能要求原配置的每个模型都出现在 rows。providerSig 检查保证快照未跨目录变更。
     // Without a library every selection would be filtered away; wait for it.
     if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
-    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows),resolvedGroupRefs:Object.fromEntries(previewGroups(before.groups||[],data?.rows||[],{nativeMembers:true}).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]))});
+    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows),selectAll:st.groupModelSelectAll||{},resolvedGroupRefs:Object.fromEntries(previewGroups(before.groups||[],data?.rows||[],{nativeMembers:true}).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]))});
     const clean=result.selections,advanced={providers:result.providers};
     let compressId=st.compressGroup,compressModels=st.compressModels;
     const compress=result.config.groups?.find(g=>g.id===st.compressGroup&&g.note===COMPRESS_MARK);
@@ -1834,9 +1836,9 @@ async function manageGroupEdit(options, run) {
     if(typeof GROUP_SETTINGS!=="undefined"){const unknown=Object.keys(patch).find(key=>!editable.has(key));if(unknown)throw new Error("插件未展示的原生设置不允许修改："+unknown);}
     const requestedIds = Array.isArray(req.ids) ? req.ids.map(String) : [];
     assertIRGroupIds(requestedIds);
-    for(const map of [req.selections,req.filters,req.providers])if(map&&typeof map==="object"&&!Array.isArray(map))assertIRGroupIds(Object.keys(map));
+    for(const map of [req.selections,req.filters,req.providers,req.selectAll])if(map&&typeof map==="object"&&!Array.isArray(map))assertIRGroupIds(Object.keys(map));
     if(req.create===true){
-      if(requestedIds.length||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("新建路由组不接受自定义 ID、设置或成员");
+      if(requestedIds.length||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers||req.selectAll)throw new Error("新建路由组不接受自定义 ID、设置或成员");
       const created=createIRGroup(before);before=created.config;requestedIds.push(created.id);
     }
     const ids = new Set(requestedIds);
@@ -1845,7 +1847,7 @@ async function manageGroupEdit(options, run) {
     if (!ids.size) throw new Error("没有选中路由组");
     if([...ids].some(id=>!before.groups?.some(g=>String(g.id)===id&&g.hidden!==true)))throw new Error("选中的 ir- 路由组已隐藏或删除");
     if(req.removeExternal!=null){
-      if(req.create||req.delete||renameTo||requestedIds.length!==1||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("删除外部模型不接受其它设置操作");
+      if(req.create||req.delete||renameTo||requestedIds.length!==1||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers||req.selectAll)throw new Error("删除外部模型不接受其它设置操作");
       const script=await readFile(DATA_JS,"utf8"),data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
       const refs=Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]));
       const target=normalizeModelRefs([String(req.removeExternal)],data.rows||[])[0];
@@ -1856,7 +1858,7 @@ async function manageGroupEdit(options, run) {
       before=removal.config;
     }
     if(req.delete===true){
-      if(req.create||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers)throw new Error("删除路由组不接受其它设置或成员操作");
+      if(req.create||Object.keys(patch).length||hasAbilitySource||req.selections||req.filters||req.providers||req.selectAll)throw new Error("删除路由组不接受其它设置或成员操作");
       before=deleteIRGroups(before,[...ids]);
     }
     let changed = req.delete===true?ids.size:0;
@@ -1907,7 +1909,7 @@ async function manageGroupEdit(options, run) {
       changed++;
     }
     if (!changed && req.create !== true) throw new Error("选中的路由组都已隐藏或删除");
-    let savedSelections, savedOwnership, savedFilters, savedProviders;
+    let savedSelections, savedOwnership, savedFilters, savedProviders, savedSelectAll;
     if(req.selections && typeof req.selections==="object" && !Array.isArray(req.selections)){
       const known=new Set((await readModelLibrary(MODEL_LIBRARY))?.models?.map(m=>m.id)||[]);
       if(!known.size)throw new Error("模型库尚未就绪，请先更新模型库");
@@ -1945,6 +1947,15 @@ async function manageGroupEdit(options, run) {
       const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries,Date.now(),Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }
+    // 「全选」标记：这个组要整份模型库。宿主每次刷新都按它算，
+    // 模型库新增条目、关掉「过滤 N 个月」都会自动跟上。
+    if(req.selectAll&&typeof req.selectAll==="object"&&!Array.isArray(req.selectAll)){
+      savedSelectAll={...(st.groupModelSelectAll||{})};
+      for(const id of ids){const on=req.selectAll[id]===true;if(on)savedSelectAll[id]=true;else delete savedSelectAll[id];}
+    }
+    // 改名请求只带 renameTo、不带标记，但迁移在下面统一做；
+    // 这里补一份现状，否则新 ID 上会把「全选」丢掉。
+    if(!savedSelectAll&&renameTo)savedSelectAll={...(st.groupModelSelectAll||{})};
     if(req.modelRefs!=null){
       if(req.create||req.delete||requestedIds.length!==1||Object.keys(req.modelRefs||{}).some(key=>key!==requestedIds[0])||!req.modelRefs||typeof req.modelRefs!=="object"||!Array.isArray(req.modelRefs[requestedIds[0]]))throw new Error("模型列表草稿格式无效");
       const id=requestedIds[0],g=before.groups.find(g=>g.id===id);
@@ -1961,7 +1972,7 @@ async function manageGroupEdit(options, run) {
     }
     if(renameTo){
       before=renameIRGroup(before,renameFrom,renameTo);
-      if(renameFrom!==renameTo)for(const map of [savedSelections,savedOwnership,savedFilters,savedProviders])if(map&&Object.hasOwn(map,renameFrom)){map[renameTo]=map[renameFrom];delete map[renameFrom];}
+      if(renameFrom!==renameTo)for(const map of [savedSelections,savedOwnership,savedFilters,savedProviders,savedSelectAll])if(map&&Object.hasOwn(map,renameFrom)){map[renameTo]=map[renameFrom];delete map[renameFrom];}
     }
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
@@ -1971,7 +1982,7 @@ async function manageGroupEdit(options, run) {
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
     let publishedAbilitySource = "abilityIndex";
-    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders;
+    await mutateState((s) => { s.lastGroupEdit = token; if(savedSelections)s.groupModelSelections=savedSelections; if(savedOwnership)s.groupModelOwnership=savedOwnership; if(savedFilters)s.groupModelFilters=savedFilters; if(savedProviders)s.groupModelProviders=savedProviders; if(savedSelectAll)s.groupModelSelectAll=savedSelectAll;
       if(req.create===true){
         const id=requestedIds[0];
         s.groupModelSelections={...(s.groupModelSelections||{}),[id]:[]};
@@ -1979,7 +1990,7 @@ async function manageGroupEdit(options, run) {
         s.groupModelFilters={...(s.groupModelFilters||{}),[id]:{noChat:false,imageOnly:false,filter:true,months:6}};
       }
       if(hasAbilitySource){s.groupAbilitySources={...(s.groupAbilitySources||{})};for(const id of ids)s.groupAbilitySources[id]=abilitySource;}
-      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
+      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
       if(renameTo && renameFrom!==renameTo && s.groupAbilitySources && Object.hasOwn(s.groupAbilitySources,renameFrom)){s.groupAbilitySources[renameTo]=s.groupAbilitySources[renameFrom];delete s.groupAbilitySources[renameFrom];}
       if(renameTo)renameGroupState(s,renameFrom,renameTo);
       if(req.create===true || renameTo){

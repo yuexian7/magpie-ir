@@ -1051,3 +1051,47 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 
 - 验收一律要覆盖「默认窗口」宽度（约 900px），不能只看 1280/最大化。
 - 任何 `windowsHide:true` 的 shell 启动都可能让 GUI 程序静默不可见；打开外部程序前先用窗口可见性验证。
+
+---
+
+## 0.20.2 顶层全选、日志实时性与续航排版
+
+### 顶层全选为什么要有持久标记
+
+面板顶部的「全选」以前只是「把当前过滤结果里的模型都勾上」的一次性批量操作。用户要的其实是「这个组要全部模型」，所以模型库刷新出新供应商/新模型后就会漏掉，得再勾一遍。
+
+现在勾上顶部全选会写 `groupModelSelectAll[groupId]=true`：
+
+- `planGroupModelSync` 见到标记直接把 `picked` 重算成 `[...libraryIds]`（不是上一轮结果），所以模型库增长、关掉年龄过滤都能自动跟上，且结果幂等，不会反复改写 `providers.json`。
+- 全选组不再套用 `deletedIds` 过滤：那个过滤是「用户原生删掉的成员别再加回」，与「整库都要」冲突；在标记到位时不排掉，否则每轮都会「删掉→加回」来回抖。
+- 年龄过滤仍然只管成员，不管勾选意图：`reconcileSelectedModels` 照旧按 `groupModelWithinAge` 决定谁进组，标记只负责「选择是什么」。
+- 退出全选的三条路（取消单个模型、取消供应商小全选、取消系列小全选）都会 `dropSelectAll()`。不清标记的话，下一轮刷新会把刚取消的模型全部加回来，用户会认为取消无效。
+- 顶层的「取消全选」只取消当前可见结果，隐藏的已选模型保留——这是这个面板一贯的规则（渲染、计数、批量选择共用过滤结果，隐藏选择保留但不参与当前操作），没有为新语义破例。
+
+页面侧的 `groupSelectAllDrafts` 是「还没保存的标记」，和 `groupModelDrafts` 等草稿同级：它参与 `groupChanged` 判定（否则只改标记时保存按钮不亮），保存时作为 `selectAll` 字段提交，并在删除组/保存完成后清理。所有引用都套了 `typeof groupSelectAllDrafts!=="undefined"`，因为有些测试用 `vm` 切片执行 `page/app.js`，那个 Map 不在作用域里。
+
+宿主侧：`manageGroupEdit` 只保存提交了的组（`false` 是删除标记而不是存 `false`）；改名要迁移标记（只带 `renameTo` 的请求不会提交标记，所以迁移前补一份现状）；删组要清理；`assertIRGroupIds` 也校验 `selectAll` 的键。`syncGroupModels` 走的是状态里的标记，所以「模型库刷新 → 自动进组 → 自动保存」不需要额外调度。
+
+### 日志不是双层缓冲
+
+`lib/log.mjs` 只有一条链：`emit` → `enqueue` → 串行 `queue = queue.then(...)` → `writeLine` → `appendFile`。没有第二层缓冲区，`flush()` 就是等这条链排空。`op` 级日志走 `audit` 通道，不受 `MAX_QUEUE=200` 丢弃上限影响。
+
+「观察记录」慢的原因不在写入，而在采样：`publishObservations` 每 5 秒跑一次，`recordActivity` 用游标读 magpie 的 `request-archive`（非强制 60 秒节流、强制 4 秒），再 `readOps` 读日志尾部、写 `page/observations.js`，页面再每 5 秒轮询该文件。所以它是事后补采，滞后几秒到几分钟，归档里还没出现的请求不会显示。
+
+### 续航排版的三个坑
+
+- 行高：`.prow` 改 `min-height: 48px` 后必须把 `.mrow` 单独钉回 `height: 32px`，否则模型行也会被撑高。
+- 账号：以前是 JS 算宽度，放不下就 `account: null` 整段不渲染，所以 CSS 再怎么给两行也没用。现在 JS 保底返回账号（先保尾 4 位），换行交给 `.pname .txt { flex-wrap: wrap }`。
+- 高度上限：不要给 `.pname .txt` 加 `max-height: 3em`。`.txt` 自己的字号比名字小，3em 会略小于「名字行 + 账号行」的实际高度，把第二行下半截裁掉（`align-items: baseline` 下更明显）。名字和账号都是 `nowrap`，本来最多两行，不需要封顶。
+- ID 省略号：只设 `overflow: hidden; text-overflow: ellipsis` 不够——ID 被压到 0 宽时连省略号都没地方画，看起来像消失。给 `min-width: 2.2em` 才能稳定看到「…」。
+
+### 测试与验收
+
+- 126 个测试全绿，新增 `test-group-select-all.mjs`（整库全选、库增长、年龄过滤开关、宿主持久化/改名/删组）。
+- `test-group-publishers.mjs` 按新语义更新；`test-layout-ui.mjs`、`test-v05-ui.mjs` 同步新的行高与「留空」断言。
+- `test-bridge-cache.mjs` 是既有时序 flaky：在 0.20.1 的干净 HEAD 上复跑 4 次也失败 1 次，与本次无关。
+
+### 以后注意（防回归）
+
+- 改「全选」类语义时，先问清楚是「当前视图」还是「整体集合」；这个面板两者都有（顶层=整体，小全选=自己那一片）。
+- 用 `vm` 切片跑宿主函数时，token 必须单调递增：`manageGroupEdit` 用 `token <= st.lastGroupEdit` 判重放，一直用同一个 token 会让第二次调用静默返回。

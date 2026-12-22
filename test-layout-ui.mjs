@@ -75,14 +75,14 @@ assert.equal(html.includes("模型可用量 · token"), false, "模型可用量�
 assert.equal(html.includes("1 额度约合 token"), false, "旧表头文案已去掉");
 assert.ok(css.includes(".page { position: absolute; inset: 0; min-height: 0; overflow: auto; padding: 12px 0 20px; display: none; }"), "页面左右不再叠加宿主内缩");
 assert.ok(css.includes("padding: 0 12px 0 0;"), "顶栏左内缩归零，和卡片同左线");
-assert.ok(css.includes(".prow, .mrow { --row-surface: var(--card); height: 32px;"), "数据行固定 32px 行高");
+assert.ok(css.includes(".prow, .mrow { --row-surface: var(--card); background: var(--row-surface);") && css.includes(".prow { min-height: 48px; }") && css.includes(".mrow { height: 32px; }"), "供应商行 1.5 行高、模型行固定 32px");
 assert.ok(css.includes(".thead .h, .h-group { display: flex; align-items: center; padding: 5px 8px; line-height: 1.35; white-space: nowrap; }"), "表头紧凑两行");
 assert.ok(css.includes("--name-width: 160px;") && css.includes("--perunit-width: 134px;") && css.includes("--expiry-width: 122px;"), "列宽按内容定，默认窗口能看清百分比与额度");
 // 0.20.0 的 1120px 覆盖块会把这些列压回更窄的值，正是默认窗口截断的来源；不能复活。
 assert.equal(css.includes("--perunit-width: 104px;"), false, "默认窗口不再单独压窄列宽");
 assert.ok(css.includes(".endurance-grid .row > * { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }"), "单元格一律单行截断");
 assert.ok(css.includes(".endurance-grid .thead .h-name { padding-inline-start:20px; }"), "表头供应商名与箭头后的名称左对齐");
-assert.ok(css.includes(".p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; padding: 0 8px 0 2px; text-align: left; }"), "展开箭头贴住左边缘");
+assert.ok(css.includes(".p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; min-height: 100%; padding: 0 8px 0 2px; text-align: left; }"), "展开箭头贴住左边缘");
 assert.ok(css.includes(".pname .nm.nm-s4 { font-size: 11px; }") && app.includes("providerLabelFit(r.providerName, r.account)"), "供应商名按像素宽度分级缩字号");
 assert.ok(app.includes("midEllipsisTail(acct, 4)") && app.includes('str.slice(-4)'), "账号名中间省略保尾 4 位");
 assert.ok(app.includes("perUnitSample") && app.includes("按基准模型样本 × 倍率换算"), "样本两列用 perUnitSample，inferred 说明来历");

@@ -978,7 +978,8 @@
   }
 
   // 供应商单元格排版：名字优先，放不下按 13→10px 缩字号；账号只在名字选定字号后
-  // 放得下才显示，先保尾 4 位再缩头部，最后整段隐藏（完整账号在 title 里）。
+  // 先保证和名字同一行；一行怎么都塞不下时退成两行（账号掉到第二行，由 CSS 换行），
+  // 不再整段隐藏——超长名字的账号以前就是这么彻底看不见的。
   function providerLabelFit(name, account) {
     // 留 4px 余量：估算永远比真实排版略窄，宁可早一步缩字号也别让账号挤出格子。
     const avail = providerNameAvail() - 6;
@@ -996,7 +997,10 @@
         if (total <= avail) return { cls, size, account: text, accountSize: asize };
       }
     }
-    return { cls: " nm-s5", size: 10.5, account: null, accountSize: 10 };
+    // 两行保底：名字仍按宽度缩字号，账号整段留给第二行（先保尾 4 位，放不下再交给 CSS 省略）。
+    const second = acct ? (estTextPx(midEllipsisTail(acct, 4), 10.5) <= avail ? midEllipsisTail(acct, 4) : acct) : null;
+    for (const [size, cls] of nameSteps) if (estTextPx(nm, size) <= avail) return { cls, size, account: second, accountSize: 10.5 };
+    return { cls: " nm-s5", size: 10.5, account: second, accountSize: 10.5 };
   }
 
   // ∞ 只用于免费模型；收费模型没有余额数据时不能假装无限。
@@ -1138,9 +1142,10 @@
     return { amountText, timeText: fe ? fe.text : (eventTimeRaw(event) || "无"), tone: fe ? fe.tone : "" };
   }
 
-  function expiryMarkup(source) {
-    const events = concreteExpiryEvents(source);
-    if (!events.length) return '<span class="expiry-empty">无</span>';
+ function expiryMarkup(source) {
+   const events = concreteExpiryEvents(source);
+    // 没有最快过期就留空：写「无」在整列里是噪音，也和「未知额度」的占位混在一起。
+    if (!events.length) return "";
     return events.map((event) => {
       const f = fmtExpiryEvent(event);
       return '<span class="expiry-event">' +
@@ -1167,9 +1172,9 @@
     }
     return out.sort((a, b) => a.at - b.at);
   }
-  function providerExpiryCell(r) {
-    const cands = expiryCandidates(r);
-    if (!cands.length) return '<span class="expiry-empty">无</span>';
+ function providerExpiryCell(r) {
+   const cands = expiryCandidates(r);
+    if (!cands.length) return "";
     const picked = state.expirePicks[r.key];
     const chosen = cands.find((q) => q.id === picked) || cands[0];
     const fe = fmtExpiryCell(chosen.at);
@@ -1192,14 +1197,14 @@
   }
 
   // 模型行的最快过期：按 tokens/1额度 估算这份最快过期额度还能跑多少 token。
-  function modelExpiryCell(r, m) {
-    if (m.type === "free") return '<span class="expiry-empty">无</span>';
+ function modelExpiryCell(r, m) {
+    if (m.type === "free") return "";
     // 供应商改了「tokens/1额度」后，续航 token 要跟着一起折算，
     // 不能还亮着宿主上一次按旧基线算出来的数。
     const per = shownPerUnit(r, m);
     const estimable = per > 0;
     const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : (estimable ? m.expiringTokens : null);
-    if (!finite(tokens) || tokens <= 0) return '<span class="expiry-empty">无</span>';
+    if (!finite(tokens) || tokens <= 0) return "";
     const fe = m.expiringAt ? fmtExpiryCell(m.expiringAt) : null;
     return '<span class="expiry-event" title="' + esc("≈ " + fmtTok(tokens, cnUnits()) + " token" + (fe && fe.full ? "，到期 " + fe.full : "")) + '">' +
       '<span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
@@ -2500,10 +2505,10 @@
         const removeDeleted=()=>{
           if(!deleted.length)return;
           state.data={...state.data,currentGroups:(state.data?.currentGroups||[]).filter(g=>!deleted.includes(g.id)),previewGroups:(state.data?.previewGroups||[]).filter(g=>!deleted.includes(g.id))};
-          for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders"]){
+          for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll"]){
             state.data[key]={...(state.data[key]||{})};for(const id of deleted)delete state.data[key][id];
           }
-          for(const id of deleted){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);}
+          for(const id of deleted){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);if(typeof groupSelectAllDrafts!=="undefined")groupSelectAllDrafts.delete(id);}
         };
         removeDeleted();
         if(created && isManagedGroup(created)){
@@ -2513,7 +2518,7 @@
         }
         toast(deleted.length?"已删除 "+deleted.length+" 个路由组":created?"已新建路由组「"+created.id+"」":"已更新 " + (ge.count || 0) + " 个路由组", "good");
         if (state.tab === "groups") renderGroups();
-        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);}
+        for(const id of state.options.irGroupEdit?.ids||[]){groupSettingDrafts.delete(id);groupModelDrafts.delete(id);groupProviderDrafts.delete(id);groupFilterDrafts.delete(id);groupMemberRefsDrafts.delete(id);if(typeof groupSelectAllDrafts!=="undefined")groupSelectAllDrafts.delete(id);}
         await pullData();
         applyRename();
         removeDeleted();
@@ -3251,16 +3256,16 @@
 
   // 预览的「最快过期」与模型行一致：先给这份额度按 1 额度约耗 token 折算的续航，
   // 再给到期时间；没有可用换算率时退回额度数量。
-  function previewExpiryCell(model) {
-    const info = model.info || {};
-    if (info.type === "free") return '<span class="expiry-empty">无</span>';
+ function previewExpiryCell(model) {
+   const info = model.info || {};
+    if (info.type === "free") return "";
     const fe = finite(info.expireAt) ? fmtExpiry(info.expireAt) : null;
     if (finite(info.expireTokens) && info.expireTokens > 0) {
       return '<span class="expiry-event"><span class="expiry-tokens">≈ ' + esc(fmtTok(info.expireTokens, cnUnits())) + " token</span>" +
         (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
     }
-    const source = previewExpirySource(model);
-    if (!concreteExpiryEvents(source).length) return '<span class="expiry-empty">无</span>';
+   const source = previewExpirySource(model);
+    if (!concreteExpiryEvents(source).length) return "";
     return expiryMarkup(source);
   }
 
@@ -3542,11 +3547,19 @@
   const GROUP_BOOL_KEYS = new Set(["unlists","hidden","sink","noSink","classifyImage","disabled"]);
   const groupFilterDrafts=new Map();
   const groupMemberRefsDrafts=new Map();
+  // 「全选」草稿：勾了面板顶部全选的组，这个标记就是 true。
+  // 它和供应商/系列小全选是两回事：小全选只是批量勾选，不会改这个标记。
+  const groupSelectAllDrafts=new Map();
   const isIRGroupId=id=>typeof id==="string"&&id.startsWith("ir-");
   // 压缩组由「压缩模型设置」维护，不在路由组页出现，避免两条写入口互相覆盖。
   const COMPRESS_NOTE="IR 插件：上下文压缩模型（自动维护）";
   const isManagedGroup=g=>isIRGroupId(g?.id)&&g?.hidden!==true&&g?.note!=="IR 插件：上下文压缩模型（自动维护）";
   function groupBaseSelection(g) {
+    const gid=String(g.id);
+    // 「全选」模式的基准选择就是整份模型库：库之后新增的条目也算勾上，
+    // 所以不能拿保存下来的那串 ID 当基准（那样新模型会静默漏掉）。
+    const allOn=typeof groupSelectAllDrafts!=="undefined"?(groupSelectAllDrafts.has(gid)?groupSelectAllDrafts.get(gid)===true:state.data?.groupModelSelectAll?.[gid]===true):state.data?.groupModelSelectAll?.[gid]===true;
+    if(allOn)return (state.data?.modelLibraryEntries||[]).map(m=>String(m.id)).filter(Boolean);
     const saved=state.data?.groupModelSelections||{},id=String(g.id);
     if(Object.prototype.hasOwnProperty.call(saved,id))return saved[id]||[];
     const refs=new Set(groupResolvedView(g).models.map(x=>groupCanonicalRef(x.placed)));
@@ -3616,7 +3629,10 @@
   }
   function groupChanged(g) {
     const id=String(g.id),v=groupDraftView(g),base=groupBaseSelection(g);
-    return groupMemberRefsDrafts.has(id)||JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
+    // 「全选」标记本身也是改动：全选组的勾选集合等于整份库，
+    // 集合比较分不出「刚勾上全选」和「本来就是全选」，必须单独比标记。
+    const selectAllDraft=typeof groupSelectAllDrafts!=="undefined"?groupSelectAllDrafts.get(id):undefined,savedSelectAll=state.data?.groupModelSelectAll?.[id]===true;
+    return groupMemberRefsDrafts.has(id)||JSON.stringify(v.selected)!==JSON.stringify(base)||JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{})!==JSON.stringify(state.data?.groupModelProviders?.[id]||{})||JSON.stringify(v.filters)!==JSON.stringify(state.data?.groupModelFilters?.[id]||{})||(selectAllDraft!=null&&selectAllDraft!==savedSelectAll)||Object.keys(groupSettingDrafts.get(id)||{}).some(k=>JSON.stringify(groupSettingDrafts.get(id)[k])!==JSON.stringify(groupSettingValue({...g,id:"__base"},k)));
   }
   // 路由组页的「预览路由顺序」：组和路由方式都已确定，只画这个组的详情。
   function groupPreviewScheme(g) {
@@ -3774,11 +3790,19 @@
     filterLabel.className="group-picker-filter";filterCheck.type="checkbox";filterCheck.checked=savedFilters.filter===true;filterCheck.setAttribute("aria-label","过滤指定月数前发布的模型");
     monthsInput.type="number";monthsInput.min="1";monthsInput.max="100";monthsInput.step="1";monthsInput.value=savedFilters.months==null?"":String(groupPickerMonths(savedFilters.months));monthsInput.className="group-picker-months";monthsInput.setAttribute("aria-label","过滤多少个月前的模型");
     filterLabel.append(filterCheck,document.createTextNode("过滤"),monthsInput,document.createTextNode("个月前的模型"));
-    allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选当前过滤结果并启用相关供应商自动添加");allLabel.append(allCheck,document.createTextNode("全选"));
+    allLabel.className="group-picker-selectall";allCheck.type="checkbox";allCheck.setAttribute("aria-label","全选全部模型：模型库之后新增的模型也会自动跟上");allLabel.append(allCheck,document.createTextNode("全选"));
     const currentGroup=state.data?.currentGroups?.find(g=>String(g.id)===id&&isManagedGroup(g));if(!currentGroup){closeMenu();return;}
     const picked=new Set(groupModelDrafts.get(id)||groupBaseSelection(currentGroup)),expanded=new Set(),collapsedSeries=new Set();
     let subscriptions=JSON.parse(JSON.stringify(groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}));
     const allEntries=state.data?.modelLibraryEntries||[];
+    // 「全选」标记的读写：草稿优先，没有草稿才用宿主持久化的值。
+    // 顶部全选勾上之后，这个标记就是 true：宿主每次刷新都按它把整份模型库算进本组，
+    // 模型库之后新增的条目、关掉「过滤 N 个月」，都不会把已勾的模型漏掉。
+    const selectAllOn=()=>typeof groupSelectAllDrafts!=="undefined"?(groupSelectAllDrafts.has(id)?groupSelectAllDrafts.get(id)===true:state.data?.groupModelSelectAll?.[id]===true):state.data?.groupModelSelectAll?.[id]===true;
+    const setSelectAll=on=>{if(typeof groupSelectAllDrafts!=="undefined")groupSelectAllDrafts.set(id,on===true);};
+    // 取消勾选任何模型都表示「不再是全部都要」：清掉标记，
+    // 否则宿主下次刷新会把刚被取消的模型又加回来。
+    const dropSelectAll=()=>{if(selectAllOn())setSelectAll(false);};
     const providerKeyOf=m=>m.providerId||m.providerName||"unknown";
     const providerModelsOf=provider=>allEntries.filter(m=>providerKeyOf(m)===provider);
     const seriesModelsOf=(provider,seriesKey)=>allEntries.filter(m=>providerKeyOf(m)===provider&&modelSeriesInfo(m).key===seriesKey);
@@ -3794,7 +3818,7 @@
         section.className="group-provider-section";heading.className="group-provider-row";
         const providerModels=g.models,count=providerModels.filter(m=>picked.has(m.id)).length;
         check.type="checkbox";check.checked=count===providerModels.length&&count>0;check.indeterminate=count>0&&count<providerModels.length;check.setAttribute("aria-label","全选或取消 "+g.name+" 的所有模型");
-        check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModelsOf(g.id));remember();draw();});
+        check.addEventListener("change",()=>{const next=groupSelectProvider(picked,providerModels,check.checked);picked.clear();for(const model of next)picked.add(model);if(!check.checked)dropSelectAll();subscriptions=groupProviderToggle(subscriptions,g.id,check.checked,providerModelsOf(g.id));remember();draw();});
         toggle.type="button";toggle.addEventListener("mousedown",e=>e.preventDefault());toggle.className="group-provider-toggle";toggle.textContent=(expanded.has(g.id)?"▾ ":"▸ ")+g.name+" · "+count+"/"+providerModels.length;toggle.setAttribute("aria-expanded",String(expanded.has(g.id)||!!q));toggle.addEventListener("click",()=>{if(expanded.has(g.id))expanded.delete(g.id);else expanded.add(g.id);draw();});
         auto.type="checkbox";auto.checked=subscriptions[g.id]?.enabled===true;auto.addEventListener("change",()=>{subscriptions=groupProviderToggle(subscriptions,g.id,auto.checked,providerModelsOf(g.id));remember();draw();});
         autoLabel.className="group-provider-auto";autoLabel.title="保存后，下次刷新自动添加该发布厂商新增的真实模型；仍遵循路由组过滤规则";autoLabel.append(auto,document.createTextNode("自动添加新发布模型"));heading.append(check,toggle,autoLabel);section.append(heading);
@@ -3803,11 +3827,11 @@
           seriesSection.className="group-series-section";seriesHeading.className="group-series-row";
           const seriesModels=series.models,seriesCount=seriesModels.filter(m=>picked.has(m.id)).length,seriesStateKey=g.id+"\u0000"+series.id,seriesOpen=!!q||!collapsedSeries.has(seriesStateKey),subKey=g.id+"|"+series.id;
           seriesCheck.type="checkbox";seriesCheck.checked=seriesCount===seriesModels.length&&seriesCount>0;seriesCheck.indeterminate=seriesCount>0&&seriesCount<seriesModels.length;seriesCheck.setAttribute("aria-label","全选或取消 "+series.label+" 的所有模型");
-          seriesCheck.addEventListener("change",()=>{const next=groupSelectProvider(picked,seriesModels,seriesCheck.checked);picked.clear();for(const model of next)picked.add(model);subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesCheck.checked,seriesModelsOf(g.id,series.id));remember();draw();});
+          seriesCheck.addEventListener("change",()=>{const next=groupSelectProvider(picked,seriesModels,seriesCheck.checked);picked.clear();for(const model of next)picked.add(model);if(!seriesCheck.checked)dropSelectAll();subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesCheck.checked,seriesModelsOf(g.id,series.id));remember();draw();});
           seriesToggle.type="button";seriesToggle.addEventListener("mousedown",e=>e.preventDefault());seriesToggle.className="group-series-toggle";seriesToggle.textContent=(seriesOpen?"▾ ":"▸ ")+series.label+" · "+seriesCount+"/"+seriesModels.length;seriesToggle.setAttribute("aria-expanded",String(seriesOpen));seriesToggle.addEventListener("click",()=>{if(collapsedSeries.has(seriesStateKey))collapsedSeries.delete(seriesStateKey);else collapsedSeries.add(seriesStateKey);draw();});
           seriesAuto.type="checkbox";seriesAuto.checked=subscriptions[subKey]?.enabled===true;seriesAuto.addEventListener("change",()=>{subscriptions=groupSeriesToggle(subscriptions,g.id,series.id,seriesAuto.checked,seriesModelsOf(g.id,series.id));remember();draw();});
           seriesAutoLabel.className="group-provider-auto group-series-auto";seriesAutoLabel.title="保存后，下次刷新自动添加该系列新增的真实模型；仍遵循路由组过滤规则";seriesAutoLabel.append(seriesAuto,document.createTextNode("自动添加新发布模型"));seriesHeading.append(seriesCheck,seriesToggle,seriesAutoLabel);seriesSection.append(seriesHeading);section.append(seriesSection);
-          if(seriesOpen)for(const m of series.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else picked.delete(m.id);remember();draw();});row.append(modelCheck,label);seriesSection.append(row);}
+          if(seriesOpen)for(const m of series.models){const row=document.createElement("label"),modelCheck=document.createElement("input"),label=document.createElement("span");row.className="group-model-option";modelCheck.type="checkbox";modelCheck.checked=picked.has(m.id);label.textContent=m.name+" · "+m.id;modelCheck.addEventListener("change",()=>{if(modelCheck.checked)picked.add(m.id);else{picked.delete(m.id);dropSelectAll();}remember();draw();});row.append(modelCheck,label);seriesSection.append(row);}
         }
         staging.append(section);
       }const empty=!staging.children.length,emptyText=q?"没有匹配的模型":filterCheck.checked?"没有近 "+groupPickerMonths(monthsInput.value)+" 个月发布的模型；取消勾选可查看全部模型":"没有模型";
@@ -3819,12 +3843,16 @@
     filterCheck.addEventListener("change",()=>{if(filterCheck.checked)monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
     monthsInput.addEventListener("input",()=>{rememberFilters();draw();});
     monthsInput.addEventListener("change",()=>{monthsInput.value=String(groupPickerMonths(monthsInput.value));rememberFilters();draw();});
-    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;for(const m of targets){if(on)picked.add(m.id);else picked.delete(m.id);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));const seenSeries=new Set();for(const m of targets){const provider=providerKeyOf(m),seriesKey=modelSeriesInfo(m).key,seenKey=provider+"\u0000"+seriesKey;if(seenSeries.has(seenKey))continue;seenSeries.add(seenKey);subscriptions=groupSeriesToggle(subscriptions,provider,seriesKey,on,seriesModelsOf(provider,seriesKey));}remember();draw();});
+    // 顶部全选 = 「这个组要全部模型」：
+    // 勾上时选的是整份模型库（不只是当前过滤或搜索结果），并记下「全选」标记，
+    // 之后模型库新增的条目、关掉「过滤 N 个月」都会自动跟上；
+    // 取消则取消当前可见结果的勾选并退出「全选」模式，隐藏的已选模型按原规则保留。
+    allCheck.addEventListener("change",()=>{const targets=visibleEntries();if(!targets.length){syncSelectAll();return;}const on=allCheck.checked;if(on){for(const m of allEntries)picked.add(m.id);setSelectAll(true);}else{for(const m of targets)picked.delete(m.id);setSelectAll(false);}for(const provider of new Set(targets.map(providerKeyOf)))subscriptions=groupProviderToggle(subscriptions,provider,on,providerModelsOf(provider));const seenSeries=new Set();for(const m of targets){const provider=providerKeyOf(m),seriesKey=modelSeriesInfo(m).key,seenKey=provider+"\u0000"+seriesKey;if(seenSeries.has(seenKey))continue;seenSeries.add(seenKey);subscriptions=groupSeriesToggle(subscriptions,provider,seriesKey,on,seriesModelsOf(provider,seriesKey));}remember();draw();});
     done.className="btn primary picker-done";done.type="button";done.textContent="完成";done.addEventListener("click",()=>{closeMenu();renderGroups();});input.addEventListener("input",draw);head.append(input,filterLabel,allLabel,done);menu.append(head,list);draw();input.focus();
   }
-  async function saveGroupPatch(id,patch,selections,filters,providers,nextId) {
+  async function saveGroupPatch(id,patch,selections,filters,providers,nextId,selectAll) {
     if(pendingJobs.has("groupsEdit")){toast("路由组操作正在进行，请稍候");return false;}
-    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(nextId?{renameTo:nextId}:{}),...(groupMemberRefsDrafts.has(id)?{modelRefs:{[id]:groupMemberRefsDrafts.get(id)}}:{}),...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
+    const token=Date.now();state.options={...state.options,irGroupEdit:{token,ids:[id],patch,...(nextId?{renameTo:nextId}:{}),...(groupMemberRefsDrafts.has(id)?{modelRefs:{[id]:groupMemberRefsDrafts.get(id)}}:{}),...(selections?{selections}:{}),...(filters?{filters}:{}),...(providers?{providers}:{}),...(selectAll?{selectAll}:{})}};markPending("groupsEdit",token);state.jobs={...state.jobs,groupsEdit:{phase:"saving",token}};
     if(!await flushSave(false)){pendingJobs.delete("groupsEdit");toast("保存失败，请重试","bad");return false;}pollJobs();return true;
   }
   $("#groupPlans").addEventListener("input",e=>{
@@ -3848,7 +3876,9 @@
       const nextId=patch.id;delete patch.id;
       if(nextId&&!/^ir-[a-z0-9][a-z0-9._-]*$/.test(nextId)){toast("ID 后缀不能为空，只能使用字母、数字、点、下划线和短横线","bad");return;}
       const memberChanged=groupModelDrafts.has(id)||groupFilterDrafts.has(id)||groupProviderDrafts.has(id);
-      const selections=memberChanged?{[id]:v.selected}:null,filters=memberChanged?{[id]:v.filters}:null,providers=memberChanged?{[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}}:null;await saveGroupPatch(id,patch,selections,filters,providers,nextId);
+      // 「全选」标记和选择一起提交：它决定宿主以后是否按整份模型库算本组。
+      const selectAllChanged=typeof groupSelectAllDrafts!=="undefined"&&groupSelectAllDrafts.has(id)&&groupSelectAllDrafts.get(id)!==(state.data?.groupModelSelectAll?.[id]===true);
+      const selections=memberChanged?{[id]:v.selected}:null,filters=memberChanged?{[id]:v.filters}:null,providers=memberChanged?{[id]:groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{}}:null,selectAll=selectAllChanged?{[id]:groupSelectAllDrafts.get(id)===true}:null;await saveGroupPatch(id,patch,selections,filters,providers,nextId,selectAll);
     }
   });
   function renderGroups() {

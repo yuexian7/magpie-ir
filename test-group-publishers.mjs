@@ -124,25 +124,25 @@ const filterLabel=head.children[1],allLabel=head.children[2],monthsInput=filterL
 assert.equal(filterLabel.children[0].checked,true,"默认启用最近模型过滤");
 assert.equal(monthsInput.value,"6");assert.equal(monthsInput.min,"1");assert.equal(monthsInput.max,"100");assert.equal(monthsInput.step,"1");
 assert.equal(allLabel.children[1].text,"全选");
-// 全选：只选当前 6 个月内的模型，并自动勾选所有相关供应商的自动添加；取消即全不选。
+// 全选：勾的是整份模型库（不只是当前过滤结果），并自动勾选所有相关供应商的自动添加；取消即全不选。
 dom.state.data.currentGroups.push({id:"ir-g2"});drafts.clear();providerDrafts.clear();
 dom.open({},"ir-g2");
 const head2=menu.children[0],allCheck=head2.children[2].children[0],filterCheck=head2.children[1].children[0];
 allCheck.checked=true;allCheck.handlers.change();
-assert.deepEqual([...drafts.get("ir-g2")].sort(),["pub-a/new","pub-b/x"],"全选只选过滤后可见的模型");
+assert.deepEqual([...drafts.get("ir-g2")].sort(),["pub-a/new","pub-a/old","pub-b/x"],"全选选的是整份模型库，不只是当前过滤结果");
 assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,true,"全选自动勾选供应商自动添加");
 assert.equal(providerDrafts.get("ir-g2")["pub-b"].enabled,true);
 assert.ok(providerDrafts.get("ir-g2")["pub-a"].known.includes("pub-a/old"),"自动添加快照仍记录该供应商全部现有模型");
 menu.children[1].children[0].children[0].children[1].handlers.click();
-assert.equal(menu.children[1].children[0].children[1].children[1].children[1].textContent.includes("pub-a/old"),false,"全选后过滤仍隐藏未选中的旧模型");
+assert.equal(menu.children[1].children[0].children[1].children[1].children[1].textContent.includes("pub-a/old"),false,"被过滤的旧模型仍不显示（过滤只管可见，不管勾选）");
 allCheck.checked=false;allCheck.handlers.change();
-assert.equal(drafts.get("ir-g2").length,0,"取消全选清空所有模型");
+assert.deepEqual([...drafts.get("ir-g2")],["pub-a/old"],"取消全选取消当前可见结果；被过滤隐藏的已选模型按原规则保留");
 assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,false,"取消全选同时取消自动添加");
 // 供应商勾选会联动自动添加，取消供应商勾选也会取消自动添加。
 const row2=menu.children[1].children[0].children[0];
 row2.children[0].checked=true;row2.children[0].handlers.change();
 assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,true,"供应商勾选自动勾选自动添加");
-assert.deepEqual([...drafts.get("ir-g2")].sort(),["pub-a/new"],"供应商勾选不包含过滤掉的旧模型");
+assert.deepEqual([...drafts.get("ir-g2")].sort(),["pub-a/new","pub-a/old"],"供应商勾选只补当前可见模型；旧模型已由顶部全选勾上，仍保留");
 const row2b=menu.children[1].children[0].children[0];
 row2b.children[0].checked=false;row2b.children[0].handlers.change();
 assert.equal(providerDrafts.get("ir-g2")["pub-a"].enabled,false,"供应商取消勾选自动取消自动添加");

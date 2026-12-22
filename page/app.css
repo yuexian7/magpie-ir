@@ -187,7 +187,12 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
    DOM 序号和视觉列序对不上，只能用 index.html 给的 .h-rate 类名选。 */
 .thead .h-rate { justify-content: center; text-align: center; }
 
-.prow, .mrow { --row-surface: var(--card); height: 32px; background: var(--row-surface); box-shadow: inset 0 -1px 0 var(--line-2); }
+  .prow, .mrow { --row-surface: var(--card); background: var(--row-surface); box-shadow: inset 0 -1px 0 var(--line-2); }
+  /* 供应商行的「名称 + 账号」要能折成两行，所以整行下限给到 1.5 行（48px = 32 × 1.5）：
+     字号缩到底还放不下时让文字折行、行自己长高，而不是把账号压成省略号。
+     模型行只有一行模型名，保持原来的固定高度。 */
+  .prow { min-height: 48px; }
+  .mrow { height: 32px; }
 .prow { cursor: pointer; }
 .prow.open { --row-surface: var(--raised); }
 .mrow { --row-surface: var(--subgrid); }
@@ -203,7 +208,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
    不只依赖底色深浅（深色下底色差更依赖这条线，#7）。 */
 .prow.open .pname { box-shadow: inset 2px 0 0 var(--accent), inset -1px 0 0 var(--line-2), inset 0 -1px 0 var(--line-2); }
 .h-balance { grid-column: 2; }
-.p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; padding: 0 8px 0 2px; text-align: left; }
+  .p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; min-height: 100%; padding: 0 8px 0 2px; text-align: left; }
 .p-toggle:focus-visible { outline-offset: -2px; }
 .pmeta { grid-column: span 3; display: flex; align-items: center; padding: 8px 12px; overflow: hidden; }
 .pmeta .qchip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -212,11 +217,13 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .caret { width: 14px; height: 14px; flex: none; color: var(--faint); transition: transform .18s; }
 .prow.open .caret { transform: rotate(90deg); color: var(--accent); }
 .pname .txt, .mname .txt { min-width: 0; display: flex; line-height: 1.5; }
-.pname .txt { flex-direction: row; align-items: baseline; gap: 6px; }
+  /* 名称和账号优先排一行；放不下就让账号掉到第二行，每行各自省略，
+     而不是把账号整个挤没。两项都是 nowrap，所以最多就是两行，行高自己会长到位。 */
+  .pname .txt { flex-direction: row; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .mname .txt { flex-direction: column; }
 /* 供应商名与账号同一行：名字放不下先由 JS 选小字号（.nm-md/.nm-sm），最后才省略；
    账号名中间省略保尾 4 位（JS midEllipsis），完整名在 title 里。 */
-.pname .nm { flex: 0 1 auto; min-width: 0; font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pname .nm { flex: 0 1 auto; min-width: 0; font-size: var(--table-emphasis-size); font-weight: 600; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 名字按估算宽度逐级缩字号；这些类只给供应商名用，别处不要复用。 */
 .pname .nm.nm-s1 { font-size: 12.5px; }
 .pname .nm.nm-s2 { font-size: 12px; }
@@ -225,7 +232,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .pname .nm.nm-s5 { font-size: 10.5px; }
 .pname .nm.nm-s6 { font-size: 10px; }
 /* 账号是可让位的次要信息：估算失手时它也自己省略，不会把名字挤没或溢出格子。 */
-.pname .acct { flex: 0 4 auto; min-width: 0; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pname .acct { flex: 0 4 auto; min-width: 0; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 能力指数：库值显示为普通值，人工值用主题色，星号只说明它是人工基准。 */
 .ability { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg-2); font-size: 12px; white-space: nowrap; }
 .ability:hover { border-color: var(--accent); }
@@ -297,8 +304,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .faint { color: var(--faint); }
 .mname { display: flex; align-items: center; padding: 2px 12px 2px 20px; box-shadow: inset 2px 0 0 var(--line-3), inset -1px 0 0 var(--line-2), inset 0 -1px 0 var(--line-2); }
 .mname .nmrow { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
-.mname .nm, .mname .id { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mname .id { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .mname .nm, .mname .id { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 模型名列优先给模型名：名字可长，ID 只是补充，空间不够时先被压成省略号。 */
+  .mname .nm { flex: 1 1 auto; min-width: 0; }
+  .mname .id { flex: 0 1 auto; min-width: 0; font-size: 12px; color: var(--muted); font-family: var(--mono); }
 .warnflag { font-size: 12px; color: var(--warn); white-space: nowrap; }
 .qchip { font-size: 12px; padding: 4px 5px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); white-space: nowrap; transition: background .14s; }
 .qchip:hover { background: color-mix(in oklab, var(--accent-soft), var(--accent) 12%); }
@@ -796,9 +805,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--accent); color:var(--accent); background:var(--accent-soft); justify-content:space-between; }
 .real-model-chip .txt { min-width:0; display:flex; flex-direction:row; flex-wrap:nowrap; align-items:baseline; gap:6px; flex: 1 1 auto; line-height: 1.4; }
 .real-model-chip .nm,.real-model-chip .id { display:block; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
-.real-model-chip .nm { flex: 0 1 auto; }
-/* ID 只是补充：名字优先，空间不够时 ID 先被压掉（收缩系数远大于名字），不留半截第二行。 */
-.real-model-chip .id { flex: 0 12 auto; min-width:0; max-width:52%; color:var(--muted); font-size:11px; }
+  .real-model-chip .nm { flex: 1 1 auto; }
+ /* ID 只是补充：名字优先，空间不够时 ID 先被压掉（收缩系数远大于名字），不留半截第二行。 */
+  /* 但别压成 0 宽：那样连省略号都画不出来，看起来像 ID 凭空消失。留够「几个字符 + …」。 */
+  .real-model-chip .id { flex: 0 12 auto; min-width:2.2em; max-width:52%; color:var(--muted); font-size:11px; }
 .model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
 #menu { max-height: min(70vh,540px); overflow:auto; overscroll-behavior:contain; }
 #menu.real-model-picker .tick { color:var(--good); font-weight:700; }

@@ -60,7 +60,7 @@ ok("近似标（近似）、IR 标（IR记录）、magpie 数据不标", app.inc
 ok("样本不足选择器文案", app.includes("请选择近似值") && app.includes("样本不足时后台按默认近似档（3 万 token / 额度）计算"));
 ok("免费模型立即显示绿色小标", app.includes('class="free-tag"') && app.includes("免费模型不消耗额度") && app.includes("applyOverridesToRows(); renderEndurance();"));
 ok("未知可用量占位文案精确", app.includes("∞（无限多）"));
-ok("未知到期占位文案精确", app.includes('class="expiry-empty">无</span>'));
+ok("没有最快过期时留空，不再写「无」", !app.includes('"expiry-empty">无'));
 ok("未知倍率显示无", app.includes("function rateCell(m)") && app.includes('<span class="mono dim">无</span>') && app.includes('m.rateSource === "library"'));
 ok("到期事件不再重复供应商原文", app.includes('class="expiry-event"') && app.includes('class="expiry-amount"') && app.includes('class="expiry-time ' ) && !app.includes('expiry-raw'));
 ok("24 小时内红色加粗、72 小时内橙色", app.includes('left <= 86400000 ? "expiry-danger" : left <= 259200000 ? "expiry-warning"') && /\.expiry-danger[^}]*font-weight:\s*700/.test(css));
