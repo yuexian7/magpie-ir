@@ -150,3 +150,43 @@ async function waitFor(fn, timeoutMs, label) {
 
   console.log('bridge watchdog wiring ok');
 }
+
+// --- 6. 端口被外来进程占着（回 401）时，守护进程要另找端口而不是永久卡住 ---
+{
+  const root = mkdtempSync(join(tmpdir(), 'ir-wd-foreign-'));
+  let squatter = null;
+  try {
+    const src = process.cwd(), skip = new Set(['node_modules', 'research', 'dist', '.git']);
+    cpSync(src, root, { recursive: true, filter: (from) => {
+      const rel = from.slice(src.length + 1);
+      if (!rel) return true;
+      const top = rel.split(/[\\/]/)[0];
+      if (skip.has(top)) return false;
+      if (/^test-.*\.mjs$/.test(rel)) return false;
+      return true;
+    } });
+    writeFileSync(join(root, '.ir-bridge-token'), 'our-token');
+
+    // 冒充一个「旧版本桥接」占着端口：它回 401，说明那不是我们的服务。
+    const { createServer } = await import('node:http');
+    const port = await freePort();
+    squatter = createServer((req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"ok":false}'); });
+    await new Promise((r) => squatter.listen(port, '127.0.0.1', r));
+    writeFileSync(join(root, '.ir-bridge-info.json'), JSON.stringify({ v: 1, url: 'http://127.0.0.1:' + port, token: 'our-token', pid: 999999, startedAt: 1, version: '0.0.1' }));
+
+    const before = await watchdogHealth(root);
+    assert.equal(before.alive, false, '401 说明端口上不是我们的服务，不能当成活着');
+    assert.equal(before.foreign, true, '要认出这是外来进程');
+
+    const result = await watchdogTick({ pluginDir: root, version: '9.9.9-test', port });
+    assert.equal(result.action, 'spawned', '应当绕开被占端口把服务拉起来');
+    assert.ok(result.port > port, '被占用的端口要跳过');
+    assert.equal((await watchdogHealth(root)).alive, true, '换端口后必须真的能应答');
+    console.log('bridge watchdog: survived a foreign listener on the preferred port');
+  } finally {
+    try { const info = readJSON(join(root, '.ir-bridge-info.json')); if (info?.pid && info.pid !== 999999) process.kill(Number(info.pid), 'SIGKILL'); } catch {}
+    if (squatter) await new Promise((r) => squatter.close(r));
+    await sleep(500);
+    for (let i = 0; i < 12; i++) { try { rmSync(root, { recursive: true, force: true }); break; } catch { await sleep(300); } }
+  }
+}
