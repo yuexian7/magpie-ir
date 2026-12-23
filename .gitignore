@@ -12,6 +12,10 @@ page/fp-progress.js
 .ir-bridge-info.json
 .ir-bridge-state.json
 .ir-bridge-avoid.json
+# 守护进程的锁、停止标记与桥接服务日志：都是本机运行时产物
+.ir-watchdog.json
+.ir-watchdog-stop
+.ir-bridge.log
 .ir-avoid.jsonl
 .ir-avoid.jsonl.*
 .ir-fp-service-*.json

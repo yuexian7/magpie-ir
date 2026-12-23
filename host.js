@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.4";
+const VERSION = "0.20.5";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -2147,6 +2147,7 @@ let bridgeLaunch = null;
 let bridgeModulePromise = null;
 let bridgeBooted = false;        // 本实例是否已经拉起过服务并读过状态
 let bridgeEverStarted = false;   // 这个插件目录里，桥接服务曾经成功跑起来过
+let bridgeWatchdog = false;      // 独立守护进程是否已经在跑（它不依赖本宿主存活）
 let bridgeMissing = false;       // 缺桥接组件：重试没意义，等用户重装插件
 let bridgeConnected = false;     // 缓存的连通状态（成功后不再发请求）
 let bridgePeer = "";
@@ -2318,6 +2319,22 @@ async function probeBridge(mod, epoch = null) {
 // 这个宿主实例就再也不会走 ensureBridge，桥接服务死了也只能等下次宿主
 // 重启。这正是之前「总是连接异常」的根因：服务在 00:33 掉了，宿主却只
 // 探活不重拉，直到三分钟后宿主重启才恢复。
+// 真正的「永远在线」靠的是下面这个独立守护进程：它由宿主拉起一次，之后
+// 自己每 3 秒探活、服务没了就重拉，完全不依赖宿主定时器——magpie 最小化
+// 到托盘、插件重载、甚至 magpie 退出，桥接都还在。宿主只负责确保它在跑。
+async function ensureBridgeWatchdog(mod, options) {
+  if (bridgeWatchdog) return true;
+  if (typeof mod.ensureWatchdog !== "function") return false;
+  const result = await mod.ensureWatchdog({
+    pluginDir: DIR,
+    version: VERSION,
+    magpieUrl: String(options?.magpieGateway || FP_GATEWAY),
+  });
+  bridgeWatchdog = result?.running === true;
+  log.op("bridge.watchdog", { running: bridgeWatchdog, pid: result?.pid || 0, started: result?.started === true, reason: result?.reason || "" });
+  return bridgeWatchdog;
+}
+
 async function startBridge(mod, options, epoch, started) {
   // 没有 runner ＝插件没装全，重试也没意义。但桥接服务可能正在跑
   // （上一版装的、或者服务已经在监听端口）：这时把它判成「永久缺失」
@@ -2387,6 +2404,9 @@ async function manageBridge(options, epoch = null, run = null, flags = null) {
       if (!bridgeBooted) {
         // 启动：缓存里的模型列表先发布；再拉起桥接服务并推设置。一个实例只做一次。
         await publishCachedCatalog(epoch);
+        // 先确保守护进程在跑：它才是「桥接永远在线」的保证。哪怕下面
+        // ensureBridge 这一拍失败，守护进程也会在几秒内把服务拉起来。
+        await ensureBridgeWatchdog(mod, options);
         const started = await mod.ensureBridge({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
         if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
         await startBridge(mod, options, epoch, started);
