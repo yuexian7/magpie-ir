@@ -83,7 +83,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.3";
+const VERSION = "0.20.4";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -2146,6 +2146,7 @@ const BRIDGE_RETRY_MS = 1000;
 let bridgeLaunch = null;
 let bridgeModulePromise = null;
 let bridgeBooted = false;        // 本实例是否已经拉起过服务并读过状态
+let bridgeEverStarted = false;   // 这个插件目录里，桥接服务曾经成功跑起来过
 let bridgeMissing = false;       // 缺桥接组件：重试没意义，等用户重装插件
 let bridgeConnected = false;     // 缓存的连通状态（成功后不再发请求）
 let bridgePeer = "";
@@ -2301,8 +2302,66 @@ async function probeBridge(mod, epoch = null) {
     await markBridgeOnline({ peer: status.peer, checkedAt: status.checkedAt, verifiedAt: status.verifiedAt, linkTest: status.linkTest }, epoch);
     return true;
   }
+  // 服务本身不在（进程死了 / 端口没人听）：把闩锁放开，让下一拍重新拉起。
+  // 只探活不重拉，桥接服务一旦掉线就只能等宿主重启——这就是之前「连不
+  // 上」持续好几分钟的原因。这里必须放开 bridgeBooted。
+  if (status && status.serviceUp === false) {
+    bridgeBooted = false;
+    log.op("bridge.service-down", { error: status.error || "本机桥接服务未运行" });
+  }
   await markBridgeOffline({ error: status?.error || "未连接", checkedAt: status?.checkedAt, phase: "disconnected" }, epoch);
   return false;
+}
+
+// 把桥接服务拉起来（或确认它已经在跑），并把设置推给它。
+// 关键在于「拉起失败绝不能把闩锁锁死」：一旦 bridgeBooted 变成 true，
+// 这个宿主实例就再也不会走 ensureBridge，桥接服务死了也只能等下次宿主
+// 重启。这正是之前「总是连接异常」的根因：服务在 00:33 掉了，宿主却只
+// 探活不重拉，直到三分钟后宿主重启才恢复。
+async function startBridge(mod, options, epoch, started) {
+  // 没有 runner ＝插件没装全，重试也没意义。但桥接服务可能正在跑
+  // （上一版装的、或者服务已经在监听端口）：这时把它判成「永久缺失」
+  // 会误伤，started.running 为 true 就说明服务其实活着。
+  if (started.reason === "missing_runner" && started.running !== true) {
+    bridgeMissing = true;
+    await publishBridge({ phase: "error", connected: false, error: "缺少本机桥接组件，请完整安装 IR 插件。" }, epoch);
+    log.op("bridge.missing-runner", {});
+    return false;
+  }
+  // 拉不起来：闩锁保持 false，下一拍还会再试。
+  if (started.running !== true) {
+    await publishBridge({ phase: "disconnected", connected: false, error: "本机桥接服务未运行；正在尝试重新启动" }, epoch);
+    log.op("bridge.start-failed", { reason: started.reason || "not-running" });
+    return false;
+  }
+  // 跑着的是上一版 IR 的桥接进程：协议可能已经变了，换成当前版本。
+  // 换版本时指纹任务会从磁盘快照迁移，测试不会作废。
+  if (started.needsRestart === true) {
+    const swapped = await mod.restartBridge?.({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
+    if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return false;
+    if (swapped?.running !== true) {
+      await publishBridge({ phase: "disconnected", connected: false, error: "本机桥接服务正在重启；正在尝试重新启动" }, epoch);
+      log.op("bridge.restart-failed", { reason: swapped?.reason || "not-running" });
+      return false;
+    }
+    log.op("bridge.restarted", { from: started.currentVersion || "", to: VERSION });
+  }
+  // 服务确实起来了。bridgeBooted 记的是「状态读过了」，不是「服务活着」：
+  // 服务之后死掉时，probeBridge 会把它清掉，下一拍重新走 ensureBridge。
+  bridgeBooted = true;
+  bridgeEverStarted = true;
+  bridgeService = { serviceStarted: started.started === true, running: started.running === true };
+  const settings = options?.settings || {};
+  const keywords = Array.isArray(settings.upstreamKeywords) ? settings.upstreamKeywords : [];
+  await mod.publishBridgeState({ pluginDir: DIR, configDir: options?.configDir || "", settings, keywords });
+  const st = await loadState();
+  bridgeTestedAt = Math.max(bridgeTestedAt, num(st.lastBridgeTestAt) || 0);
+  bridgeCatalogToken = Math.max(bridgeCatalogToken, num(st.lastFpCatalogToken) || 0);
+  logDirToken = Math.max(logDirToken, num(st.lastLogDirToken) || 0);
+  const cached = st.bridge && typeof st.bridge === "object" ? st.bridge : null;
+  // 上次宿主已经确认过「已连通」：直接认为已连通，不再发任何健康检查。
+  if (cached?.connected === true) await markBridgeOnline({ peer: cached.peer, checkedAt: num(cached.checkedAt) || num(cached.at) || Date.now() }, epoch);
+  return true;
 }
 
 async function manageBridge(options, epoch = null, run = null, flags = null) {
@@ -2318,7 +2377,9 @@ async function manageBridge(options, epoch = null, run = null, flags = null) {
   if (bridgeLaunch) return bridgeLaunch;
   // 未连通/列表没拿到时，boot、待办轮询和 1 秒定时器都会调到这里：距上次尝试
   // 不足 1 秒就等下一拍，免得调用方一多就把「1 秒重试」变成密集轰炸。
-  if (bridgeBooted && Date.now() - bridgeLastAttemptAt < BRIDGE_RETRY_MS) return;
+  // 这个节流必须无条件生效：掉线时每一拍都要探活 + 试着拉起服务，
+  // 两类请求各打一次，不节流的话一秒能打四五个请求，本机服务会被问爆。
+  if (Date.now() - bridgeLastAttemptAt < BRIDGE_RETRY_MS) return;
   bridgeLastAttemptAt = Date.now();
   const task = (async () => {
     try {
@@ -2328,24 +2389,7 @@ async function manageBridge(options, epoch = null, run = null, flags = null) {
         await publishCachedCatalog(epoch);
         const started = await mod.ensureBridge({ pluginDir: DIR, version: VERSION, magpieUrl: String(options?.magpieGateway || FP_GATEWAY) });
         if (pluginDisposed || (epoch != null && epoch !== activeHostEpoch)) return;
-        if (started.reason === "missing_runner") {
-          bridgeMissing = true;
-          await publishBridge({ phase: "error", connected: false, error: "缺少本机桥接组件，请完整安装 IR 插件。" }, epoch);
-          log.op("bridge.missing-runner", {});
-          return;
-        }
-        bridgeBooted = true;
-        bridgeService = { serviceStarted: started.started === true, running: started.running === true };
-        const settings = options?.settings || {};
-        const keywords = Array.isArray(settings.upstreamKeywords) ? settings.upstreamKeywords : [];
-        await mod.publishBridgeState({ pluginDir: DIR, configDir: options?.configDir || "", settings, keywords });
-        const st = await loadState();
-        bridgeTestedAt = Math.max(bridgeTestedAt, num(st.lastBridgeTestAt) || 0);
-        bridgeCatalogToken = Math.max(bridgeCatalogToken, num(st.lastFpCatalogToken) || 0);
-        logDirToken = Math.max(logDirToken, num(st.lastLogDirToken) || 0);
-        const cached = st.bridge && typeof st.bridge === "object" ? st.bridge : null;
-        // 上次宿主已经确认过「已连通」：直接认为已连通，不再发任何健康检查。
-        if (cached?.connected === true) await markBridgeOnline({ peer: cached.peer, checkedAt: num(cached.checkedAt) || num(cached.at) || Date.now() }, epoch);
+        await startBridge(mod, options, epoch, started);
       }
       // 1) 设置页点了「测试连通性」：才跑一次真实往返。
       if (testToken > bridgeTestedAt) {
@@ -2389,7 +2433,9 @@ async function bridgeRequestFailed(result, options, epoch = null) {
   const mod = await bridgeModule();
   if (!mod.bridgeConnectionFailed?.(result)) return false;
   const error = String(result?.error || "桥接请求失败");
-  bridgeBooted = true;
+  // 真实请求失败说明服务现在连不上：不放开闩锁，宿主就只会一直探活、
+  // 永远不去重新拉起服务。这正是「总是连接异常」的根因。
+  bridgeBooted = false;
   await markBridgeOffline({ error, phase: "disconnected" }, epoch);
   log.op("bridge.offline", { reason: error });
   if (options) scheduleBridgeRetry(options, epoch, null);
@@ -2398,6 +2444,27 @@ async function bridgeRequestFailed(result, options, epoch = null) {
 
 // 指纹任务启动前的连通等待：缓存已连通直接过；否则最多等 15 秒，期间沿用
 // 1 秒重试。超时还是原来那句提示。
+// 等桥接服务重新可用：服务不在时直接把它拉起来（不是只探活）。
+// 指纹测试掉线后的恢复就靠它——服务进程死了能自己回来。
+async function waitBridgeReady(epoch = null, timeoutMs = 30_000) {
+  const mod = await bridgeModule();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && !pluginDisposed && (epoch == null || epoch === activeHostEpoch)) {
+    // 先看服务在不在：不在就重新拉起。
+    const status = await mod.bridgeStatus({ pluginDir: DIR });
+    if (status?.serviceUp === false) {
+      bridgeBooted = false;   // 放开闩锁，下一拍 manageBridge 会重新 ensureBridge
+    }
+    if (status?.connected === true) {
+      bridgeBooted = true;
+      await markBridgeOnline({ peer: status.peer, checkedAt: status.checkedAt, verifiedAt: status.verifiedAt, linkTest: status.linkTest }, epoch);
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, BRIDGE_RETRY_MS));
+  }
+  return false;
+}
+
 async function waitBridgeConnected(epoch = null) {
   if (bridgeConnected) return true;
   if (!bridgeBooted) {
@@ -2500,7 +2567,14 @@ export function fingerprintStartupReady(now, deadline, optionsChangedAt, bun, re
 // 工作区开 3 个聊天会话执行。任务状态由常驻 bridge 进程保存；这里只负责发起、
 // 把进度写进 jobs.fingerprint、产出历史记录。宿主重启后会接着跟进同一个 token。
 let fpJobLoop = null;
-const FP_UI_POLL_MS = 700;
+const FP_UI_POLL_MS = 1000;   // 测试进度每秒问一次：够跟手，也不至于把本机服务问爆
+// 断线后允许自动恢复的时长。断线只是「暂时连不上」，不该马上把这次测试
+  // 判死——判死了用户就只能看着「已中断」。这段时间里 IR 会
+// 一直尝试重连，DIC 也会补发断线期间算好的结果。
+const FP_RESUME_WINDOW_MS = 10 * 60_000;
+
+// 断线期间每 1 秒重试一次连接。
+const sleepFp = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function fpModelOf(request) {
   const provider = String(request?.provider || "").trim().slice(0, 200);
@@ -2519,10 +2593,14 @@ function fpUiJob(job) {
     results: job.merged?.results || [], evidence: job.merged?.evidence || null,
     error: job.error || "", cancelRequested: job.cancelRequested === true, archive: job.archive || null,
     bankAt: job.bankAt || null, modelId: job.model?.model || "", modelName: job.model?.label || "",
-    providerId: job.model?.provider || "" };
+    providerId: job.model?.provider || "",
+    // 恢复中：不是终态。页面据此显示「连接中断，正在恢复…」而不是失败。
+    resuming: job.phase === "reconnecting" ? true : false,
+    // 上一次读到的进度：断线时保留，页面继续显示被中断的任务。
+    lastSeenAt: job.lastSeenAt || 0 };
 }
 
-// 进度与上一次写进 jobs 的内容没变就不写盘：轮询每 700ms 一次，但磁盘几乎不写。
+// 进度与上一次写进 jobs 的内容没变就不写盘：轮询每秒一次，但磁盘几乎不写。
 async function fpMirrorJob(job, hostEpoch) {
   const next = fpUiJob(job);
   const prev = jobsCache?.fingerprint || {};
@@ -2531,7 +2609,8 @@ async function fpMirrorJob(job, hostEpoch) {
     && Boolean(prev.cancelRequested) === Boolean(next.cancelRequested)
     && (prev.archive?.state || "") === (next.archive?.state || "")
     && JSON.stringify(prev.dialogue || []) === JSON.stringify(next.dialogue || []);
-  if (same && prev.phase !== "running") return;
+  // 「恢复中」和「运行中」都要持续写心跳：页面靠 beat 判断宿主是不是还活着。
+  if (same && prev.phase !== "running" && prev.phase !== "reconnecting") return;
   if (same && Date.now() - Number(prev.beat || 0) < 5000) return;
   await updateJob("fingerprint", { ...next, beat: Date.now() }, hostEpoch);
 }
@@ -2571,7 +2650,18 @@ async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
   const connected = await waitBridgeConnected(hostEpoch);
   if (!current()) return;
   if (!connected) return fail("本机 DSH 的「IR连接」（DIC）插件还没连通。请先在 DSH 设置里启用它并点「测试连通性」，再回来开始测试。");
-  const started = await mod.fpStart({ pluginDir: DIR, token, model, rounds });
+  let started = await mod.fpStart({ pluginDir: DIR, token, model, rounds });
+  if (!started.ok && mod.bridgeConnectionFailed?.(started)) {
+    // 连接类失败不判死：桥接服务可能正在重启。先等它起来再重发一次，
+    // 因为 fpStart 是幂等的（同一个 token 已经在跑就返回同一个任务）。
+    await bridgeRequestFailed(started, options, hostEpoch);
+    const revived = await waitBridgeReady(hostEpoch, 30_000);
+    if (!current()) return;
+    if (revived) {
+      started = await mod.fpStart({ pluginDir: DIR, token, model, rounds });
+      log.op("fingerprint.start-retry", { token, ok: started.ok === true });
+    }
+  }
   if (!started.ok || !started.job) {
     // 连不上桥接＝掉线：顺手把页面上的灯改回未连通（业务性失败不会）。
     await bridgeRequestFailed(started, options, hostEpoch);
@@ -2582,23 +2672,54 @@ async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
   let job = started.job;
   let cancelSent = false;
   let readFailures = 0;
+  // 断线起点：第一次读不到进度的时间。恢复窗口从这一刻开始算。
+  let offlineSince = 0;
+  let lastGoodJob = job;
   const deadline = Date.now() + rounds * 300_000 + 120_000;
   while (current()) {
     const live = await liveOptions();
     if (live && (num(live.irFingerprint?.token) || 0) !== token) { await mod.fpCancel({ pluginDir: DIR, token }); return; }
     if (live && num(live.irFingerprintCancel?.of) === token) cancelWanted = true;
-    await fpMirrorJob(job, hostEpoch);
-    if (job.phase !== "running") break;
+    // 断线期间不要把「恢复中」覆盖回「运行中」：页面上的提示要稳定。
+    await fpMirrorJob(offlineSince ? { ...lastGoodJob, phase: "reconnecting", lastSeenAt: lastGoodJob.lastSeenAt || Date.now() } : job, hostEpoch);
+    // 只有「running」和「reconnecting」是进行中；其余都是终态。
+    if (job.phase !== "running" && job.phase !== "reconnecting") break;
     if (cancelWanted && !cancelSent) { cancelSent = true; await mod.fpCancel({ pluginDir: DIR, token }); }
     if (Date.now() > deadline) { await mod.fpCancel({ pluginDir: DIR, token }); return fail("这次指纹测试超过时限，已请求停止。"); }
     await new Promise((r) => setTimeout(r, FP_UI_POLL_MS));
     const next = await mod.fpStatus({ pluginDir: DIR, token });
     if (!next.ok) {
       await bridgeRequestFailed(next, options, hostEpoch);
-      readFailures += 1; if (readFailures > 24) return fail("读不到本机桥接服务里的测试进度，这次测试已中断。"); continue;
+      // 读不到进度＝掉线。掉线不等于测试作废：桥接服务可能只是被重启了，
+      // 任务状态（0.20.4 起）会落盘并在服务重启后恢复；DIC 也会把断线期间
+      // 算好的结果补发回来。所以这里不判死，而是进入「恢复中」，保留进度，
+      // 一直尝试重连，直到恢复或超过恢复窗口。
+      readFailures += 1;
+      if (!offlineSince) offlineSince = Date.now();
+      if (Date.now() - offlineSince > FP_RESUME_WINDOW_MS) {
+        return fail("本机桥接服务长时间连不上，这次测试已中断。可以点「重试测试」再试一次。");
+      }
+      // 把上一次的进度原样留在页面上：被中断的任务要继续显示，不能消失。
+      await fpMirrorJob({ ...lastGoodJob, phase: "reconnecting", lastSeenAt: lastGoodJob.lastSeenAt || Date.now() }, hostEpoch);
+      await sleepFp(1000);
+      continue;
     }
-    if (!next.job) return fail("本机桥接服务里的这次测试不见了（服务可能已重启），请重新开始。");
-    readFailures = 0; job = next.job;
+    if (!next.job) {
+      // 服务在，但这次测试不在了：可能是服务重启后没能恢复（快照丢了）。
+      // 再给一次机会——下一拍如果桥接服务正在重启，读到的会是「还没起来」。
+      readFailures += 1;
+      if (!offlineSince) offlineSince = Date.now();
+      if (readFailures <= 3) { await sleepFp(1000); continue; }
+      if (Date.now() - offlineSince > FP_RESUME_WINDOW_MS) {
+        return fail("本机桥接服务里的这次测试不见了（服务可能已重启且没能恢复），请重新开始。");
+      }
+      await fpMirrorJob({ ...lastGoodJob, phase: "reconnecting", lastSeenAt: lastGoodJob.lastSeenAt || Date.now() }, hostEpoch);
+      await sleepFp(1000);
+      continue;
+    }
+    readFailures = 0; offlineSince = 0;
+    job = next.job;
+    lastGoodJob = { ...next.job, lastSeenAt: Date.now() };
   }
   if (!current()) return;
   const liveEnd = await liveOptions();

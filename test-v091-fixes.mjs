@@ -161,7 +161,9 @@ const SRC = dirname(fileURLToPath(import.meta.url));
 {
   const host = readFileSync(join(SRC, "host.js"), "utf8");
   const cancelAt = host.indexOf("cancelWanted = true");
-  const statusAt = host.indexOf("if (job.phase !== \"running\") break");
+  // 0.20.4 起：断线进入 "reconnecting"（恢复中）也算测试还在跑，所以
+  // 终态判定要同时排除 running 和 reconnecting 两种「还在跑」的阶段。
+  const statusAt = host.search(/if \(job\.phase !== "running" && job\.phase !== "reconnecting"\) break/);
   assert.equal(cancelAt > 0, true, "取消分支必须存在");
   assert.equal(statusAt > 0, true, "必须按阶段判断任务是否还在跑");
   assert.equal(/mod\.fpCancel\(/.test(host), true, "取消要真的通知本机桥接服务");

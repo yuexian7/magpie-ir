@@ -92,7 +92,8 @@ const SRC = dirname(fileURLToPath(import.meta.url));
   ok("日志行标签保留最小宽度", /\.set-row \.lbl \{[^}]*min-width: 12ch/.test(css));
   ok("日志值可以省略而不撑开", /\.set-row \.val \{[^}]*text-overflow: ellipsis/.test(css));
   ok("进度按请求显示", app.includes("已返回") && app.includes("个请求"));
-  ok("后台没回音时可取消且不会自动重试", app.includes("不会自动重试"));
+  // 0.20.4 起：断线会自动尝试恢复，页面不再说「不会自动重试」。
+  ok("后台没回音时可取消且断线会自动恢复", !app.includes("不会自动重试") && app.includes("连接中断，正在尝试恢复"));
   ok("取消有上限", app.includes("fpState.cancelTimer"));
 }
 

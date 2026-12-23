@@ -4328,7 +4328,7 @@
     try {
       ok = await confirmAction({
         title: "开始测试",
-        body: "将在本机 DSH 的默认工作区开 3 个聊天模式会话，用「" + (row.providerName || row.provider) + " / " + (row.name || row.model) + "」" + (effort ? "（思考档位 " + effort + "）" : "") + " 发 " + rounds + " 轮、共 " + (rounds * 3) + " 个数字题。会消耗该模型额度；同一轮的三个会话同时回答，下一轮在相同会话继续。测试完成后三个会话会直接归档，不会自动重试。",
+        body: "将在本机 DSH 的默认工作区开 3 个聊天模式会话，用「" + (row.providerName || row.provider) + " / " + (row.name || row.model) + "」" + (effort ? "（思考档位 " + effort + "）" : "") + " 发 " + rounds + " 轮、共 " + (rounds * 3) + " 个数字题。会消耗该模型额度；同一轮的三个会话同时回答，下一轮在相同会话继续。测试完成后三个会话会直接归档。连接中断时会自动尝试恢复，恢复后接着这次测试继续。",
         confirmLabel: "开始测试",
         focus: "cancel",
       });
@@ -4449,7 +4449,9 @@
     const job = state.jobs?.fingerprint || {};
     const bankJob = state.jobs?.fpbank || {};
     const bankBusy = bankJob.phase === "running";
-    const running = job.phase === "running" || fpState.cancelling;
+    // 「恢复中」也是进行中：断线的测试任务要继续显示，不能因为断了就消失。
+    const resuming = job.phase === "reconnecting";
+    const running = job.phase === "running" || resuming || fpState.cancelling;
     const records = state.fingerprints || [];
     const bankHead = '<span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
       '<button class="btn" type="button" data-fp-catalog-refresh title="重新向 DIC 获取模型列表并保存到本机">刷新模型列表</button>' +
@@ -4485,6 +4487,7 @@
     const jobLabel = jobModel ? ((jobModel.label || jobModel.model || "") + (jobModel.reasoningEffort ? " · 思考 " + jobModel.reasoningEffort : "")) : "";
     const progressText = () => {
       if (fpState.cancelling) return "正在取消，DIC 会中断当前回答并把三个会话归档…";
+      if (resuming) return "连接中断，正在尝试恢复…恢复后会自动接着这次测试继续（进度已保留）。";
       if (stage === "start") return "正在确认 IR连接 连通，并把请求模型、思考档位、测试内容交给 DIC…";
       if (stage === "bank") return "正在读取本地参考数据；普通测试不会联网更新。";
       if (stage === "open") return "DIC 正在默认工作区创建 3 个聊天模式会话…";
@@ -4496,7 +4499,7 @@
     const progress = running
       ? '<div class="fp-progress"><span class="fp-spin" aria-hidden="true"></span><span class="fp-progress-text">' + esc(progressText()) + '</span></div>'
       : job.phase === "cancelled" ? '<div class="fp-progress"><span class="dim">上次测试已取消</span></div>'
-      : ["error", "timeout"].includes(job.phase) ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + ' <span>不会自动重试。</span><button class="btn" id="fpRetry" type="button">重试测试</button></div>' : "";
+      : ["error", "timeout"].includes(job.phase) ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + ' <button class="btn" id="fpRetry" type="button">重试测试</button></div>' : "";
     const dialogue = Array.isArray(job.dialogue) ? job.dialogue : [];
     const dialogueHtml = dialogue.length ? '<div class="fp-dialogue"><h3>测试内容与结果（' + dialogue.length + ' 条）</h3>' + dialogue.map((d) => {
       const name = { running: "等待回答", done: "已返回", failed: "未成功", cancelled: "已中断", queued: "排队中" }[d.state] || "准备中";
@@ -4508,7 +4511,7 @@
     box.innerHTML =
       '<section class="fp-card">' +
         '<div class="fp-head"><h2>模型指纹</h2><div class="fp-head-side">' + bankHead + '</div></div>' +
-        '<p class="setting-note">通过本机 DSH 的「IR连接」（DIC）插件测试：IR 把所选模型、思考档位和测试内容交给 DIC，DIC 在默认工作区开 3 个聊天模式会话作答，回答原样交回，由本地参考库比对。每轮 3 个请求，默认 1 轮，可设 2–3 轮并在同一会话继续；全部结束后三个会话直接归档。会消耗额度，失败不自动重试。测试前不会改动 magpie 的任何配置。</p>' +
+      '<p class="setting-note">通过本机 DSH 的「IR连接」（DIC）插件测试：IR 把所选模型、思考档位和测试内容交给 DIC，DIC 在默认工作区开 3 个聊天模式会话作答，回答原样交回，由本地参考库比对。每轮 3 个请求，默认 1 轮，可设 2–3 轮并在同一会话继续；全部结束后三个会话直接归档。会消耗额度。连接中断时会自动尝试恢复，恢复后接着这次测试继续（进度已保留）；确实失败后可以点「重试测试」再试一次。测试前不会改动 magpie 的任何配置。</p>' +
         '<div class="fp-controls">' +
           '<label class="fp-field">模型（DSH）<select id="fpModel">' + optionsHtml + '</select></label>' +
           '<label class="fp-field">思考档位<select id="fpEffort"' + (efforts.length ? "" : " disabled") + '>' + effortOptions + '</select></label>' +

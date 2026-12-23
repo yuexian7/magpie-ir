@@ -1136,3 +1136,80 @@ DSH真实403原因：缺少connection.authentication注入；Desktop owner Peer�
 - 给「有独立 worker 进程」的任务排查失败，先看 worker 自己的日志，不要只看宿主的 pid/锁判断——宿主看到的只是「进程没了」。
 - 任何「周期性采样写入状态」的模块都必须按「信息量」去重，不能只按时间戳；否则上限会被噪声吃光，保留策略形同虚设。
 - `vm` 切片执行宿主函数时，切片起点之前的函数不在作用域里，调用它们要么把切片点前移，要么 `typeof` 保护。
+
+---
+
+## 0.20.4 指纹测试断线可续与桥接自愈
+
+### 「为什么总是连接异常」——真正的根因
+
+用户看到的是：指纹测试报「读不到本机桥接服务里的测试进度，这次测试已中断。不会自动重试。」，而且**老是**连接异常。
+
+先把现场摆出来。2026-12-23 08:33（本机日志用 UTC，即 00:33）的 `.ir-log.txt`：
+
+```
+00:33:00.859 [op] bridge.offline {"reason":"bridge-unreachable"}
+00:33:01.869 [op] bridge.disconnected {"error":"本机桥接服务未运行；打开本插件后会自动启动"}
+00:33:02.347 [op] bridge.disconnected {"error":"bridge-unreachable"}
+00:33:02.879 [op] bridge.disconnected {"error":"本机桥接服务未运行；打开本插件后会自动启动"}
+... 交替打到 00:33:18
+00:33:18.492 [op] job.fingerprint {"phase":"error", ...}
+```
+
+这两条文案交替出现，说明两件事同时在发生：`bridgeStatus()` 读不到 `/v1/health`（→「本机桥接服务未运行」），`fpStatus()` 连不上（→`bridge-unreachable`）。**桥接服务进程真的死了**，端口没人听。不是 DIC 掉线，不是心跳超时，更不是网络抖动。
+
+那为什么三分钟都没恢复？看 `host.js` 的结构：
+
+```
+let bridgeBooted = false;   // 「一次性闩锁」
+
+async function manageBridge(...) {
+  ...
+  if (!bridgeBooted) {
+    const started = await mod.ensureBridge(...);   // ← 拉起服务只在这里
+    bridgeBooted = true;                          // ← 置 true 之后再不复位
+  }
+  ...
+  if (!bridgeConnected) await probeBridge(mod, epoch);  // ← 掉线后只探活
+}
+```
+
+`bridgeBooted` 一旦为 true，`ensureBridge` 就再也不会被调用。服务死了以后，宿主退化成「每秒问一次『服务在吗』，得到『不在』，然后继续问」——**没有任何人负责把服务重新拉起来**。
+
+日志能对上：00:33 之后**再没有出现过任何一次拉起动作**，整整三分钟只有 `bridge.offline` / `bridge.disconnected` 刷屏；直到 00:36:30 magpie 重启了插件宿主，新宿主的 `bridgeBooted` 又是 false，`ensureBridge` 才终于执行，桥接服务重新起来（pid 19160，`startedAt=1797986190014`），`bridge.connected` 才回来。
+
+两个加剧因素：
+
+1. **版本漂移被忽略**。旧 `ensureBridge` 发现跑着的进程版本 ≠ 当前 IR 版本时，只 `return { running: true, needsRestart: true }`，调用方直接忽略——旧进程继续服务，两边协议对不上话。
+2. **三种故障混成一种**。「服务没了」「服务在但拒绝请求」「服务在、DIC 没心跳」以前都只返回 `connected: false`。宿主分不清，就没法决定要不要重拉。
+
+### 修法
+
+**桥接服务侧**：
+
+* `startBridge()`（新函数，从 `manageBridge` 里抽出来）只在服务真的起来时才置 `bridgeBooted = true`；拉不起来保持 false，下一拍再试。
+* `bridgeStatus()` 增加 `serviceUp`。`false`＝服务进程没了；`true` 但未连通＝服务在、DIC 没心跳，**不能**去重拉。
+* `health()` 区分 `unreachable`（连不上，进程可能死了）和 `refused`（连上了但拒绝，进程活着）。服务回 503 时不再当成「服务没了」去重拉——重拉换不来什么，只会打断正在跑的代理请求。
+* `restartBridge()`：版本漂移时停旧起新。指纹任务随磁盘快照迁移，测试不作废。
+* `missing_runner` 只在服务也没跑起来时才判「插件没装全」；服务活着就继续用。
+
+**指纹任务侧**：
+
+* `FP_UI_POLL_MS` 700 → 1000（每秒问一次进度）。
+* 掉线不再当场判死：以前 `readFailures > 24`（约 17 秒）就 `fail()`。现在进入 `phase: "reconnecting"`，保留 `lastGoodJob`，页面继续显示被中断的任务。恢复窗口 `FP_RESUME_WINDOW_MS = 10 分钟`。
+* 循环顶部写盘时要用 `offlineSince` 判断，否则会把「恢复中」覆盖回「运行中」，页面提示会一闪一闪。
+* `fpStart` 连接类失败时先等桥接服务恢复（最多 30 秒）再重发——`fpStart` 幂等（同一个 token 已经在跑就返回同一个任务），不会重复开测试。
+* 任务状态落盘 `.ir-fp-job.json`（`lib/fp-job-store.mjs`，原子写）。`fp-broker` 增加 `store` 注入、`persist()`、`restore()`。**恢复时 `step.id` 原样保留**——这是 DIC 补发能被接受的前提。
+
+**DIC 侧**（`dsh-ir-connect` 0.4.1）：
+
+* `runStep` 里 archive 结果原来**先删缓存再发送**：`fpResult` 抛错（桥接不可达）时结果就永久丢了。改成发送成功后才删。
+* 未确认的结果落盘 outbox（`~/.dsh/ir-connect/fp-outbox.json`），插件重载也不丢。
+* `pump()` 开头先 `flushOutbox()` 补发积压结果，再 `fpPoll()` 领新步骤。
+
+### 以后注意（防回归）
+
+* **「服务活着」和「服务在响应」是两件事**。`ensureBridge` 的返回值要区分开：进程活着但拒绝请求时，重拉是负作用（打断在跑的代理请求）。
+* **一次性闩锁要有人复位**。任何「只在第一次做」的标记，必须有一条明确的复位路径，否则它会把自愈能力永久关掉。
+* **跨进程恢复要保住标识**。任何需要对方补发结果的协议，重启后必须保留原始 id，否则对端补发的东西会被当成过期的丢掉。
+* **判死前先问「能不能恢复」**。断线是暂时状态，不是终态；直接判死会让用户看着「已中断，不会自动重试」。

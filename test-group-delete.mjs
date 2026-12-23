@@ -42,5 +42,8 @@ assert.ok(box.innerHTML.includes('data-group-delete="ir-new2"'));assert.ok(!box.
 assert.ok(app.includes("data-batch-delete"));
 vm.runInNewContext(app.slice(app.indexOf("  function applyConfirmedGroupDeletes("),app.indexOf("  // 把新数据并进来"))+";this.cleanConfirmed=applyConfirmedGroupDeletes",ui);
 ui.state.jobs.groupsEdit={phase:"done",deletedIds:["ir-new2"]};ui.state.data.currentGroups=structuredClone(original.groups);ui.cleanConfirmed();assert.equal(ui.state.data.currentGroups.some(g=>g.id==="ir-new2"),false,"reopened page cleans completed delete without notification");
-assert.ok(app.includes("state.data = d;\n    applyConfirmedGroupDeletes();"));assert.ok(app.includes("state.jobs = merged;\n      applyConfirmedGroupDeletes();"));
+// 只匹配逻辑、不匹配换行：page/app.js 在 Windows 上是 CRLF，按 \n 写死
+// 会永远匹配不上（这个断言在 0.20.3 的干净 HEAD 上就已经失败了）。
+const flat = app.replace(/\r\n/g, "\n");
+assert.ok(flat.includes("state.data = d;\n    applyConfirmedGroupDeletes();"));assert.ok(flat.includes("state.jobs = merged;\n      applyConfirmedGroupDeletes();"));
 console.log("group delete: persistence, backup, IR isolation, dependency/compact protection, state cleanup, token dedupe, cancel/duplicate and stale-data feedback PASS");

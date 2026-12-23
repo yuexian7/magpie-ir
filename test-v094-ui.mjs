@@ -64,7 +64,8 @@ for (const phase of ['error', 'timeout']) {
   state.jobs.fingerprint = { token: state.options.irFingerprint.token, phase, error: '<failed>' };
   render();
   assert.match(box.innerHTML, /id="fpRetry"/);
-  assert.match(box.innerHTML, /不会自动重试/);
+  // 0.20.4 起不再宣称「不会自动重试」：断线会自动恢复。
+  assert.doesNotMatch(box.innerHTML, /不会自动重试/);
   assert.match(box.innerHTML, /&lt;failed>/);
 }
 
