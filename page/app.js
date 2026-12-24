@@ -1729,10 +1729,8 @@
     const spend = spendVal != null ? '<span class="mono" title="' + esc(sampTitle("消耗额度")) + '">' + esc(fmtNumCell(spendVal, cn)) + "</span>"
       : m.type === "free" ? '<span class="mono" title="免费模型不消耗额度">0</span>'
       : '<span class="dim" title="没有可用的样本数据">—</span>';
-    // 缓存命中率跟在 token 数同一行（行高固定，不再上下两行）。
-    const cacheSub = (!sampFrom || sampFrom === "self") && m.tokens > 0 && m.cacheHit != null ? ' <span class="dim">命中 ' + esc(fmtPct(m.cacheHit)) + "</span>" : "";
-    const tok = tokVal != null ? '<span class="perv"><span class="mono" title="' + esc(sampTitle("消耗 token")) + '">' + esc(fmtTok(tokVal, cn)) + "</span>" + cacheSub + "</span>"
-      : m.type === "free" && finite(m.tokens) && m.tokens > 0 ? '<span class="perv"><span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span>" + cacheSub + "</span>"
+    const tok = tokVal != null ? '<span class="perv"><span class="mono" title="' + esc(sampTitle("消耗 token")) + '">' + esc(fmtTok(tokVal, cn)) + "</span></span>"
+      : m.type === "free" && finite(m.tokens) && m.tokens > 0 ? '<span class="perv"><span class="mono">' + esc(fmtTok(m.tokens, cn)) + "</span></span>"
       : '<span class="dim" title="没有可用的样本数据">—</span>';
     const { total } = modelWindows(r, m, cn);
     const freeTag = m.type === "free" ? '<span class="free-tag" title="免费模型，不消耗额度">免费</span>' : "";
