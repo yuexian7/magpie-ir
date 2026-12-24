@@ -1,4 +1,4 @@
-// Rank routing contract: complete library, independent dimensions, canonical dedupe, competition ties.
+// Rank routing contract: recent-year library, independent dimensions, canonical dedupe, competition ties.
 import assert from "node:assert/strict";
 import { rankModelLibrary, isRankingVariant } from "../lib/ability-ranks.mjs";
 import { ABILITY_SOURCES, abilityRankValue, abilityValue, libraryAbilityScores } from "../lib/ability-sources.mjs";
@@ -21,6 +21,22 @@ const ranked = rankModelLibrary({ models: [
 const byId = Object.fromEntries(ranked.models.map((m) => [m.id, m]));
 const ranks = (id) => byId[id].abilityRanks;
 assert.deepEqual(ranks("blank"), {}, "missing every dimension leaves no ranks");
+// Only models released in the last 365 days take rank positions. Undated legacy
+// cache entries remain rankable; future releases cannot occupy a position yet.
+const rankNow = Date.parse("2026-12-24T00:00:00Z");
+const windowed = rankModelLibrary({ models: [
+  model("recent", { releaseDate: "2026-06-01", abilityIndex: 100 }),
+  model("boundary", { releaseDate: "2025-12-24", abilityIndex: 90 }),
+  model("old", { releaseDate: "2025-12-23", abilityIndex: 95 }),
+  model("future", { releaseDate: "2027-01-01", abilityIndex: 99 }),
+  model("undated", { abilityIndex: 80 }),
+] }, { now: rankNow });
+const windowRanks = Object.fromEntries(windowed.models.map((m) => [m.id, m.abilityRanks.abilityIndex]));
+assert.equal(windowRanks.recent, 1, "recent models rank first");
+assert.equal(windowRanks.boundary, 2, "the 365-day boundary is included");
+assert.equal(Object.hasOwn(windowed.models.find((m) => m.id === "old").abilityRanks, "abilityIndex"), false, "older than one year has no rank");
+assert.equal(Object.hasOwn(windowed.models.find((m) => m.id === "future").abilityRanks, "abilityIndex"), false, "future release has no rank");
+assert.equal(windowRanks.undated, 3, "undated legacy cache keeps its previous rankability");
 for (const source of Object.keys(ABILITY_SOURCES)) {
   for (const [id, m] of Object.entries(byId)) {
     const present = libraryAbilityScores(m)[source] != null;
@@ -134,9 +150,9 @@ for (const mode of ["ability", "intelligence"]) {
   assert.deepEqual(commitGroupPlans({ groups: [] }, [plan], {}, { rows: explicitRows, library: variantLibrary }).snapshots[plan.id], explicit);
 }
 
-// Rank boundaries: <=15 strong, 16..40 mid, >40 weak by default.
+// Rank boundaries: <=20 strong, 21..40 mid, >40 weak by default.
 const classification = normalizeClassification();
-assert.deepEqual([15, 16, 40, 41].map((abilityRank) => abilityTier({ abilityRank }, classification)), ["strong", "mid", "mid", "weak"]);
+assert.deepEqual([20, 21, 40, 41].map((abilityRank) => abilityTier({ abilityRank }, classification)), ["strong", "mid", "mid", "weak"]);
 assert.equal(abilityTier({ abilityRank: 20 }, { ...classification, strong: 20, strongEqual: false }), "mid");
 assert.equal(abilityTier({ abilityRank: 40 }, { ...classification, weakEqual: true }), "weak");
 assert.equal(abilityTier({ intelligence: 100 }, classification), null, "legacy numeric score is never a rank tier");

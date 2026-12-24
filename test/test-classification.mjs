@@ -11,15 +11,15 @@ import { modelMetrics } from "../lib/model-library.mjs";
 import { rankModelLibrary } from "../lib/ability-ranks.mjs";
 import { auditTree } from "../lib/middleware-audit.mjs";
 const defaults = C.normalizeClassification();
-assert.deepEqual(defaults, {strong:15,weak:40,pricey:0.2,cheap:0.03,abilityMode:"rank",profiles:{rank:{strong:15,weak:40,strongEqual:true,weakEqual:false},score:{strong:85,weak:70,strongEqual:true,weakEqual:false}},strongEqual:true,weakEqual:false,priceyEqual:true,cheapEqual:true,priceySource:"cacheRead",cheapSource:"cacheRead"});
+assert.deepEqual(defaults, {strong:20,weak:40,pricey:0.2,cheap:0.03,abilityMode:"rank",profiles:{rank:{strong:20,weak:40,strongEqual:true,weakEqual:false},score:{strong:85,weak:70,strongEqual:true,weakEqual:false}},strongEqual:true,weakEqual:false,priceyEqual:true,cheapEqual:true,priceySource:"cacheRead",cheapSource:"cacheRead"});
 const ranked20={...defaults,strong:20};
 const browser = new Function("window", readFileSync("page/classification.js", "utf8") + ";return window.IRClassification;")({});
 for (const score of [0,6.99,20,20.01,40,40.01,100,null,NaN]) for (const strongEqual of [true,false]) for (const weakEqual of [true,false]) {
   const c={...defaults,strongEqual,weakEqual}; const x={abilityRank:score};
   assert.equal(C.abilityTier(x,c),browser.abilityTier(x,c));
 }
-assert.equal(C.abilityTier({abilityRank:15}),"strong");
-assert.equal(C.abilityTier({abilityRank:16}),"mid");
+assert.equal(C.abilityTier({abilityRank:20}),"strong");
+assert.equal(C.abilityTier({abilityRank:21}),"mid");
 assert.equal(C.abilityTier({abilityRank:40}),"mid");
 assert.equal(C.abilityTier({abilityRank:41}),"weak");
 assert.equal(C.abilityTier({abilityRank:20},ranked20),"strong");
@@ -27,10 +27,10 @@ assert.equal(C.abilityTier({abilityRank:20},{...ranked20,strongEqual:false}),"mi
 assert.equal(C.abilityTier({abilityRank:40},{...defaults,weakEqual:true}),"weak");
 assert.equal(C.abilityTier({abilityRank:0}),null,"rank zero is missing, never strong");
 assert.equal(C.abilityTier({intelligence:100}),null,"legacy ability score never classifies");
-assert.equal(C.normalizeClassification({strong:80,weak:70}).strong,15,"legacy score settings migrate to rank defaults");
+assert.equal(C.normalizeClassification({strong:80,weak:70}).strong,20,"legacy score settings migrate to rank defaults");
 assert.equal(C.normalizeClassification({strong:80,weak:70}).weak,40);
 assert.equal(C.normalizeClassification({strong:5,weak:10,abilityMode:"rank"}).strong,5);
-assert.equal(C.normalizeClassification({strong:5.5,weak:10,abilityMode:"rank"}).strong,15);
+assert.equal(C.normalizeClassification({strong:5.5,weak:10,abilityMode:"rank"}).strong,20);
 for (const price of [0,0.03,0.03001,0.19999,0.2,1,null,NaN]) for (const priceyEqual of [true,false]) for (const cheapEqual of [true,false]) {
   const c={...defaults,priceyEqual,cheapEqual}; const x={type:"paid",price};
   assert.equal(C.priceTier(x,c),browser.priceTier(x,c));
@@ -116,14 +116,14 @@ const body=app.slice(app.indexOf("  function classificationInput("),app.indexOf(
 let classificationDraft=null; const elements={"[data-classification-save]":{hidden:true},"#classificationSummary":{textContent:""}};
 const draftApi = new Function("$","classificationConfig","sameValue", "classificationDraft", "classificationSaving",body+";return { input:classificationInput, draft:()=>classificationDraft };")(s=>elements[s],()=>defaults,(a,b)=>JSON.stringify(a)===JSON.stringify(b),null,null);
 const input=(key,value)=>draftApi.input({target:{closest:()=>({dataset:{classification:key},value})}});
-input("strong","14"); assert.equal(draftApi.draft().strong,14); assert.equal(defaults.strong,15); assert.equal(elements["[data-classification-save]"].hidden,false);
-input("strong","15"); assert.equal(elements["[data-classification-save]"].hidden,true);
+input("strong","19"); assert.equal(draftApi.draft().strong,19); assert.equal(defaults.strong,20); assert.equal(elements["[data-classification-save]"].hidden,false);
+input("strong","20"); assert.equal(elements["[data-classification-save]"].hidden,true);
 const markupSrc=app.slice(app.indexOf("  function classificationSettingsHtml("),app.indexOf("\n  function classificationInput("));
 let uiDraft=null, uiSaving=null;
 const uiApi=new Function("classificationConfig","sameValue","esc","classificationDraft","classificationSaving",markupSrc+";return { html:classificationSettingsHtml, setDraft:v=>{uiDraft=v} };")(()=>defaults,(a,b)=>JSON.stringify(a)===JSON.stringify(b),String,uiDraft,uiSaving);
 const cleanMarkup=uiApi.html();
 assert.ok(cleanMarkup.includes('data-classification-save hidden'),"clean classification settings hide the save button");
-assert.ok(cleanMarkup.includes('value="15"')&&cleanMarkup.includes('value="40"')&&cleanMarkup.includes('value="0.2"')&&cleanMarkup.includes('value="0.03"'),"rank defaults are visible in the classification settings");
+assert.ok(cleanMarkup.includes('value="20"')&&cleanMarkup.includes('value="40"')&&cleanMarkup.includes('value="0.2"')&&cleanMarkup.includes('value="0.03"'),"rank defaults are visible in the classification settings");
 assert.ok(cleanMarkup.includes('缓存读取价')&&cleanMarkup.includes('输入价')&&cleanMarkup.includes('输出价'),"both price sources are selectable");
 uiDraft={...defaults,strong:14};
 const dirtyMarkup=new Function("classificationConfig","sameValue","esc","classificationDraft","classificationSaving",markupSrc+";return classificationSettingsHtml();")(()=>defaults,(a,b)=>JSON.stringify(a)===JSON.stringify(b),String,uiDraft,null);

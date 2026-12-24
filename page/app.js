@@ -3336,7 +3336,7 @@
       return;
     }
     const deferred = new Set(preview.deferred || []);
-    // 能力列：分数和全库名次一起显示（例如 90/排名1）。只看名次不知道分差，
+    // 能力列：分数和最近一年名次一起显示（例如 90/排名1）。只看名次不知道分差，
     // 只看分数不知道排第几；缺一项时只显示另一项，两项都没有才是未知。
     const previewAbilityCell = (info) => {
       const source = ABILITY_SOURCE_LABELS[abilitySource] || ABILITY_SOURCE_LABELS.abilityIndex;
@@ -3344,8 +3344,8 @@
       if (!finite(score) && !finite(rank)) return '<span class="dim">—</span>';
       const scoreText = finite(score) ? groupAbilityScoreText(score) : "";
       const text = finite(score) && finite(rank) ? scoreText + "/排名" + rank : scoreText || "排名" + rank;
-      const hint = finite(score) && finite(rank) ? "分数 " + scoreText + "，全库排名 " + rank
-        : finite(score) ? "分数 " + scoreText + "，没有全库排名" : "没有分数，只有全库排名 " + rank;
+      const hint = finite(score) && finite(rank) ? "分数 " + scoreText + "，最近一年排名 " + rank
+        : finite(score) ? "分数 " + scoreText + "，没有最近一年排名" : "没有分数，只有最近一年排名 " + rank;
       return '<span title="' + esc(source + "：" + hint + "。名次越小越优") + '">' + esc(text) + "</span>";
     };
     const mkRow = (idx, k, final, origin) => {
@@ -3389,7 +3389,7 @@
       note +
       ruleSections + fallbackSection + deferredSection +
       '<p class="rp-note">依次连接各规则默认展开的子规则 4、「剩余顺序」与「暂时暂停使用」，就是整个路由组的最终顺序。前三条子规则依次缩小候选，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
-      '<p class="rp-note">最后一列按这个组的能力来源同时显示分数和名次，例如「90/排名1」：斜线前是分数，总能力指数的分数就是续航页显示的那个值（含人工分）；斜线后是全库排名，名次越小越优。缺一项就只显示另一项。</p>' +
+      '<p class="rp-note">最后一列按这个组的能力来源同时显示分数和名次，例如「90/排名1」：斜线前是分数，总能力指数的分数就是续航页显示的那个值（含人工分）；斜线后是最近 1 年发布模型中的排名，名次越小越优。缺一项就只显示另一项。</p>' +
       '<p class="rp-note">预览按模型逐个计算；magpie 运行时以供应商为单位选择账号与上游，不能在供应商内指定具体模型。最终请求使用哪个模型由供应商配置决定。</p>' +
       '<p class="rp-note">magpie 路由组页面对插件方案不会运行本插件策略，只按成员的列出顺序显示；那里的顺序不是这里的实际顺序。实际顺序由本页按当前额度数据临时计算，刷新后可能变化。</p>';
     if (previewState.locked) det.innerHTML += '<p class="rp-note">这是从路由组页打开的预览：只显示当前这个组和它的路由方式；成员按 magpie 里已保存的组成员计算，页面上没保存的模型勾选不会体现在这里。</p>';
@@ -4905,10 +4905,10 @@
     };
     return '<section class="set-group classification-group"><div class="set-group-head"><h2>模型分类与强弱判定</h2><button class="btn primary" type="button" data-classification-save' + (dirty || classificationSaving ? "" : " hidden") + (classificationSaving ? " disabled" : "") + ">" + (classificationSaving ? "保存中…" : "保存") + "</button></div>" +
       '<div class="set-group-body"><div class="classification-mode" role="group" aria-label="模型强弱判定方式"><span>强弱模型设置方式</span><button type="button" data-classification-mode="rank" aria-pressed="' + !scoreMode + '" class="' + (!scoreMode ? "on" : "") + '">按排名</button><button type="button" data-classification-mode="score" aria-pressed="' + scoreMode + '" class="' + (scoreMode ? "on" : "") + '">按分数</button></div>' +
-      (scoreMode ? '<p class="setting-note classification-defaults">分数默认：强模型 ≥85，弱模型 &lt;70。</p>' : '<p class="setting-note classification-defaults">排名默认：强模型 ≤15，弱模型 &gt;40。</p>') +
+      (scoreMode ? '<p class="setting-note classification-defaults">分数默认：强模型 ≥85，弱模型 &lt;70。</p>' : '<p class="setting-note classification-defaults">排名默认：强模型 ≤20，弱模型 &gt;40；只对最近 1 年发布的模型排名。</p>') +
       row("strong", scoreMode ? "强模型分数" : "强模型排名", false, false) + row("weak", scoreMode ? "弱模型分数" : "弱模型排名", true, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
       '<p class="setting-note" id="classificationSummary">' + (dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。") + "</p>" +
-      '<p class="setting-note">按排名或按所选模型维度的分数判定强、弱；两种模式分别保存阈值，切换不会丢失。中间范围为中能力。向强的方向包含分界，向弱的方向不包含分界：排名强 ≤15、弱 &gt;40；分数强 ≥85、弱 &lt;70。贵与便宜可分别选价格来源，两边同时命中时归为贵。缺少所选维度或价格的模型归为未知，免费模型始终归为便宜。贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
+      '<p class="setting-note">按排名或按所选模型维度的分数判定强、弱；两种模式分别保存阈值，切换不会丢失。排名只统计最近 1 年发布的模型，更早发布的模型不参与排名；发布日期来自模型库接口。中间范围为中能力。向强的方向包含分界，向弱的方向不包含分界：排名强 ≤20、弱 &gt;40；分数强 ≥85、弱 &lt;70。贵与便宜可分别选价格来源，两边同时命中时归为贵。缺少所选维度或价格的模型归为未知，免费模型始终归为便宜。贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
   }
   function classificationInput(e) {
     const el = e.target.closest("[data-classification]");

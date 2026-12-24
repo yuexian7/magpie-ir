@@ -19,7 +19,7 @@ eq("accountSmartest 名称", MODEL_FILTER.accountSmartest.name, "各账户只留
 // 序号：0 便宜且强、1 中等、2 昂贵且弱、3 完全没有价格和能力数据。
 const infos = {
   m0: { type: "freePlan", price: 0.01, intelligence: 80, abilityRanks: { abilityIndex: 15 } },
-  m1: { type: "freePlan", price: 0.1, intelligence: 75, abilityRanks: { abilityIndex: 16 } },
+  m1: { type: "freePlan", price: 0.1, intelligence: 75, abilityRanks: { abilityIndex: 21 } },
   m2: { type: "freePlan", price: 0.6, intelligence: 50, abilityRanks: { abilityIndex: 41 } },
   m3: { type: "freePlan" },
 };
