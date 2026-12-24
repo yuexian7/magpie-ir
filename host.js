@@ -84,7 +84,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.21.2";
+const VERSION = "0.22.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -2629,6 +2629,8 @@ function fpUiJob(job) {
     providerId: job.model?.provider || "",
     // 恢复中：不是终态。页面据此显示「连接中断，正在恢复…」而不是失败。
     resuming: job.phase === "reconnecting" ? true : false,
+    // 单题重试进行中时指向被重试的那一格，页面据此只把这一行显示为「重试中」。
+    retrying: job.retrying || null,
     // 上一次读到的进度：断线时保留，页面继续显示被中断的任务。
     lastSeenAt: job.lastSeenAt || 0 };
 }
@@ -2645,7 +2647,8 @@ async function fpMirrorJob(job, hostEpoch) {
   // 「恢复中」和「运行中」都要持续写心跳：页面靠 beat 判断宿主是不是还活着。
   if (same && prev.phase !== "running" && prev.phase !== "reconnecting") return;
   if (same && Date.now() - Number(prev.beat || 0) < 5000) return;
-  await updateJob("fingerprint", { ...next, beat: Date.now() }, hostEpoch);
+  // 新一次测试或测试进度不含单题重试状态：清掉上一轮留下的 retry 标记。
+  await updateJob("fingerprint", { ...next, retry: null, beat: Date.now() }, hostEpoch);
 }
 
 async function manageFingerprint(options, run, hostEpoch, hostSignal) {
@@ -2758,26 +2761,101 @@ async function runFingerprintJob({ options, token, hostEpoch, hostSignal }) {
   const liveEnd = await liveOptions();
   if (liveEnd && (num(liveEnd.irFingerprint?.token) || 0) !== token) return;
   // 先写历史再发布终态：页面看到 done 时指纹历史已经可读。
-  if (job.phase === "done") {
-    if (job.merged) {
-      const { fingerprintRecord } = await import("./lib/fingerprint.mjs");
-      const record = fingerprintRecord({
-        providerId: job.model.provider, account: job.model.reasoningEffort ? "思考档位 " + job.model.reasoningEffort : "",
-        modelId: job.model.model, modelName: job.model.label || job.model.model,
-        rounds: job.rounds, decision: job.merged.decision, prediction: job.merged.prediction,
-        predictionName: job.merged.predictionName, evidence: job.merged.evidence, results: job.merged.results,
-        samples: (job.dialogue || []).map((d) => ({ ok: d.ok === true, error: d.error || null, numbers: d.numbers || 0,
-          expected_count: d.expected_count || 0, ms: d.ms || 0 })),
-        bankAt: job.bankAt || null, error: job.error || null,
-      });
-      const { mutateHistory } = await import("./lib/fp-mailbox.mjs");
-      await mutateHistory(DIR, (records) => [{ ...record, requestToken: token, reasoningEffort: job.model.reasoningEffort || "" },
-        ...records.filter((r) => r?.requestToken !== token)].slice(0, FP_HISTORY));
-      await publishFingerprints(true);
-    }
-  }
+  if (job.phase === "done") await publishFingerprintRecord(job, token);
   await fpMirrorJob(job, hostEpoch);
   await markFingerprintDone(token, hostEpoch);
+}
+
+// 把一次指纹任务的最终状态写成历史记录。单题重试结束后也走这里——同一个
+// requestToken 的记录原地替换（沿用原来的 at，页面的记录标识不会变）。
+async function publishFingerprintRecord(job, token) {
+  if (!job?.merged) return false;
+  const { fingerprintRecord } = await import("./lib/fingerprint.mjs");
+  const { mutateHistory } = await import("./lib/fp-mailbox.mjs");
+  let written = null;
+  await mutateHistory(DIR, (records) => {
+    const prev = records.find((r) => r?.requestToken === token) || null;
+    const record = fingerprintRecord({
+      providerId: job.model.provider, account: job.model.reasoningEffort ? "思考档位 " + job.model.reasoningEffort : "",
+      modelId: job.model.model, modelName: job.model.label || job.model.model,
+      rounds: job.rounds, decision: job.merged.decision, prediction: job.merged.prediction,
+      predictionName: job.merged.predictionName, evidence: job.merged.evidence, results: job.merged.results,
+      samples: (job.dialogue || []).map((d) => ({ ok: d.ok === true, error: d.error || null, numbers: d.numbers || 0,
+        expected_count: d.expected_count || 0, ms: d.ms || 0, round: d.round, slot: d.slot, interrupted: d.interrupted || "" })),
+      bankAt: job.bankAt || null, error: job.error || null,
+    });
+    written = { ...record, at: prev?.at || record.at, requestToken: token, reasoningEffort: job.model.reasoningEffort || "" };
+    return [written, ...records.filter((r) => r?.requestToken !== token)].slice(0, FP_HISTORY);
+  });
+  await publishFingerprints(true);
+  return Boolean(written);
+}
+
+// 单题重试：页面把 irFpRetry（seq/token/round/slot）写进 options，宿主在这里
+// 发起、跟进进度，结束后原地刷新同一条指纹历史。
+let fpRetryLoop = null;
+const FP_RETRY_DEADLINE_MS = 180_000;
+async function manageFpRetry(options, run, hostEpoch, hostSignal) {
+  const request = options?.irFpRetry;
+  const seq = num(request?.seq) || 0;
+  if (!seq || hostEpoch !== activeHostEpoch || hostSignal.aborted) return;
+  if (fpRetryLoop) return;
+  const task = (async () => {
+    const st = await loadState();
+    if (seq <= (num(st.lastFpRetrySeq) || 0)) return;
+    await runFpRetryJob({ request, seq, hostEpoch, hostSignal });
+  })().catch((err) => log.warn("fingerprint retry failed", { msg: err?.message }))
+    .finally(() => { if (fpRetryLoop === task) fpRetryLoop = null; });
+  fpRetryLoop = task;
+}
+
+async function runFpRetryJob({ request, seq, hostEpoch, hostSignal }) {
+  const current = () => hostEpoch === activeHostEpoch && !hostSignal.aborted;
+  const token = num(request?.token), round = num(request?.round), slot = num(request?.slot);
+  const retry = (state, extra = {}) => ({ seq, state, round, slot, ...extra });
+  const consumed = async () => { await mutateState((s) => { s.lastFpRetrySeq = Math.max(num(s.lastFpRetrySeq) || 0, seq); }); };
+  const fail = async (message) => {
+    if (current()) await updateJob("fingerprint", { token, retry: retry("error", { error: String(message).slice(0, 400) }) }, hostEpoch);
+    await consumed();
+  };
+  if (!token || !Number.isFinite(round) || !Number.isFinite(slot)) return fail("重试请求不完整，请重新选择这道题。");
+  const mod = await import("./lib/bridge-host.mjs");
+  let started = await mod.fpRetry({ pluginDir: DIR, token, round, slot });
+  if (!started.ok && mod.bridgeConnectionFailed?.(started)) {
+    // 桥接可能正在重启：等它起来再发一次，和开始测试时的处理一致。
+    await bridgeRequestFailed(started, null, hostEpoch);
+    const revived = await waitBridgeReady(hostEpoch, 30_000);
+    if (!current()) return;
+    if (revived) started = await mod.fpRetry({ pluginDir: DIR, token, round, slot });
+  }
+  if (!started.ok || !started.job) {
+    if (started.error === "fingerprint_busy") return fail("这次测试还在进行中（或另一道题正在重试），等它结束后再试。");
+    if (started.error === "fingerprint_job_missing") return fail("桥接服务里已经没有这次测试了，请重新开始测试。");
+    return fail("重试没能开始：" + String(started.error || "未知原因"));
+  }
+  let job = started.job;
+  let readFailures = 0;
+  const deadline = Date.now() + FP_RETRY_DEADLINE_MS;
+  while (current() && Date.now() < deadline) {
+    await updateJob("fingerprint", { token, ...fpUiJob(job), retry: retry("running") }, hostEpoch);
+    if (job.phase !== "running") break;
+    await sleepFp(FP_UI_POLL_MS);
+    const next = await mod.fpStatus({ pluginDir: DIR, token });
+    if (!next.ok || !next.job) {
+      // 单次抖动不当失败：和整次测试的监控一样，连续读不到才收尾。
+      readFailures += 1;
+      if (readFailures <= 5) continue;
+      return fail("重试过程中读不到测试进度，请稍后再试。");
+    }
+    readFailures = 0;
+    job = next.job;
+  }
+  if (!current()) return;
+  if (job.phase !== "done") return fail(job.error || "重试没有完成，请稍后再试。");
+  await publishFingerprintRecord(job, token);
+  await updateJob("fingerprint", { token, ...fpUiJob(job), retry: retry("done") }, hostEpoch);
+  await consumed();
+  log.op("fingerprint.retry", { token, round, slot, decision: job.merged?.decision || "" });
 }
 
 // 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
@@ -3150,6 +3228,7 @@ export default function IntelligentRoutingPlugin(input, options) {
     // 指纹与参考库是分钟级的：manageFingerprint / manageFpBank 只做判断，
     // 真正的请求在后台跑，绝不 await 进 boot（否则版本文件不更新，页面一直转）。
     await manageFingerprint(opts, run, hostEpoch, hostAbort.signal);
+    await manageFpRetry(opts, run, hostEpoch, hostAbort.signal);
     await manageFingerprintAction(opts);
     await manageFpBank(opts, run);
     await manageCompressRule(opts, run);
@@ -3211,7 +3290,11 @@ export default function IntelligentRoutingPlugin(input, options) {
 
   // 指纹测试的进度要跟得紧一些：常驻 bridge 里存着每一轮的结果，
   // 这里只在有未完成 token 时启动一个后台循环（manageFingerprint 自己判重）。
-  const fingerprintWatch = setInterval(() => { if (!disposed) void manageFingerprint(opts, run, hostEpoch, hostAbort.signal); }, 700);
+  const fingerprintWatch = setInterval(() => {
+    if (disposed) return;
+    void manageFingerprint(opts, run, hostEpoch, hostAbort.signal);
+    void manageFpRetry(opts, run, hostEpoch, hostAbort.signal);
+  }, 700);
   if (fingerprintWatch.unref) fingerprintWatch.unref();
   timers.push(fingerprintWatch);
 

@@ -69,6 +69,21 @@ for (const phase of ['error', 'timeout']) {
   assert.match(box.innerHTML, /&lt;failed>/);
 }
 
+// A failed question is shown as failed with a per-question retry button; only
+// after the whole test is done (DIC will delete that question's old session).
+state.jobs.fingerprint = { token: state.options.irFingerprint.token, phase: 'done', stage: 'done', round: 1, rounds: 1,
+  dialogue: [
+    { round: 1, slot: 0, state: 'done', answer: '1 2 3', numbers: 3, expected_count: 3, prompt: 'q0', ok: true },
+    { round: 1, slot: 1, state: 'failed', error: '回复超过输出上限（1500 token）已中断，回答不符合格式', prompt: 'q1', ok: false, numbers: 0, expected_count: 3 },
+  ] };
+render();
+assert.match(box.innerHTML, /data-fp-retry="1:1"/, 'failed question offers retry');
+assert.doesNotMatch(box.innerHTML, /data-fp-retry="1:0"/, 'answered question has no retry');
+assert.match(box.innerHTML, /回复超过输出上限/);
+assert.match(box.innerHTML, /<details class="fp-turn" open>/, 'failed row is expanded');
+// 恢复失败态，供下面的「整次重试」用例使用。
+state.jobs.fingerprint = { token: state.options.irFingerprint.token, phase: 'error', error: '<failed>' };
+
 // A cancelled confirmation starts nothing.
 approve = false;
 const oldToken = state.options.irFingerprint.token;

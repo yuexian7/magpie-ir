@@ -12,6 +12,38 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-24：指纹输出上限、单题重试与思考档位（0.22.0）
+
+用户要求：
+
+> IR插件模型指纹页，测试时为了防止有些模型陷入死循环一直在输出，DIC侧设置一个回复输出上限（比如1500token）和超时上限（比如1分钟内无任何输出），超过上限后自动中断任务并检测结果是否符合格式，不符合直接返回错误原因给IR侧。IR侧这边如果收到错误结果，这道题直接显示失败，并显示“重试”的按钮，重试可以在这道题上重新发送测试请求，DIC收到后会自动删除旧的错误会话并新建一个新的进行测试。
+> 思考档位为什么都是默认？？获取DSH的模型列表时肯定要把思考档位也拿过来啊。
+> 改完上传GitHub
+
+### 思考档位全部「默认」的根因
+
+- DIC 的目录一直按 DSH `LlmModelReasoningInfo` 上报 `efforts: [{ id, name }]`、`defaultEffort`；页面也按对象消费。
+- IR 的 `lib/fp-catalog.mjs` 在落盘前用 `strings()` 过滤 `efforts`，只保留字符串、把对象全部丢掉，于是缓存里 `efforts` 恒为空，页面只剩一个禁用的「默认」。
+- 修复：`normalizeCatalog` 保留对象（最多 12 个），并把旧缓存的裸字符串兼容成 `{id,name}`；`test-fp-catalog-cache` / `test-bridge-cache` 同步断言对象往返。
+
+### 输出上限与格式自检（DIC）
+
+- 每个指纹会话的 `AgentOptions` 加 `maxTokens: 1500`（`FingerprintHost` 的 `options.maxTokens` 可覆盖），不再靠事后截字符串。
+- 空闲看门狗 `FP_IDLE_MS = 60_000`：订阅 `agent/assistant-stream`，任何 `text-delta` / 推理 / 工具增量都重置计时；到点先结算再 `agent.cancel({kind:"user"})`。原 240 秒整轮硬上限保留兜底。
+- 被 `max-tokens` 截断或空闲中断的回合先做格式自检 `checkAnswerFormat(text, expected)`：只允许 1–355 的整数列表（分隔符 `,` / 中文逗号 / 空白 / 换行，可被一对 ``` 围栏包住），数字个数不少于 `expected`。合格返回 `ok:true + interrupted`，否则 `ok:false` 并把「超限/无输出 + 具体格式问题」写进 `error`。
+- 被中断的回合通常没有完整 `assistant/message`，部分文本只能从流式增量里累计；这就是额外订阅 `agent/assistant-stream` 的原因。
+
+### 单题重试（两边协议）
+
+- IR broker 新增 `kind:"retry"` 步骤：`{ id, kind, jobId, round, slot, prompt, expected, model, sessionId }`；只允许整次测试 `phase=done` 且该题 `ok=false` 时受理，一次只允许一道题重试；超过 180 秒没有结果的 retry 步骤视为过期，可换新 `step.id` 再来。
+- DIC 收到 retry：只删除本实例确实拥有的旧会话（未知/已归档的 id 忽略），按 `step.model` 新建**一次性会话**（同样带 `maxTokens`），答题后无论成败立即删除；返回 `{ kind:"retry", ok:true, round, slot, result:{ slot, sessionId, ok, text, error, ms, interrupted? } }`。只有基础设施失败才 `ok:false`，IR 把该题保持失败并可再次重试。
+- IR 收到 retry 结果：只替换这一格，重新对全部有效输出做 `detector.analyze`，再用 `mergeAnalyses` 重算合并结果；`requestsDone` 不变。
+- 宿主新增 `irFpRetry = { seq, token, round, slot }` 动作：`manageFpRetry` 拉起 `runFpRetryJob`，每 700ms 跟随 `fpStatus` 镜像进度，结束后 `publishFingerprintRecord` 原地替换同一 `requestToken` 的历史记录（沿用原 `at`），再写 `retry:{seq,state:"done"}` 让页面收尾；`lastFpRetrySeq` 落盘保证重启不重复执行。
+- 页面：失败题与失败样本各带「重试」，失败行自动展开并直接显示错误原因；重试期间该行显示「重试中…」与进度文案，完成后重新读 `fingerprints.js` 刷新结果。
+- 顺带把 `dialogue` 的 `interrupted` 传下去，页面注明「被输出上限截断 / 空闲超时中断」。
+- 新增 `test-fp-retry.mjs`（broker 步骤、替换、重算、再次失败、过期保护）与 UI 断言；完整回归 142/143，`test-rules.mjs` 仍是实时额度数据反算偏差（改动前即失败）。
+
+
 ## 2026-12-22：指纹页模型目录不显示（0.19.1）
 
 用户反馈：已经连通，但指纹测试的测试模型列表不显示。

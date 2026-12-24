@@ -789,6 +789,9 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .fp-turn summary, .fp-dialogue summary { cursor: pointer; font-size: 12px; color: var(--fg-2); }
 .fp-turn summary *, .fp-dialogue summary * { cursor: pointer; }
 .fp-turn p, .fp-dialogue p { cursor: text; }
+.fp-turn-wrap { display: flex; align-items: flex-start; gap: 8px; padding: 2px 0; }
+.fp-turn-wrap .fp-turn { flex: 1; min-width: 0; }
+.fp-retry { flex: none; padding: 2px 10px; font-size: 11px; line-height: 1.6; }
 .fp-history-main, .fp-history-row { cursor: pointer; }
 .fp-history-main { flex: 1; display: grid; grid-template-columns: 132px minmax(0, 1.4fr) minmax(0, 1fr) 60px; gap: 12px; align-items: center; padding: 8px 4px; background: none; border: 0; text-align: left; font-size: 12px; color: var(--fg-2); }
 .fp-history-main .when { color: var(--muted); font-variant-numeric: tabular-nums; }

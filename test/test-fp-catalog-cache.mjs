@@ -16,7 +16,9 @@ const view = (providers) => ({ at: 12345, providers });
 
 // ── 规整：只留页面认识的字段，坏条目丢掉 ─────────────────────
 check("normalize keeps known fields", JSON.stringify(normalizeCatalog([{ id: "p", name: "P", junk: 1, models: [{ id: "m", name: "M", efforts: ["low", 7], defaultEffort: "low", junk: 2 }] }]))
-  === JSON.stringify([{ id: "p", name: "P", models: [{ id: "m", name: "M", efforts: ["low"], defaultEffort: "low" }] }]));
+  === JSON.stringify([{ id: "p", name: "P", models: [{ id: "m", name: "M", efforts: [{ id: "low", name: "low" }], defaultEffort: "low" }] }]));
+check("normalize keeps effort objects", JSON.stringify(normalizeCatalog([{ id: "p", models: [{ id: "m", efforts: [{ id: "minimal", name: "极小" }, { id: "high", name: "高" }] }] }]))
+  === JSON.stringify([{ id: "p", name: "", models: [{ id: "m", name: "", efforts: [{ id: "minimal", name: "极小" }, { id: "high", name: "高" }], defaultEffort: "" }] }]));
 check("normalize drops nameless entries", normalizeCatalog([{ name: "no id" }, null, 7, { id: "ok", models: [null, { id: "" }] }]).length === 1);
 check("normalize non-array is empty", normalizeCatalog(undefined).length === 0);
 check("catalogView defaults", JSON.stringify(catalogView(null)) === JSON.stringify({ at: 0, providers: [] }));
@@ -30,14 +32,14 @@ const wroteEmpty = await writeFpCatalog(dir, view([]));
 check("empty providers is not persisted", wroteEmpty === null && existsSync(file) === false);
 
 // ── 写入 + 回读 ─────────────────────────────────────────────
-const good = view([{ id: "p1", name: "P1", models: [{ id: "m1", name: "M1", efforts: ["low", "high"], defaultEffort: "low" }] }]);
+const good = view([{ id: "p1", name: "P1", models: [{ id: "m1", name: "M1", efforts: [{ id: "low", name: "低" }, { id: "high", name: "高" }], defaultEffort: "low" }] }]);
 const saved = await writeFpCatalog(dir, good, 777);
 check("write returns the stored view", saved && saved.at === 12345 && saved.savedAt === 777 && saved.providers[0].id === "p1");
 const disk = JSON.parse(readFileSync(file, "utf8"));
 check("on-disk shape is {at, providers, savedAt}", JSON.stringify(Object.keys(disk).sort()) === JSON.stringify(["at", "providers", "savedAt"]));
 check("on-disk savedAt recorded", disk.savedAt === 777);
 const back = await readFpCatalog(dir);
-check("roundtrip at/providers", back.at === 12345 && back.providers[0].models[0].efforts.length === 2 && back.providers[0].models[0].defaultEffort === "low");
+check("roundtrip at/providers", back.at === 12345 && back.providers[0].models[0].efforts.length === 2 && back.providers[0].models[0].efforts[1].name === "高" && back.providers[0].models[0].defaultEffort === "low");
 check("no tmp files remain after write", readdirSync(dir).filter((n) => n.endsWith(".tmp")).length === 0);
 
 // ── 空列表不会覆盖已有缓存 ──────────────────────────────────

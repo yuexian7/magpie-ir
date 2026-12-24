@@ -102,12 +102,13 @@ function parseData() {
 // ── 1) 本地 catalog 缓存纯函数 ────────────────────────────────
 const catMod = await import(pathToFileURL(join(WORK, "lib", "fp-catalog.mjs")).href);
 eq("normalize strips extra fields", catMod.normalizeCatalog([{ id: "p", name: "名", junk: 1, models: [{ id: "m", name: "M", efforts: ["low"], junk: 2 }] }]),
-  [{ id: "p", name: "名", models: [{ id: "m", name: "M", efforts: ["low"], defaultEffort: "" }] }]);
+  [{ id: "p", name: "名", models: [{ id: "m", name: "M", efforts: [{ id: "low", name: "low" }], defaultEffort: "" }] }]);
 eq("empty list stays empty", catMod.normalizeCatalog("nope"), []);
 eq("empty providers write nothing", await catMod.writeFpCatalog(WORK, { at: 1, providers: [] }), null);
 eq("no cache file yet", existsSync(join(WORK, ".ir-fp-catalog.json")), false);
 eq("read unset cache is empty view", await catMod.readFpCatalog(WORK), { at: 0, providers: [] });
-const saved = await catMod.writeFpCatalog(WORK, { at: 4242, providers: [{ id: "p9", name: "P9", models: [{ id: "m9", efforts: ["high"] }] }] }, 5000);
+const saved = await catMod.writeFpCatalog(WORK, { at: 4242, providers: [{ id: "p9", name: "P9", models: [{ id: "m9", efforts: [{ id: "high", name: "高" }] }] }] }, 5000);
+eq("effort objects survive the cache", saved.providers[0].models[0].efforts, [{ id: "high", name: "高" }]);
 ok("write returns saved view", saved && saved.at === 4242 && saved.savedAt === 5000 && saved.providers[0].id === "p9");
 const cachedView = await catMod.readFpCatalog(WORK);
 eq("cache roundtrip", [cachedView.at, cachedView.providers[0].models[0].defaultEffort], [4242, ""]);

@@ -4164,6 +4164,7 @@
     confirming: false,
     open: null,
     cancelling: false,
+    retrying: null,
   };
   function fpCatalog() {
     const cat = fpCatalogBest();
@@ -4398,6 +4399,45 @@
     }
     await fpStart();
   }
+  // 单题重试：把 seq/token/round/slot 写进 options，宿主让 DIC 删掉这道题的
+  // 旧错误会话、新建会话重发同一道题；这里 bounded 轮询 jobs 快照等结果。
+  async function fpRetryQuestion(round, slot) {
+    const job = state.jobs?.fingerprint || {};
+    if (!job.token || job.phase !== "done" || fpState.retrying) return;
+    const seq = Date.now();
+    const key = Number(round) + ":" + Number(slot);
+    fpState.retrying = key;
+    state.options = { ...state.options, irFpRetry: { seq, token: Number(job.token), round: Number(round), slot: Number(slot) } };
+    renderFingerprint();
+    try {
+      await flushSave(false);
+      toast("已请求重试这道题：DIC 会删除旧会话并新建会话重新作答…");
+      const deadline = Date.now() + 150000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        let snap = null;
+        try { snap = await readJobsSnapshot(); } catch { continue; }
+        const next = snap?.fingerprint;
+        if (!next) continue;
+        state.jobs = { ...state.jobs, fingerprint: next };
+        if (state.tab === "fingerprint") renderFingerprint();
+        const retry = next.retry;
+        if (retry && Number(retry.seq) === seq) {
+          if (retry.state === "error") { toast("重试失败：" + (retry.error || "未知原因"), "bad"); return; }
+          if (retry.state === "done") {
+            await loadFingerprints();
+            if (state.tab === "fingerprint") renderFingerprint();
+            toast("这道题已重试完成");
+            return;
+          }
+        }
+      }
+      toast("重试还在等待结果，稍后再看看，或再点一次重试", "bad");
+    } finally {
+      fpState.retrying = null;
+      if (state.tab === "fingerprint") renderFingerprint();
+    }
+  }
   // 取消正在跑的测试：取消意图写进 options，宿主轮询时看到就会请求 DIC 中断并归档。
   function fpCancel() {
     const job = state.jobs?.fingerprint || {};
@@ -4519,6 +4559,10 @@
       if (stage === "start") return "正在确认 IR连接 连通，并把请求模型、思考档位、测试内容交给 DIC…";
       if (stage === "bank") return "正在读取本地参考数据；普通测试不会联网更新。";
       if (stage === "open") return "DIC 正在默认工作区创建 3 个聊天模式会话…";
+      if (stage === "retry") {
+        const r = job.retrying;
+        return r ? "正在重试第 " + r.round + " 轮 · 题 " + (Number(r.slot) + 1) + "：DIC 已删除旧的错误会话，正在新建会话重新作答…" : "正在重试这道题…";
+      }
       if (stage === "ask") return "第 " + round + " / " + rounds + " 轮 · DIC 正在 3 个聊天会话里作答 · 已完成 " + answered + " / " + asked + " 个请求" + (jobLabel ? " · " + jobLabel : "");
       if (stage === "archive") return "比对完成，IR 已通知 DIC 结束，正在归档三个会话…";
       if (stage === "done") return "测试结束";
@@ -4529,12 +4573,22 @@
       : job.phase === "cancelled" ? '<div class="fp-progress"><span class="dim">上次测试已取消</span></div>'
       : ["error", "timeout"].includes(job.phase) ? '<div class="fp-error">测试失败：' + esc(job.error || "未知错误") + ' <button class="btn" id="fpRetry" type="button">重试测试</button></div>' : "";
     const dialogue = Array.isArray(job.dialogue) ? job.dialogue : [];
+    // 单题重试只对「整次测试已结束、这一题确实失败」的行提供：DIC 会删掉
+    // 这题的旧错误会话、新建一个同模型会话重发同一道题。
+    const retryingKey = job.retrying ? job.retrying.round + ":" + job.retrying.slot : (fpState.retrying || "");
+    const canRetryQuestion = job.phase === "done" && Boolean(job.token);
     const dialogueHtml = dialogue.length ? '<div class="fp-dialogue"><h3>测试内容与结果（' + dialogue.length + ' 条）</h3>' + dialogue.map((d) => {
-      const name = { running: "等待回答", done: "已返回", failed: "未成功", cancelled: "已中断", queued: "排队中" }[d.state] || "准备中";
+      const name = d.state === "done" && d.interrupted
+        ? (d.interrupted === "max-tokens" ? "已返回（被输出上限截断）" : "已返回（空闲超时中断）")
+        : ({ running: "等待回答", done: "已返回", failed: "未成功", cancelled: "已中断", queued: "排队中" }[d.state] || "准备中");
       const answer = d.state === "done" ? (d.answer || "（空回答）") : (d.error || name);
-      return '<details class="fp-turn"><summary>第 ' + esc(d.round) + ' 轮 · 题 ' + (Number(d.slot) + 1) + ' · ' + name + '</summary>' +
+      const key = d.round + ":" + d.slot;
+      const retryButton = d.state === "failed" && canRetryQuestion
+        ? '<button class="btn fp-retry" type="button" data-fp-retry="' + esc(key) + '"' + (retryingKey ? " disabled" : "") + ' title="删除这道题的旧错误会话并新建会话重新作答">' + (retryingKey === key ? "重试中…" : "重试") + '</button>'
+        : "";
+      return '<div class="fp-turn-wrap"><details class="fp-turn"' + (d.state === "failed" ? " open" : "") + '><summary>第 ' + esc(d.round) + ' 轮 · 题 ' + (Number(d.slot) + 1) + ' · ' + name + '</summary>' +
         '<p><b>测试内容：</b>' + esc(d.prompt || "") + '</p>' +
-        '<p><b>测试结果：</b>' + esc(answer) + '</p></details>';
+        '<p><b>测试结果：</b>' + esc(answer) + '</p></details>' + retryButton + '</div>';
     }).join("") + '</div>' : "";
     box.innerHTML =
       '<section class="fp-card">' +
@@ -4570,7 +4624,18 @@
         button +
         '</div>';
     }).join("");
-    const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
+    // 失败样本也能直接重试：只有当前这次测试（token 相同）且整次已结束时才给按钮。
+    const job = state.jobs?.fingerprint || {};
+    const canRetrySample = job.phase === "done" && record.requestToken && Number(job.token) === Number(record.requestToken);
+    const retryingKey = job.retrying ? job.retrying.round + ":" + job.retrying.slot : (fpState.retrying || "");
+    const samples = (record.samples || []).map((s) => {
+      const key = s.round + ":" + s.slot;
+      const retry = !s.ok && canRetrySample && Number.isInteger(s.round) && Number.isInteger(s.slot)
+        ? '<button class="btn fp-retry" type="button" data-fp-retry="' + esc(key) + '"' + (retryingKey ? " disabled" : "") + ' title="删除这道题的旧错误会话并新建会话重新作答">' + (retryingKey === key ? "重试中…" : "重试") + '</button>'
+        : "";
+      const note = s.ok ? "已返回 " + s.numbers + " 个数字" + (s.interrupted === "max-tokens" ? "（被输出上限截断）" : s.interrupted === "idle" ? "（空闲超时中断）" : "") : s.error || "失败";
+      return '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(note) + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>' + retry;
+    }).join("");
     return '<section class="fp-card">' +
       '<div class="fp-head"><h2>测试结果</h2><span class="dim">' + esc(fmtTime(record.at) || "") + ' · ' + esc(record.modelName || record.modelId) + (record.reasoningEffort ? ' · 思考档位 ' + esc(record.reasoningEffort) : "") + ' · ' + esc(fpDecisionName(record.decision)) + '</span></div>' +
       '<p class="setting-note">相似度仅表示参考库内的匹配程度，不代表实际型号已确认，也不包含参考库外模型。组合候选表示这些型号不可区分，并非同时检测到两个模型。</p>' +
@@ -4609,6 +4674,13 @@
   $("#fingerprint").addEventListener("click", async (e) => {
     if (e.target.closest("#fpStart")) { fpStart(); return; }
     if (e.target.closest("#fpRetry")) { fpRetry(); return; }
+    const retryQuestion = e.target.closest("[data-fp-retry]");
+    if (retryQuestion) {
+      if (retryQuestion.disabled) return;
+      const [round, slot] = String(retryQuestion.dataset.fpRetry || "").split(":");
+      void fpRetryQuestion(Number(round), Number(slot));
+      return;
+    }
     if (e.target.closest("#fpCancel")) { fpCancel(); return; }
     if (e.target.closest("[data-fp-catalog-refresh]")) { void fpCatalogRefresh(); return; }
     const candidateButton = e.target.closest("[data-fp-candidate]");
