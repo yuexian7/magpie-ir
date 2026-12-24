@@ -1,0 +1,21 @@
+import assert from "node:assert/strict";
+import { routingPrefixFromName, schemeRoutingId, schemeSlugOf } from "../lib/routing-id.mjs";
+
+assert.equal(routingPrefixFromName("magpie-intelligent-routing"), "magpie-intelligent-routing");
+assert.equal(routingPrefixFromName("IR"), "IR");
+assert.equal(routingPrefixFromName("my plugin"), "my-plugin");
+assert.equal(routingPrefixFromName("--IR--"), "IR");
+assert.equal(routingPrefixFromName(""), "plugin");
+assert.equal(schemeRoutingId("magpie-intelligent-routing", "Smart"), "magpie-intelligent-routing/Smart");
+assert.equal(schemeRoutingId("IR", "top"), "IR/top");
+assert.equal(schemeRoutingId("IR", ""), "");
+const slugs = ["Smart", "cheap", "top"];
+assert.equal(schemeSlugOf("magpie-intelligent-routing/Smart", "magpie-intelligent-routing", slugs), "Smart");
+assert.equal(schemeSlugOf("IR/cheap", "magpie-intelligent-routing", slugs), "cheap");
+assert.equal(schemeSlugOf("IR/top", "IR", slugs), "top");
+assert.equal(schemeSlugOf("magpie-intelligent-routing/top", "IR", slugs), "top");
+assert.equal(schemeSlugOf("cheap", "magpie-intelligent-routing", slugs), "cheap");
+assert.equal(schemeSlugOf("order", "magpie-intelligent-routing", slugs), "");
+assert.equal(schemeSlugOf("magpie-intelligent-routing/order", "magpie-intelligent-routing", slugs), "order");
+assert.equal(schemeSlugOf("other/cheap", "magpie-intelligent-routing", slugs), "");
+console.log("routing id prefix tests passed");

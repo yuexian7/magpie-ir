@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {mergeAnalyses} from '../lib/fingerprint.mjs';
+const result=(a,b)=>({used_outputs:3,results:[{model:'a',score:a,probability:a},{model:'b',score:b,probability:b}]});
+const full=mergeAnalyses([result(.99,.01)]);
+assert.equal(full.decision,'scored');
+assert.equal(full.results[0].probability,.99);
+const merged=mergeAnalyses([result(.99,.01),result(.01,.99)]);
+assert.equal(merged.results[0].probability,.5);
+assert.equal(merged.results[1].probability,.5);
+assert.equal(merged.results[0].rounds,2);
+assert.equal(mergeAnalyses([{decision:'not_model',results:[]}]).decision,'not_model');
+assert.equal(mergeAnalyses([{decision:'unscorable',results:[{model:'fake',probability:1,score:1}]}]).results.length,0);
+assert.equal(mergeAnalyses([{decision:'unknown',results:[{model:'fake',probability:1,score:1}]}]).decision,'unknown');
+assert.equal(mergeAnalyses([result(.9,.1),{decision:'unscorable',results:[]}]).decision,'partial');
+const incomplete=mergeAnalyses([result(.9,.1),{results:[{model:'a',score:.8,probability:null}]}]);
+assert.equal(incomplete.results.find(x=>x.model==='a').probability,null);
+assert.equal(incomplete.results.find(x=>x.model==='b').probability,null);
+console.log('PASS full SDK decision, multi-round probability mean, incomplete and rejected candidates');

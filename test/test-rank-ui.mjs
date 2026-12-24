@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import * as core from '../lib/classification.mjs';
+const app=readFileSync('page/app.js','utf8');
+const block=(a,b)=>{const i=app.indexOf(a),j=app.indexOf(b,i);assert.ok(i>=0&&j>i);return app.slice(i,j);};
+const window={};vm.runInNewContext(readFileSync('page/classification.js','utf8'),{window});
+const ui=window.IRClassification;
+const defaults=core.normalizeClassification();
+assert.equal(defaults.abilityMode,'rank');assert.equal(defaults.strong,20);assert.equal(defaults.weak,40);
+for(const c of [undefined,{strong:99,weak:1,strongEqual:false,weakEqual:true,pricey:3,cheap:.1,priceySource:'output'}, {...defaults,strong:200,weak:400}, {...defaults,strong:20,weak:20,strongEqual:true,weakEqual:true}]){
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.normalizeClassification(c))),core.normalizeClassification(c));
+  assert.equal(ui.validateClassification(c),core.validateClassification(c));
+  for(const rank of [null,0,-1,1,19,20,21,40,41,101,1000,1.5,NaN,Infinity])assert.equal(ui.abilityTier({abilityRank:rank},c),core.abilityTier({abilityRank:rank},c));
+}
+assert.equal(ui.abilityTier({intelligence:100}),null);
+assert.equal(ui.abilityTier({abilityRank:20}),'strong');assert.equal(ui.abilityTier({abilityRank:40}),'mid');assert.equal(ui.abilityTier({abilityRank:41}),'weak');
+assert.equal(ui.validateClassification({...defaults,strong:100,weak:100,weakEqual:false}),'');
+assert.ok(ui.validateClassification({...defaults,strong:100,weak:100,weakEqual:true}));
+for(const rank of [0,-1,1.5,NaN,Infinity])assert.ok(ui.validateClassification({...defaults,strong:rank}));
+assert.equal(ui.validateClassification({...defaults,strong:1000,weak:2000}),'');
+const legacy=ui.normalizeClassification({strong:90,weak:70,strongEqual:false,weakEqual:true,pricey:7,cheap:2,priceySource:'input'});
+assert.equal(legacy.strong,20);assert.equal(legacy.weak,40);assert.equal(legacy.strongEqual,true);assert.equal(legacy.weakEqual,false);assert.equal(legacy.pricey,7);assert.equal(legacy.cheap,2);assert.equal(legacy.priceySource,'input');
+const ctx={classificationDraft:null,classificationSaving:null,classificationConfig:()=>defaults,sameValue:(a,b)=>JSON.stringify(a)===JSON.stringify(b),esc:String};
+vm.runInNewContext(block('  function classificationSettingsHtml(', '  function classificationInput(')+';this.html=classificationSettingsHtml;',ctx);
+const html=ctx.html();
+assert.ok(html.includes('默认强 ≤20、弱 &gt;40')&&html.includes('人工能力指数不影响排名')&&html.includes('续航页仍显示指数'));
+assert.ok(!html.includes('max="100"')&&!html.includes('0–100'));
+assert.match(html,/data-classification="strong" value="20" min="1" step="1"/);
+assert.match(html,/data-classification="weak" value="40" min="1" step="1"/);
+const row=k=>html.slice(html.indexOf('data-classification="'+k+'Equal"'),html.indexOf('data-classification="'+k+'"'));
+assert.ok(row('strong').includes('value="true" selected>≤'));assert.ok(row('weak').includes('value="false" selected>&gt;'));
+assert.ok(app.includes('abilityRanks: model.abilityRanks || {}'));
+assert.ok(app.includes('abilityTier({ abilityRank: abilityOf(info) }'));
+assert.ok(app.includes('if (rule === "smartest") return abilityOf(info);'));
+console.log('Rank UI: classification parity, legacy migration, positive unbounded ranks, boundaries, settings and exponent isolation PASS');
