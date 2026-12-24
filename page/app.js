@@ -4403,7 +4403,7 @@
   // 旧错误会话、新建会话重发同一道题；这里 bounded 轮询 jobs 快照等结果。
   async function fpRetryQuestion(round, slot) {
     const job = state.jobs?.fingerprint || {};
-    if (!job.token || job.phase !== "done" || fpState.retrying) return;
+    if (!job.token || job.phase !== "done" || job.stage !== "done" || fpState.retrying) return;
     const seq = Date.now();
     const key = Number(round) + ":" + Number(slot);
     fpState.retrying = key;
@@ -4576,7 +4576,7 @@
     // 单题重试只对「整次测试已结束、这一题确实失败」的行提供：DIC 会删掉
     // 这题的旧错误会话、新建一个同模型会话重发同一道题。
     const retryingKey = job.retrying ? job.retrying.round + ":" + job.retrying.slot : (fpState.retrying || "");
-    const canRetryQuestion = job.phase === "done" && Boolean(job.token);
+    const canRetryQuestion = job.phase === "done" && job.stage === "done" && Boolean(job.token);
     const dialogueHtml = dialogue.length ? '<div class="fp-dialogue"><h3>测试内容与结果（' + dialogue.length + ' 条）</h3>' + dialogue.map((d) => {
       const name = d.state === "done" && d.interrupted
         ? (d.interrupted === "max-tokens" ? "已返回（被输出上限截断）" : "已返回（空闲超时中断）")
@@ -4626,7 +4626,7 @@
     }).join("");
     // 失败样本也能直接重试：只有当前这次测试（token 相同）且整次已结束时才给按钮。
     const job = state.jobs?.fingerprint || {};
-    const canRetrySample = job.phase === "done" && record.requestToken && Number(job.token) === Number(record.requestToken);
+    const canRetrySample = job.phase === "done" && job.stage === "done" && record.requestToken && Number(job.token) === Number(record.requestToken);
     const retryingKey = job.retrying ? job.retrying.round + ":" + job.retrying.slot : (fpState.retrying || "");
     const samples = (record.samples || []).map((s) => {
       const key = s.round + ":" + s.slot;
