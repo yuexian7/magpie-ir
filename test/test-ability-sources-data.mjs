@@ -7,7 +7,7 @@ const keys = ["abilityIndex", "intelligenceScore", "productivityScore", "coding"
 assert.deepEqual(Object.keys(ABILITY_SOURCES), keys);
 assert.deepEqual(keys.map(key => ABILITY_SOURCES[key].name), [
   "能力指数", "智力 · 综合分", "生产 · 综合分", "编程", "推理", "智能体", "知识",
-  "安全与校准", "多模态", "软件工程", "视觉生成", "Agent 工作流", "数据分析", "深度研究", "内容创作",
+  "安全与校准", "多模态", "软件工程", "视觉设计", "Agent 工作流", "数据分析", "深度研究", "创意内容",
 ], "model library i18n labels and composite sort labels, verbatim");
 for (const key of keys) assert.equal(normalizeAbilitySource(key), key);
 for (const invalid of [undefined, null, "", "wrong", "toString", "__proto__", {}, [], ["coding"], 0, false]) assert.equal(normalizeAbilitySource(invalid), "abilityIndex", "invalid group ability source defaults to total");

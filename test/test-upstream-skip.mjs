@@ -241,7 +241,7 @@ const avoid = await recentProviderAvoid(usageFile, NOW);
 eq("单次 400 立即写进避让表", avoid["atomcode|Qwen4-35B-A3B"] > NOW, true);
 eq("单次 5xx 暂不避让", !avoid["freepi|deepseek-v4.1-flash"], true);
 eq("两次 5xx 才避让", avoid["flaky|m1"] > NOW, true);
-eq("避让表按 5 分钟粒度", (avoid["atomcode|Qwen4-35B-A3B"] || 0) % 300000 === 0, true);
+eq("避让截止锚定真实失败加15分钟", avoid["atomcode|Qwen4-35B-A3B"], NOW + 9 * 60_000);
 const avoidDetails = await recentProviderAvoidInfo(usageFile, NOW);
 eq("避让表带上 magpie 记录的错误状态", avoidDetails["atomcode|Qwen4-35B-A3B"].status, 400);
 eq("两次 5xx 的避让带上最后一次状态", avoidDetails["flaky|m1"].status, 502);

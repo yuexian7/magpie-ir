@@ -32,17 +32,15 @@ assert.equal(ctx.fingerActualModel({ providerId: 'magpie', modelId: 'group/ir-al
 assert.equal(ctx.fingerActualModel({ providerId: 'nobody', modelId: 'group/ir-all' }), '-', 'provider 对不上时为 -');
 card = ctx.fpResultCard(record);
 assert.ok(card.includes('实际模型：DeepSeek V4.1 Flash'), '匹配到的记录显示实际模型');
-assert.ok(card.includes('data-fp-set-actual="magpie||group/ir-all"'), '按钮带 magpie 映射键');
-assert.ok(card.includes('设置为实际模型'), '未映射时显示设置为实际模型');
-assert.ok(!/data-fp-set-actual[^>]*disabled/.test(card), '未映射时按钮可点');
+assert.equal(card.includes('data-fp-set-actual'), false, '实际模型行只显示名称，不加按钮');
+assert.ok(card.includes('data-fp-candidate="0"'), '设置按钮属于候选');
 
 // 点击设置：写 state.actualModels 的正式键并清 legacy 键。
 assert.equal(ctx.fpSetActualFromRecord(record), true);
 assert.deepEqual(Object.keys(ctx.state.actualModels), ['magpie||group/ir-all']);
 assert.equal(ctx.state.actualModels['magpie||group/ir-all'].name, 'DeepSeek V4.1 Flash');
 card = ctx.fpResultCard(record);
-assert.ok(card.includes('已是实际模型'), '当前映射已等于实际模型时禁用按钮');
-assert.ok(/data-fp-set-actual[^>]*disabled/.test(card), '已是实际模型按钮禁用');
+assert.equal(card.includes('data-fp-set-actual'), false, '已有映射仍不加行级按钮');
 
 // DSH id 带 provider 前缀与下划线时也能匹配到 magpie 同名模型。
 ctx.state.data.rows = [{ providerId: 'freepi', key: 'freepi|a', account: 'a', models: [{ id: 'deepseek-v4.1-flash', apiId: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', actual: { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' } }] }];

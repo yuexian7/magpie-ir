@@ -7,8 +7,8 @@ import { computeRoutePreview } from "../lib/route-preview.mjs";
 const step = (account = "any", sort = "smartest") => ({ billing: "any", account, filter: "any", sort });
 const scheme = (slug, oldSource, account = "any") => ({ slug, name: slug, enabled: true, abilitySource: oldSource, steps: [step(account)] });
 const infos = {
-  a: { model: "a", account: "shared", intelligence: 1000, abilityScores: { coding: 1000, reasoning: 0 }, abilityRanks: { abilityIndex: 1, coding: 41, reasoning: 20 } },
-  b: { model: "b", account: "shared", intelligence: 0, abilityScores: { coding: 0, reasoning: 1000 }, abilityRanks: { abilityIndex: 41, coding: 20, reasoning: 41 } },
+  a: { model: "a", account: "shared", intelligence: 1000, abilityScores: { coding: 1000, reasoning: 0 }, abilityRanks: { abilityIndex: 1, coding: 41, reasoning: 15 } },
+  b: { model: "b", account: "shared", intelligence: 0, abilityScores: { coding: 0, reasoning: 1000 }, abilityRanks: { abilityIndex: 41, coding: 15, reasoning: 41 } },
   c: { model: "c", account: "other", intelligence: 999, abilityRanks: { abilityIndex: 21, coding: 21, reasoning: 40 } },
   missing: { model: "missing", account: "unknown", intelligence: 9999, abilityScores: { coding: 9999 }, abilityRanks: { abilityIndex: 2 } },
   variant: { model: "model-fast", account: "variant", intelligence: 99999, abilityScores: { coding: 99999 }, abilityRanks: {} },

@@ -9,7 +9,7 @@ const state = {actualModels:{},data:{modelLibraryEntries:entries}};
 const row = {providerId:"supplier",key:"account"};
 const model = {id:"internal",apiId:"supplier-original",name:"供应商原名",realModel:entries[0],realModelAutomatic:entries[0],realModelCandidates:["gone","lib0","lib0","lib1","lib2","lib3","lib4","lib5"]};
 const esc = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
-const ctx = {state,esc,accountOptionKey:r=>r.providerId+"|"+(r.account||"")+"|@account",modelDomValue:()=>"row/model"};
+const ctx = {state,esc,estTextPx:s=>String(s).length*10,providerNameAvail:()=>240,accountOptionKey:r=>r.providerId+"|"+(r.account||"")+"|@account",modelDomValue:()=>"row/model"};
 vm.runInNewContext(block("  function realModelKey(","  function applyRealModelFeedback(")+";this.chip=realModelChip;this.options=realModelOptions;",ctx);
 function checkOutside() {
   const html=ctx.chip(row,model);

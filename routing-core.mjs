@@ -1,7 +1,7 @@
 // magpie 中间件策略核心。moejs 只支持保守 ES6：不使用展开、可选链、Map/Set。
 // DATA 由 host.js 生成；本文件不做 IO，单次决策只遍历当前候选模型。
 import { priceTier as classifyPrice, abilityTier as classifyAbility } from "./lib/classification.mjs";
-import { abilityRankValue, normalizeAbilitySource } from "./lib/ability-sources.mjs";
+import { abilityRankValue, abilityValue, normalizeAbilitySource } from "./lib/ability-sources.mjs";
 var HOUR = 3600000;
 var DAY = 86400000;
 
@@ -178,7 +178,7 @@ export function make(DATA) {
   }
   function abilityTier(x, abilitySource) {
     // 只投影本次方案的排名，不改共享模型的指数。
-    return classifyAbility({ abilityRank: abilityRankValue(x, abilitySource) }, DATA && DATA.classification);
+    return classifyAbility({ abilityRank: abilityRankValue(x, abilitySource), abilityScore: abilityValue(x, abilitySource) }, DATA && DATA.classification);
   }
   var MODEL_FILTER_TIER = {
     Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],

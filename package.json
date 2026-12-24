@@ -1,6 +1,6 @@
 {
   "name": "magpie-intelligent-routing",
-  "version": "0.20.6",
+  "version": "0.21.0",
   "description": "IR：magpie 的智能路由与额度续航插件。把多账号额度换算成 token 续航，按规则选出当下最合适的模型，并提供路由组批量管理、模型指纹、上下文压缩与上游异常保护。",
   "type": "module",
   "main": "host.js",

@@ -13,7 +13,7 @@ const scheme = (slug, abilitySource, account) => ({ slug, name: slug, enabled: t
 const scores = (coding) => ({ coding });
 const infos = [
   { intelligence: 99, abilityScores: scores(30), abilityRanks: { abilityIndex: 2, coding: 41 }, account: "a", model: "old", releasedAt: 1 },
-  { intelligence: 50, abilityScores: scores(90), abilityRanks: { abilityIndex: 4, coding: 20 }, account: "a", model: "new", releasedAt: 2 },
+  { intelligence: 50, abilityScores: scores(90), abilityRanks: { abilityIndex: 4, coding: 15 }, account: "a", model: "new", releasedAt: 2 },
   { intelligence: 100, abilityScores: scores(null), account: "b", model: "missing" },
   { intelligence: 0, abilityScores: scores(0), abilityRanks: { abilityIndex: 5, coding: 42 }, account: "b", model: "zero" },
   { intelligence: 70, abilityScores: scores(75), abilityRanks: { abilityIndex: 3, coding: 21 }, account: "c", model: "mid" },

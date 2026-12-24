@@ -83,8 +83,8 @@ assert.equal(css.includes("--perunit-width: 104px;"), false, "默认窗口不再
 assert.ok(css.includes(".endurance-grid .row > * { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }"), "单元格一律单行截断");
 assert.ok(css.includes(".endurance-grid .thead .h-name { padding-inline-start:20px; }"), "表头供应商名与箭头后的名称左对齐");
 assert.ok(css.includes(".p-toggle { display: flex; align-items: center; gap: 4px; width: 100%; height: 100%; min-height: 100%; padding: 0 8px 0 2px; text-align: left; }"), "展开箭头贴住左边缘");
-assert.ok(css.includes(".pname .nm.nm-s4 { font-size: 11px; }") && app.includes("providerLabelFit(r.providerName, r.account)"), "供应商名按像素宽度分级缩字号");
-assert.ok(app.includes("midEllipsisTail(acct, 4)") && app.includes('str.slice(-4)'), "账号名中间省略保尾 4 位");
+assert.ok(css.includes(".pname .nm.nm-s4 { font-size: 11px; }") && app.includes("providerLabelFit(r.providerName, accountLabel)"), "供应商名按像素宽度分级缩字号");
+assert.ok(app.includes("const multiAccount") && app.includes("accountLabel.slice(0, 2)") && app.includes("accountLabel.slice(-2)"), "仅多账号显示账号名，至少保留前 2 位和后 2 位");
 assert.ok(app.includes("perUnitSample") && app.includes("按基准模型样本 × 倍率换算"), "样本两列用 perUnitSample，inferred 说明来历");
 assert.ok(app.includes('title="没有可用的样本数据">—</span>'), "没有样本时样本列显示破折号");
 assert.equal(app.includes("fixedPerUnit"), false, "token 单位固定 1:1 已删除");

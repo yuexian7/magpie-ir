@@ -60,7 +60,7 @@ assert.equal(BUILTIN.steps.length, 6);
 // 规则 2：价格/能力缺失的模型必须被过滤，而不是从“去掉某档”漏出去。
 {
   const infos = {
-    a: { type: "paid", account: "a", price: 0.01, intelligence: 80, abilityRanks: { abilityIndex: 20 } },
+    a: { type: "paid", account: "a", price: 0.01, intelligence: 80, abilityRanks: { abilityIndex: 15 } },
     b: { type: "paid", account: "b" },
   };
   const pick = (rule) => {

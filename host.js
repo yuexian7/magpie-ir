@@ -45,6 +45,7 @@ import { emptyQuotaLearning, quotaUsageCounters, recordQuotaSnapshot, learnQuota
 import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
+import {backupGroupState} from "./lib/group-state-backup.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoidInfo, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
@@ -83,7 +84,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.20.6";
+const VERSION = "0.21.0";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -235,8 +236,9 @@ async function saveState(s) {
       const onDisk = num(cur && cur[key]);
       if (onDisk != null && (num(merged[key]) == null || onDisk > num(merged[key]))) merged[key] = onDisk;
     }
+    await backupGroupState(DIR,cur,merged,writeAtomic);
     await writeAtomic(STATE, JSON.stringify(merged, null, 1));
-  }).catch((err) => log.warn("state write failed", { msg: err?.message }));
+  }).catch((err) => {log.warn("state write failed", { msg: err?.message });throw err;});
   return stateWrite;
 }
 
@@ -653,15 +655,14 @@ export async function recentProviderAvoidInfo(usagePath, nowMs) {
     if (span < size) lines.shift();               // 头一行可能是半条
     const since = nowMs - 20 * 60_000;
     const count = {}, modelCount = {}, hardModel = {}, last = {};
-    // 时间取 5 分钟粒度：同一批错误反复刷新时 payload 保持稳定，
-    // 路由仍会在剩余避让窗口内把这些供应商排到最后。
-    const until = Math.ceil((nowMs + 15 * 60_000) / (5 * 60_000)) * (5 * 60_000);
+    // TTL 锚定真实失败时间；只刷新同一批日志不得延长避让，也不得向上取整。
+    const ttlMs = 15 * 60_000;
     for (const ln of lines) {
       if (!ln || ln.charCodeAt(0) !== 123) continue;
       let o;
       try { o = JSON.parse(ln); } catch { continue; }
       const t = Date.parse(o.t || "");
-      if (!isFinite(t) || t < since) continue;
+      if (!isFinite(t) || t < since || t > nowMs) continue;
       const st = Number(o.status) || 0;
       const err = String(o.errType || o.errorType || o.err_type || o.error_type || o.kind || "").toLowerCase();
       // 不再只看 0/429/5xx：401/403/404/400 里大量是「这个模型/密钥不能用」，
@@ -678,15 +679,18 @@ export async function recentProviderAvoidInfo(usagePath, nowMs) {
         const key = pid + "|" + model;
         modelCount[key] = (modelCount[key] || 0) + 1;
         if (hard) hardModel[key] = (hardModel[key] || 0) + 1;
-        last[key] = { status: st, hard };
+        if (!last[key] || t >= last[key].at) last[key] = { status: st, hard, at: t };
       } else if (pid) {
         count[pid] = (count[pid] || 0) + 1;
-        last[pid] = { status: st, hard: false };
+        if (!last[pid] || t >= last[pid].at) last[pid] = { status: st, hard: false, at: t };
       }
     }
     // 硬拒绝按 1 次算：网关自己只在 429/5xx 时换人，400 会直接把这轮交给
     // agent 收场；插件能做的是让下一次请求不再先撞同一个模型。
-    const put = (key, n, hard) => { out[key] = { until, status: last[key]?.status ?? 0, count: n, hard }; };
+    const put = (key, n, hard) => {
+      const until = (last[key]?.at || 0) + ttlMs;
+      if (until > nowMs) out[key] = { until, status: last[key]?.status ?? 0, count: n, hard };
+    };
     for (const key of Object.keys(hardModel)) put(key, modelCount[key] || 0, true);
     for (const key of Object.keys(count)) if (count[key] >= 2) put(key, count[key], false);
     for (const key of Object.keys(modelCount)) if (modelCount[key] >= 2) put(key, modelCount[key], false);
@@ -942,7 +946,8 @@ async function refresh(options, reason, readOpts = {}) {
   // 让「模型倍率」列始终有数据；这必须在 collect 之前完成。
   const accountOf = (pid) => {
     const p = pluginProviders.find((x) => x.id === pid);
-    return p?.accounts?.[0]?.accountId || "";
+    // 无身份请求仅能归给唯一账号，多账号绝不能默认污染首账号。
+    return p?.accounts?.length === 1 ? p.accounts[0].accountId || "" : "";
   };
 
   let ix;
@@ -971,7 +976,9 @@ async function refresh(options, reason, readOpts = {}) {
   }
   const stored = options || {};
   const token = num(stored.irRefreshAt) || 0;
-  if (token > (num(st.lastRefreshAt) || 0)) {
+  // 手动刷新和启动时发现的新令牌才消费它。配置/额度刷新若恰好读到刚写入的
+  // 令牌就记为已处理，会让手动轮询跳过本应执行的额度刷新（点刷新看起来没反应）。
+  if ((reason === "manual" || reason === "boot") && token > (num(st.lastRefreshAt) || 0)) {
     st.lastRefreshAt = token;
     await mutateState((s) => { s.lastRefreshAt = token; });
   }
@@ -1288,7 +1295,7 @@ async function refresh(options, reason, readOpts = {}) {
     fpCatalog,
     currentGroups: publicGroups,
     groupSettingsSchema: [...GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)), {
-      key: "abilitySource", label: "能力来源", type: "segments",
+      key: "abilitySource", label: "模型强弱采用维度", type: "segments",
       choices: Object.entries(ABILITY_SOURCES).map(([value, source]) => ({ value, label: source.name })),
     }],
     // 压缩模型是本机保存的选择，不从 magpie 路由组规则反推。group 为 false 时
@@ -1951,9 +1958,15 @@ async function manageGroupEdit(options, run) {
           if(!req.providers[id]||typeof req.providers[id]!=="object"||Array.isArray(req.providers[id]))continue;
           savedProviders[id]={};
           for(const [provider,sub] of Object.entries(req.providers[id])){
-            const current=entries.filter(m=>String(m.providerId||m.providerName||"unknown")===provider).map(m=>m.id);
+            const publisher=typeof sub?.provider==="string"?sub.provider:provider.split("|")[0];
+            const seriesKey=typeof sub?.seriesKey==="string"?sub.seriesKey:(provider.includes("|")?provider.slice(provider.indexOf("|")+1):"");
+            const publisherIds=new Set(entries.filter(m=>String(m.providerId||m.providerName||"unknown")===publisher).map(m=>m.id));
+            // The picker submits the complete current series snapshot. Keep the
+            // series identity and validated IDs rather than treating pub|series
+            // as a publisher (which erased known and re-added unchecked models).
+            const current=seriesKey?(Array.isArray(sub?.known)?sub.known:[]).filter(model=>publisherIds.has(model)):[...publisherIds];
             const old=st.groupModelProviders?.[id]?.[provider];
-            savedProviders[id][provider]={enabled:sub?.enabled===true,known:old?.enabled&&sub?.enabled===true?[...new Set([...(old.known||[]),...current])]:current};
+            savedProviders[id][provider]={enabled:sub?.enabled===true,known:old?.enabled&&sub?.enabled===true?[...new Set([...(old.known||[]),...current])]:current,...(seriesKey?{provider:publisher,seriesKey}:{})};
           }
         }
       }
@@ -3264,7 +3277,7 @@ export default function IntelligentRoutingPlugin(input, options) {
 
   // 供应商目录新鲜度：providers.json 是「已启用供应商 + 已启用模型」的唯一
   // 来源。以前只在配置/quota 变化时重读，用户在 magpie 里停用供应商或模型后，
-  // 页面还会继续显示旧行（以及它的额度与续航）��每 8 秒检查目录和插件启用名单，
+  // 页面还会继续显示旧行（以及它的额度与续航）；每 8 秒检查目录和插件启用名单，
   // 注册开关或目录真的变了才重算；没有变化时不写入。
   const providerWatch = setInterval(async () => {
     if (disposed || busy) return;

@@ -457,8 +457,8 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .set-subrows { margin-left: 18px; }
 .set-subrow.is-off { opacity: .55; }
 .set-subrow select:disabled { cursor: not-allowed; }
-.library-ok { color: var(--good); }
-.library-bad { color: var(--bad); }
+.library-result.library-ok { color: var(--good); }
+.library-result.library-bad { color: var(--bad); }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line-2); }
 .set-row:last-child { border-bottom: 0; }
 .set-row .lbl { flex: 1 1 auto; min-width: 12ch; }
@@ -805,10 +805,10 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .real-model-chip { width:100%; margin:0; padding:3px 6px; border-color:var(--accent); color:var(--accent); background:var(--accent-soft); justify-content:space-between; }
 .real-model-chip .txt { min-width:0; display:flex; flex-direction:row; flex-wrap:nowrap; align-items:baseline; gap:6px; flex: 1 1 auto; line-height: 1.4; }
 .real-model-chip .nm,.real-model-chip .id { display:block; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
-  .real-model-chip .nm { flex: 1 1 auto; }
+  .real-model-chip .nm { flex: 0 0 auto; }
  /* ID 只是补充：名字优先，空间不够时 ID 先被压掉（收缩系数远大于名字），不留半截第二行。 */
-  /* 但别压成 0 宽：那样连省略号都画不出来，看起来像 ID 凭空消失。留够「几个字符 + …」。 */
-  .real-model-chip .id { flex: 0 12 auto; min-width:2.2em; max-width:52%; color:var(--muted); font-size:11px; }
+  /* ID只使用名字完整显示后的剩余宽度，绝不保留两字母抢占名称。 */
+  .real-model-chip .id { flex: 0 999 auto; min-width:0; max-width:52%; color:var(--muted); font-size:11px; }
 .model-search { width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--line-2); border-radius:6px; color:var(--fg); background:var(--card); }
 #menu { max-height: min(70vh,540px); overflow:auto; overscroll-behavior:contain; }
 #menu.real-model-picker .tick { color:var(--good); font-weight:700; }
@@ -873,6 +873,11 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-chip.idle { color:var(--muted); }
 .group-chip.filtered { background:none; box-shadow:inset 0 0 0 1px var(--bad); color:var(--muted); }
 .native-settings-panel { margin-top:16px; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+/* .page is the scroll container: clipping card/details would intercept sticky. */
+.existing-group { overflow:visible; }
+.existing-group .native-settings-panel { overflow:visible; }
+.existing-group .native-settings-panel[open] > summary { position:sticky; top:0; z-index:2; border-bottom:1px solid var(--line); }
+ .existing-group .native-settings-panel > summary { border-radius:11px; }
 .native-settings-panel > summary { list-style:none; display:flex; align-items:center; gap:10px; cursor:pointer; padding:13px 16px; background:var(--bg-2); font-weight:600; }
 .native-settings-panel > summary .dim {font-size:12px;font-weight:400;}
 .settings-gear { color:var(--accent); }.settings-chevron {margin-left:auto;}
@@ -892,6 +897,16 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .group-picker-months {width:52px;padding:5px 4px;border:1px solid var(--line-2);border-radius:5px;color:var(--fg);background:var(--card);font:inherit;text-align:center;}
 .group-picker-list {overflow:auto;overflow-anchor:none;min-height:0;padding:0 8px 8px;}.picker-done {font-size:12px;padding:6px 10px;flex:none;}
 @media(max-width:700px){.native-setting{grid-template-columns:1fr;gap:6px;}.native-settings-panel > summary .dim{display:none;}}
+.classification-mode { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:2px 0 12px; font-size:13px; font-weight:600; }
+.classification-mode > span { margin-right:4px; }
+.classification-mode > button { border:1px solid var(--line); border-radius:999px; padding:6px 12px; background:var(--bg-2); color:var(--fg); cursor:pointer; }
+.classification-mode > button.on { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
+.classification-defaults { margin-top:0; }
+.classification-mode { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:2px 0 12px; font-size:13px; font-weight:600; }
+.classification-mode > span { margin-right:4px; }
+.classification-mode > button { border:1px solid var(--line); border-radius:999px; padding:6px 12px; background:var(--bg-2); color:var(--fg); cursor:pointer; }
+.classification-mode > button.on { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
+.classification-defaults { margin-top:0; }
 .classification-row { flex-wrap:wrap; gap:8px; }
 .classification-row .lbl { flex:1 1 130px; }
 .classification-row select { max-width:130px; min-width:56px; }

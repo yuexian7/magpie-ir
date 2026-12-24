@@ -134,10 +134,10 @@ for (const mode of ["ability", "intelligence"]) {
   assert.deepEqual(commitGroupPlans({ groups: [] }, [plan], {}, { rows: explicitRows, library: variantLibrary }).snapshots[plan.id], explicit);
 }
 
-// Rank boundaries: <=20 strong, 21..40 mid, >40 weak by default.
+// Rank boundaries: <=15 strong, 16..40 mid, >40 weak by default.
 const classification = normalizeClassification();
-assert.deepEqual([20, 21, 40, 41].map((abilityRank) => abilityTier({ abilityRank }, classification)), ["strong", "mid", "mid", "weak"]);
-assert.equal(abilityTier({ abilityRank: 20 }, { ...classification, strongEqual: false }), "mid");
+assert.deepEqual([15, 16, 40, 41].map((abilityRank) => abilityTier({ abilityRank }, classification)), ["strong", "mid", "mid", "weak"]);
+assert.equal(abilityTier({ abilityRank: 20 }, { ...classification, strong: 20, strongEqual: false }), "mid");
 assert.equal(abilityTier({ abilityRank: 40 }, { ...classification, weakEqual: true }), "weak");
 assert.equal(abilityTier({ intelligence: 100 }, classification), null, "legacy numeric score is never a rank tier");
 assert.equal(abilityTier({ abilityRank: 0 }, classification), null);

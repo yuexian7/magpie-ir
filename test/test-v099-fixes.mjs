@@ -16,7 +16,7 @@ assert.equal(ctx.pick(models,'unknown',now,{filter:false})[0].id,'unknown');
 assert.equal(ctx.pick(models,'future',now,{filter:false})[0].id,'future');
 assert.equal(ctx.months('6'),6);assert.equal(ctx.months('100'),100);assert.equal(ctx.months('1.5'),1);assert.equal(ctx.months('6.5'),6);assert.equal(ctx.months(0),1);assert.equal(ctx.months(101),100);assert.equal(ctx.months(''),6);
 const scores=[69.99,70,75,79.99,80,90,null];
-const ranks=[50,41,40,39,21,20,null];
+const ranks=[50,41,40,39,16,15,null];
 for(const [tier,expected] of [['Weak',[0,1]],['MidAbility',[2,3,4]],['Strong',[5]]]){
  const seats=scores.map((_,i)=>({key:'p'+i}));
  const pool=Object.fromEntries(scores.map((intelligence,i)=>['p'+i,{type:'paid',intelligence,abilityRanks:{abilityIndex:ranks[i]}}]));

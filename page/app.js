@@ -213,9 +213,9 @@
   const isReservedKey = (v) => RESERVED_KEYS.some((k) => k.toLowerCase() === String(v == null ? "" : v).trim().toLowerCase());
   const COLS4 = ["billing", "account", "filter", "sort"];
   const COL_DEFAULTS = { billing: "any", account: "any", filter: "any", sort: "order" };
-  const ABILITY_SOURCE_LABELS = { abilityIndex: "能力指数", intelligenceScore: "智力 · 综合分", productivityScore: "生产 · 综合分", coding: "编程", reasoning: "推理", agentic: "智能体", knowledge: "知识", safety: "安全与校准", multimodal: "多模态", software: "软件工程", visual: "视觉生成", agentWorkflow: "Agent 工作流", dataAnalysis: "数据分析", deepResearch: "深度研究", contentCreation: "内容创作" };
+  const ABILITY_SOURCE_LABELS = { abilityIndex: "能力指数", intelligenceScore: "智力 · 综合分", productivityScore: "生产 · 综合分", coding: "编程", reasoning: "推理", agentic: "智能体", knowledge: "知识", safety: "安全与校准", multimodal: "多模态", software: "软件工程", visual: "视觉设计", agentWorkflow: "Agent 工作流", dataAnalysis: "数据分析", deepResearch: "深度研究", contentCreation: "创意内容" };
   function groupAbilitySource(group) {
-    const source = group?.abilitySource ?? group?.routingData?.groupAbilitySources?.["group/" + group.id];
+    const source = group?.abilitySource ?? group?.routingData?.groupAbilitySources?.["group/" + group.id] ?? (typeof state !== "undefined" ? state.data?.routingData?.groupAbilitySources?.["group/" + group.id] : undefined);
     return typeof source === "string" && Object.prototype.hasOwnProperty.call(ABILITY_SOURCE_LABELS, source) ? source : "abilityIndex";
   }
   function groupAbilityValue(info, source) {
@@ -1272,16 +1272,16 @@
     }
     return null;
   }
-  // 供应商行样本合计：IR 记录的样本（from:"ir"）只用于 tokens/1额度 的说明与
-  // 校验，不进合计；其余按模型样本相加。没有任何样本时显示「—」，不凑数。
+  // 供应商行合计不能重复累加倍率推算借来的基准样本：IR/其它模型
+  // 样本仅解释换算率，合计使用当前模型自己的真实记录。
   function sampleTotalsOf(r) {
     let tokens = null, spend = null;
     for (const m of r.models || []) {
       const s = modelSampleOf(m);
       if (!s) continue;
-      const fromIr = s.from === "ir";
-      const tok = fromIr ? (finite(m.tokens) ? m.tokens : null) : (finite(s.tokens) ? s.tokens : null);
-      const spd = fromIr ? (finite(m.spend) ? m.spend : null) : (finite(s.spend) ? s.spend : null);
+      const borrowed = !!s.from && s.from !== "self";
+      const tok = borrowed ? (finite(m.tokens) ? m.tokens : null) : (finite(s.tokens) ? s.tokens : null);
+      const spd = borrowed ? (finite(m.spend) ? m.spend : null) : (finite(s.spend) ? s.spend : null);
       if (tok != null) tokens = (tokens || 0) + tok;
       if (spd != null) spend = (spend || 0) + spd;
     }
@@ -1302,7 +1302,10 @@
     const perUnit = perUnitControl(r);
     // 供应商名按像素宽度选字号（不是按字符数：中文 4 个字比英文 10 个字母还宽），
     // 名字优先，账号只在放得下时显示（保尾 4 位）；完整名与账号都在 title 里。
-    const label = providerLabelFit(r.providerName, r.account);
+    const multiAccount = (state.data?.rows || []).filter((row) => row.providerId === r.providerId).length > 1;
+    const accountLabel = multiAccount ? String(r.account || "") : "";
+    const label = providerLabelFit(r.providerName, accountLabel);
+    if (multiAccount && accountLabel) label.account = accountLabel.length > 5 ? accountLabel.slice(0, 2) + "…" + accountLabel.slice(-2) : accountLabel;
     const totals = sampleTotalsOf(r);
     return (
       '<div class="row prow' + (open ? " open" : "") + '" data-row="' + esc(r.key) + '" role="row">' +
@@ -1619,7 +1622,8 @@
     const title = ["模型名称："+shownName, "模型 ID："+shownId, "点击选择用于后台比较的真实模型"].join(String.fromCharCode(10));
     // ID 与名字相同（或只是名字加后缀）时不再重复占位：固定行高的窄列里，
     // 重复的 ID 只会把名字挤成省略号。
-    const sameLabel = !shownId || shownId === shownName;
+    const nameFits = estTextPx(String(shownName), 13) <= providerNameAvail() - 40;
+    const sameLabel = !shownId || shownId === shownName || !nameFits;
     return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span>'+(sameLabel?'':'<span class="id">'+esc(shownId)+'</span>')+'</span><span aria-hidden="true">⌄</span></button>';
   }
   function applyRealModelFeedback() {
@@ -1668,12 +1672,18 @@
     const at=m=>Number(m.releasedAt)||Date.parse(m.releaseDate||"")||0;
     return at(b)-at(a)||String(a.id).localeCompare(String(b.id));
   }
+  function realModelMenuLabel(m) {
+    const name = String(m.name || "").trim() || String(m.id || "");
+    const provider = String(m.providerName || m.providerId || "").trim();
+    // 名称先读到；ID仅补充识别重名，存储和勾选仍使用模型ID。
+    return [name, provider, m.id && m.id !== name ? m.id : ""].filter(Boolean).join(" · ");
+  }
   function searchableModelMenu(anchor, candidates, select, reset, autoId, selected) {
     const current=selected || (state.data?.modelLibraryEntries||[]).find(m=>m.id===autoId);
     const seen=new Set();
     candidates=candidates.filter(m=>{if(!m?.id||seen.has(m.id))return false;seen.add(m.id);return true;});
     if(current&&!candidates.some(m=>m.id===autoId))candidates=candidates.concat(current);
-    const items=candidates.map(m=>({label:(m.providerName||m.providerId||"")+" · "+m.name+" · "+m.id,on:m.id===autoId,pick:()=>select(m)}));
+    const items=candidates.map(m=>({label:realModelMenuLabel(m),on:m.id===autoId,pick:()=>select(m)}));
     if(reset)items.push({sep:true},{label:"恢复默认（自动匹配）",pick:reset});
     openMenu(anchor,items);
     const menu=$("#menu"), input=document.createElement("input"), results=document.createElement("div");
@@ -1684,7 +1694,7 @@
       for(const node of Array.from(menu.children)) if(node!==input && node!==results)node.hidden=!!input.value.trim();
       results.replaceChildren(); const q=input.value.trim().toLowerCase();if(!q)return;
       for(const m of (state.data?.modelLibraryEntries||[]).slice().sort(newestModelFirst).filter(m=>[m.id,m.canonicalModelId,m.name,m.providerId,m.providerName].join(" ").toLowerCase().includes(q))){
-        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=(m.providerName||m.providerId)+" · "+m.name+" · "+m.id;if(m.id===autoId){b.classList.add("on");b.title="当前勾选的真实模型";const tick=document.createElement("span");tick.className="tick";tick.textContent="✓";b.append(tick);}b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
+        const b=document.createElement("button");b.type="button";b.className="it";b.textContent=realModelMenuLabel(m);if(m.id===autoId){b.classList.add("on");b.title="当前勾选的真实模型";const tick=document.createElement("span");tick.className="tick";tick.textContent="✓";b.append(tick);}b.addEventListener("click",()=>{closeMenu();select(m);});results.append(b);
       }
       if(!results.children.length)results.textContent="没有匹配的模型";
       positionMenu(anchor,menu);
@@ -3023,7 +3033,7 @@
       return window.IRClassification.priceTier(info, classification);
     };
     const abilityTierOf = (info) => {
-      return window.IRClassification.abilityTier({ abilityRank: abilityOf(info) }, classification);
+      return window.IRClassification.abilityTier({ abilityRank: abilityOf(info), abilityScore: abilitySource === "abilityIndex" ? (finite(info?.intelligence) ? info.intelligence : null) : (finite(info?.abilityScores?.[abilitySource]) ? info.abilityScores[abilitySource] : null) }, classification);
     };
     const MODEL_FILTER_TIER = {
       Pricey: ["price", "pricey"], MidPrice: ["price", "mid"], Cheap: ["price", "cheap"],
@@ -3160,12 +3170,18 @@
     // 为什么排队尾：magpie 的 usage.jsonl 错误状态（429/5xx/硬拒绝）或插件的上游异常保护。
     const avoidWhy = (info) => {
       if (!info || typeof info !== "object") return "近期请求出错，暂时排在最后";
-      if (info.source === "plugin") return String(info.reason || "插件判定上游异常");
+      if (info.source === "plugin") {
+        // 防御旧宿主/缓存：只回显插件固定分类，绝不显示任意上游错误正文。
+        const reason = typeof info.reason === "string" ? info.reason : "";
+        if (reason === "插件判定上游异常（回复正文）") return reason;
+        const wrapped = /^插件判定上游异常（[^（]*?(?: · HTTP ([1-5][0-9]{2}))?）$/.exec(reason);
+        return wrapped ? "插件判定上游异常" + (wrapped[1] ? "（HTTP " + wrapped[1] + "）" : "") : "插件判定上游异常";
+      }
       const status = Number(info.status) || 0;
       if (status === 429) return "magpie 记录到 429 限流";
-      if (status >= 500) return "magpie 记录到 HTTP " + status + " 错误";
+      if (Number.isInteger(status) && status >= 500 && status <= 599) return "magpie 记录到 HTTP " + status + " 错误";
       if (status === 0) return "magpie 记录到连接失败";
-      if (status >= 400) return "magpie 记录到 HTTP " + status + (info.hard ? "（上游拒绝）" : "");
+      if (Number.isInteger(status) && status >= 400 && status <= 499) return "magpie 记录到 HTTP " + status + (info.hard ? "（上游拒绝）" : "");
       return "magpie 记录到上游错误";
     };
     const kept = [], deferred = [];
@@ -3176,7 +3192,13 @@
       const mid = models[idx].entryModel || (typeof mm === "string" ? mm : (mm?.id || mm?.apiId || models[idx].info?.model || ""));
       const providerAvoided = finite(avoid[pid]) && avoid[pid] > nowMs;
       const modelAvoided = !!(mid && finite(avoid[pid + "|" + mid]) && avoid[pid + "|" + mid] > nowMs);
-      if (modelAvoided || providerAvoided) { deferred.push(idx); deferredWhy[idx] = avoidWhy(avoidInfo[modelAvoided ? pid + "|" + mid : pid]); }
+      if (modelAvoided || providerAvoided) {
+        // 两级都命中时以更晚的有效截止为准，原因与这个真实生效的记录一起显示。
+        const key = modelAvoided && (!providerAvoided || avoid[pid + "|" + mid] >= avoid[pid]) ? pid + "|" + mid : pid;
+        const until = avoid[key], date = new Date(until);
+        const expiry = Number.isFinite(date.getTime()) ? "；本次队尾保留至：" + date.toLocaleString("zh-CN", { hour12: false }) : "";
+        deferred.push(idx); deferredWhy[idx] = avoidWhy(avoidInfo[key]) + expiry;
+      }
       else if (models[idx].resting) { deferred.push(idx); deferredWhy[idx] = "在 magpie 里暂停使用"; }
       else kept.push(idx);
     }
@@ -3559,7 +3581,7 @@
     // 「全选」模式的基准选择就是整份模型库：库之后新增的条目也算勾上，
     // 所以不能拿保存下来的那串 ID 当基准（那样新模型会静默漏掉）。
     const allOn=typeof groupSelectAllDrafts!=="undefined"?(groupSelectAllDrafts.has(gid)?groupSelectAllDrafts.get(gid)===true:state.data?.groupModelSelectAll?.[gid]===true):state.data?.groupModelSelectAll?.[gid]===true;
-    if(allOn)return (state.data?.modelLibraryEntries||[]).map(m=>String(m.id)).filter(Boolean);
+    if(allOn)return [...new Set([...(state.data?.groupModelSelections?.[gid]||[]),...(state.data?.modelLibraryEntries||[]).map(m=>String(m.id)).filter(Boolean)])];
     const saved=state.data?.groupModelSelections||{},id=String(g.id);
     if(Object.prototype.hasOwnProperty.call(saved,id))return saved[id]||[];
     const refs=new Set(groupResolvedView(g).models.map(x=>groupCanonicalRef(x.placed)));
@@ -3577,7 +3599,7 @@
     else if(k==="firstToken") {const preset=[0,-1,30,60,120],mode=preset.includes(Number(value)||0)?Number(value)||0:"custom";ctl='<div class="native-segments">'+choices.map(c=>'<button type="button" class="btn native-pill'+(mode===c.value?" on":"")+'" data-group-first="'+esc(c.value)+'" data-group-id="'+esc(g.id)+'" aria-pressed="'+(mode===c.value)+'">'+esc(c.label)+'</button>').join("")+'</div>'+(mode==="custom"?'<input data-group-first-minutes="'+esc(g.id)+'" type="number" min="0.01" step="0.01" value="'+esc(Number((Number(value)/60).toFixed(2)))+'" aria-label="分钟"> 分钟':"");}
     else if(k==="id")ctl='<div class="group-id-input"><span>ir-</span><input'+attr+' type="text" value="'+esc(String(value||g.id).slice(3))+'" aria-label="路由组 ID 后缀" pattern="[a-z0-9][a-z0-9._-]*"></div>';
     else ctl='<input'+attr+' type="'+(spec.type==="number"?"number":"text")+'" value="'+esc(spec.type==="number"&&(!value||value===0)?"":value??"")+'"'+(k==="context"?' placeholder="272000（默认 272K）"':spec.type==="number"?' placeholder="magpie 默认"':"")+(spec.type==="readonly"?" readonly":"")+'>';
-    const note=k==="abilitySource"?'<p class="setting-note">任意 IR 路由方式中的强、中、弱、最聪明和每账户最强均按本组排名来源；同组所有方案共用，保存后生效。名次越小越优，续航页能力指数不变。</p>':"";
+    const note=k==="abilitySource"?'<p class="setting-note">任意 IR 路由方式中的强、中、弱、最聪明和每账户最强均按本组所选维度比较；同组所有方案共用，保存后生效。可按排名或分数判定强弱，续航页能力指数不变。</p>':"";
     return '<div class="native-setting"><label>'+esc(spec.label)+'</label><div>'+ctl+note+'</div></div>';
   }
   // magpie 的组成员 = members 里点名的 + match 规则匹配到的，嵌套组（group/<id>）再展开。
@@ -3927,7 +3949,7 @@
     ["cheap","最便宜优先"],["drain","先用快过期的"],
   ].concat(state.schemes.filter((s)=>s.enabled!==false).map((s)=>[schemeRoutingId(s.slug),s.name]));
   const BATCH_FIELD_NAMES = {
-    abilitySource:"排名比较来源",
+    abilitySource:"模型强弱采用维度",
     routing:"路由方式", affinity:"会话保持", context:"上下文窗口", unlists:"模型列表显示", hidden:"隐藏",
     match:"匹配规则", levels:"推理档位", note:"说明", family:"家族", effort:"推理强度",
     classifier:"分类器", classifierMore:"分类器追加", classifyPrompt:"分类提示",
@@ -4276,23 +4298,13 @@
     const hit = fpFindMagpieModel(row.providerId || row.provider, row.modelId || row.model);
     return hit ? fpActualNameOfModel(hit.m) : "-";
   }
-  // 测试结果里只有 magpie 已启用模型才显示「实际模型 + 设为实际模型」：
-  // 匹配不到的那一行和按钮都不出现，避免给 DSH 官方/自配模型误写 magpie 映射。
+  // 当前实际模型仅展示；设置动作属于下面每个候选；
   function fpActualRowHtml(record) {
     const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
     if (!hit) return "";
     const { r, m } = hit;
     const name = fpActualNameOfModel(m);
-    const am = state.actualModels || {};
-    const cur = am[realModelKey(r, m)] || am[r.providerId + "||" + m.id] || am[r.key + "|" + m.id];
-    const actualId = m.actual?.id || m.realModel?.id || m.realModelAutomatic?.id || (Array.isArray(m.realModelCandidates) ? m.realModelCandidates[0] : null);
-    const already = !!cur && name !== "-" && (cur.id === actualId || cur.name === name);
-    const keyAttr = esc(realModelKey(r, m));
-    const button = already
-      ? '<button class="btn" type="button" data-fp-set-actual="' + keyAttr + '" disabled>已是实际模型</button>'
-      : name === "-" ? "" /* 库条目没有落到这个模型上，没有可写入的实际模型，别给死按钮。 */
-      : '<button class="btn" type="button" data-fp-set-actual="' + keyAttr + '">设置为实际模型</button>';
-    return '<div class="fp-actual"><span>实际模型：' + esc(name) + '</span>' + button + '</div>';
+    return '<div class="fp-actual"><span>实际模型：' + esc(name) + '</span></div>';
   }
   function fpSetActualFromRecord(record) {
     const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
@@ -4316,6 +4328,24 @@
       if (hit && realModelKey(hit.r, hit.m) === key) return record;
     }
     return null;
+  }
+  function fpCandidateEntry(candidate) {
+    if (fpCombinedCandidate(candidate)) return null;
+    const id = String(candidate?.model || "");
+    if (!id) return null;
+    return (state.data?.modelLibraryEntries || []).find((x) => x.id === id || x.canonicalModelId === id) || null;
+  }
+  function fpSetCandidateActual(record, candidate) {
+    const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
+    const entry = fpCandidateEntry(candidate);
+    if (!hit || !entry) return false;
+    const { r, m } = hit, key = realModelKey(r, m);
+    state.actualModels = asMap(state.actualModels);
+    for (const legacy of [r.key + "|" + m.id, r.providerId + "||" + m.id]) { delete state.actualModels[legacy]; state.dirtyKeys.actualModels.add(legacy); }
+    state.actualModels[key] = { id: entry.id, name: entry.name || entry.id, at: Date.now() };
+    state.dirtyKeys.actualModels.add(key);
+    applyRealModelFeedback(); renderEndurance(); renderGroups(); if (previewState.scheme) renderRoutePreviewBody(); touchConfig();
+    return true;
   }
   async function fpStart() {
     if (state.fpBusy || fpState.confirming) return;
@@ -4530,10 +4560,16 @@
     const results = Array.isArray(record.results) ? record.results : [];
     const rows = results.map((r, i) => {
       const combined = fpCombinedCandidate(r);
+      const hit = fpFindMagpieModel(record?.providerId || record?.provider, record?.modelId || record?.model);
+      const entry = fpCandidateEntry(r);
+      const current = hit && (state.actualModels || {})[realModelKey(hit.r, hit.m)];
+      const already = entry && current?.id === entry.id;
+      const button = hit ? '<button class="btn" type="button" data-fp-candidate-record="' + esc(record.at) + '" data-fp-candidate="' + i + '"' + (!entry || already ? " disabled" : "") + ' title="' + esc(combined ? "组合候选不能设为单一实际模型" : !entry ? "候选尚未收录于模型库" : "将此候选设为当前模型的实际模型") + '">' + (already ? "已是实际模型" : "设置为实际模型") + '</button>' : "";
       return '<div class="fp-result">' +
         '<span class="rank">' + (i + 1) + '</span>' +
         '<span class="who"><b>' + esc(fpCandidateName(r)) + '</b><span class="mono">' + esc(r.model) + (r.family_name ? " · " + esc(r.family_name) : "") + '</span></span>' +
         '<span class="score">' + esc(fpScore(r)) + (r.rounds > 1 ? '<span class="dim"> ' + r.rounds + ' 轮</span>' : "") + '</span>' +
+        button +
         '</div>';
     }).join("");
     const samples = (record.samples || []).map((s) => '<span class="fp-sample' + (s.ok ? "" : " bad") + '" title="' + esc(s.ok ? "已返回 " + s.numbers + " 个数字" : s.error || "失败") + '">' + (s.ok ? s.numbers : "×") + "/" + esc(s.expected_count) + '</span>').join("");
@@ -4577,6 +4613,14 @@
     if (e.target.closest("#fpRetry")) { fpRetry(); return; }
     if (e.target.closest("#fpCancel")) { fpCancel(); return; }
     if (e.target.closest("[data-fp-catalog-refresh]")) { void fpCatalogRefresh(); return; }
+    const candidateButton = e.target.closest("[data-fp-candidate]");
+    if (candidateButton) {
+      if (candidateButton.disabled) return;
+      const record = (state.fingerprints || []).find((r) => r.at === Number(candidateButton.dataset.fpCandidateRecord));
+      const candidate = record?.results?.[Number(candidateButton.dataset.fpCandidate)];
+      if (record && candidate && fpSetCandidateActual(record, candidate)) { toast("已设为实际模型", "good"); renderFingerprint(); }
+      return;
+    }
     const setActual = e.target.closest("[data-fp-set-actual]");
     if (setActual) {
       const record = fpRecordByActualKey(setActual.dataset.fpSetActual);
@@ -4850,29 +4894,37 @@
   function classificationSettingsHtml() {
     const c = classificationDraft || classificationConfig();
     const dirty = !sameValue(c, classificationConfig());
+    const scoreMode = c.abilityMode === "score";
     const row = (key, title, high, price) => {
       const equal = c[key + "Equal"] === true;
       const source = c[key + "Source"];
       const select = price ? '<select data-classification="' + key + 'Source" aria-label="' + title + '价格来源">' + [["cacheRead", "缓存读取价"], ["input", "输入价"], ["output", "输出价"]].map(([v, t]) => '<option value="' + v + '"' + (source === v ? " selected" : "") + ">" + t + "</option>").join("") + "</select>" : "";
-      return '<div class="set-row classification-row"><div class="lbl"><b>' + title + "</b><span>" + (price ? "美元 / 百万 token" : "模型库能力排名 · 正整数，名次越小越优") + "</span></div>" + select +
-        '<select data-classification="' + key + 'Equal" aria-label="' + title + '边界是否含等号"><option value="false"' + (!equal ? " selected" : "") + ">" + (high ? "&gt;" : "&lt;") + '</option><option value="true"' + (equal ? " selected" : "") + ">" + (high ? "≥" : "≤") + "</option></select>" +
-        '<input type="number" data-classification="' + key + '" value="' + esc(c[key]) + '"' + (price ? ' min="0" step="any"' : ' min="1" step="1"') + ' aria-label="' + title + '分界值"></div>';
+      const hint = price ? "美元 / 百万 token" : scoreMode ? "所选模型维度分数 · 0–100" : "所选模型维度排名 · 正整数，名次越小越优";
+      const upward = price ? high : scoreMode ? key === "strong" : key !== "strong";
+      return '<div class="set-row classification-row"><div class="lbl"><b>' + title + "</b><span>" + hint + "</span></div>" + select +
+        '<select data-classification="' + key + 'Equal" aria-label="' + title + '边界是否含等号"><option value="false"' + (!equal ? " selected" : "") + ">" + (upward ? "&gt;" : "&lt;") + '</option><option value="true"' + (equal ? " selected" : "") + ">" + (upward ? "≥" : "≤") + "</option></select>" +
+        '<input type="number" data-classification="' + key + '" value="' + esc(c[key]) + '"' + (price ? ' min="0" step="any"' : scoreMode ? ' min="0" max="100" step="any"' : ' min="1" step="1"') + ' aria-label="' + title + '分界值"></div>';
     };
-    return '<section class="set-group classification-group"><div class="set-group-head"><h2>模型分类分界</h2><button class="btn primary" type="button" data-classification-save' + (dirty || classificationSaving ? "" : " hidden") + (classificationSaving ? " disabled" : "") + ">" + (classificationSaving ? "保存中…" : "保存") + "</button></div>" +
-      '<div class="set-group-body">' + row("strong", "强能力排名", false, false) + row("weak", "弱能力排名", true, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
+    return '<section class="set-group classification-group"><div class="set-group-head"><h2>模型分类与强弱判定</h2><button class="btn primary" type="button" data-classification-save' + (dirty || classificationSaving ? "" : " hidden") + (classificationSaving ? " disabled" : "") + ">" + (classificationSaving ? "保存中…" : "保存") + "</button></div>" +
+      '<div class="set-group-body"><div class="classification-mode" role="group" aria-label="模型强弱判定方式"><span>强弱模型设置方式</span><button type="button" data-classification-mode="rank" aria-pressed="' + !scoreMode + '" class="' + (!scoreMode ? "on" : "") + '">按排名</button><button type="button" data-classification-mode="score" aria-pressed="' + scoreMode + '" class="' + (scoreMode ? "on" : "") + '">按分数</button></div>' +
+      (scoreMode ? '<p class="setting-note classification-defaults">分数默认：强模型 ≥85，弱模型 &lt;70。</p>' : '<p class="setting-note classification-defaults">排名默认：强模型 ≤15，弱模型 &gt;40。</p>') +
+      row("strong", scoreMode ? "强模型分数" : "强模型排名", false, false) + row("weak", scoreMode ? "弱模型分数" : "弱模型排名", true, false) + row("pricey", "贵模型", true, true) + row("cheap", "便宜模型", false, true) +
       '<p class="setting-note" id="classificationSummary">' + (dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。") + "</p>" +
-      '<p class="setting-note">强、弱之间为中能力；贵、便宜之外为中价格。强弱筛选、预览与批量能力分组均使用模型库排名；人工能力指数不影响排名，续航页仍显示指数。无排名的变种归为未知，不进入能力维度排行。旧能力分界自动迁移为默认排名分界，价格设置保留。贵与便宜可分别选价格来源；两边同时命中时归为贵。缺少所选价格或排名的模型归为未知，免费模型始终归为便宜。默认强 ≤20、弱 &gt;40；贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
+      '<p class="setting-note">按排名或按所选模型维度的分数判定强、弱；两种模式分别保存阈值，切换不会丢失。中间范围为中能力。向强的方向包含分界，向弱的方向不包含分界：排名强 ≤15、弱 &gt;40；分数强 ≥85、弱 &lt;70。贵与便宜可分别选价格来源，两边同时命中时归为贵。缺少所选维度或价格的模型归为未知，免费模型始终归为便宜。贵 ≥0.2、便宜 ≤0.03（缓存读取价）。</p></div></section>';
   }
   function classificationInput(e) {
     const el = e.target.closest("[data-classification]");
     if (!el || classificationSaving) return;
     const key = el.dataset.classification;
     const value = key.endsWith("Equal") ? el.value === "true" : key.endsWith("Source") ? el.value : el.value === "" ? null : Number(el.value);
-    classificationDraft = { ...(classificationDraft || classificationConfig()), [key]: value };
+    const next = { ...(classificationDraft || classificationConfig()), [key]: value };
+    if (["strong", "weak", "strongEqual", "weakEqual"].includes(key) && next.profiles?.[next.abilityMode]) next.profiles = { ...next.profiles, [next.abilityMode]: { ...next.profiles[next.abilityMode], [key]: value } };
+    classificationDraft = next;
     const dirty = !sameValue(classificationDraft, classificationConfig());
     const btn = $("[data-classification-save]"); if (btn) btn.hidden = !dirty;
     const label = $("#classificationSummary"); if (label) label.textContent = dirty ? "未保存：修改仅为草稿，点保存后生效。" : "已保存：路由规则与分类共用当前分界。";
   }
+
 
   function balanceSettingsColumns() {
     const root=$("#settings"),cols=Array.from(root.querySelectorAll(".settings-col"));if(cols.length!==2)return;
@@ -4908,19 +4960,21 @@
     return "较上次 " + (n > 0 ? "+" : "") + n;
   }
   function libraryResultHtml(job, lib) {
-    const when = fmtTime(job.finishedAt || job.updatedAt) || "时间未知";
+    const when = fmtTime(job.finishedAt ?? job.updatedAt) || "时间未知";
     if (job.phase === "ready" || job.phase === "done") {
       const count = job.count != null ? job.count : lib?.count;
-      let delta = Number.isFinite(Number(job.countDelta)) ? Number(job.countDelta) : null;
-      if (delta == null && Number.isFinite(Number(job.previousCount)) && Number.isFinite(Number(count))) delta = Number(count) - Number(job.previousCount);
-      return '<p class="setting-note library-result library-ok">上次刷新成功 · ' + esc(when) + ' · ' + esc(count != null ? count : "?") + ' 个模型（' + esc(libraryDeltaText(delta)) + '）· 数据截止 ' + esc(job.dataDate || lib?.dataDate || "暂无数据日期") + '</p>';
+      let delta = finite(job.countDelta) ? job.countDelta : null;
+      if (delta == null && finite(job.previousCount) && finite(count)) delta = count - job.previousCount;
+      return '<p class="setting-note library-result library-ok">上次刷新成功 · ' + esc(when) + ' · ' + esc(count != null ? count : "?") + '个模型已更新能力指数（' + esc(libraryDeltaText(delta)) + '）· 数据截止 ' + esc(job.dataDate || lib?.dataDate || "暂无数据日期") + '</p>';
     }
     if (job.phase === "error") {
+      if (!(lib?.fetchedAt > 0)) return '<p class="setting-note warning-note library-result library-bad">上次刷新失败：' + esc(job.error || "未知错误") + '（' + esc(when) + '），尚无可用模型库数据，请重试</p>';
       const oldAt = fmtTime(lib?.fetchedAt) || "尚未获取";
       const oldCount = lib?.count != null ? "，" + lib.count + " 个模型" : "";
       return '<p class="setting-note warning-note library-result library-bad">上次刷新失败：' + esc(job.error || "未知错误") + '（' + esc(when) + '），正在使用 ' + esc(oldAt) + ' 的旧数据' + esc(oldCount) + '（数据截止 ' + esc(lib?.dataDate || "暂无数据日期") + '）</p>';
     }
     if (job.phase === "cancelled") {
+      if (!(lib?.fetchedAt > 0)) return '<p class="setting-note library-result library-cancelled">上次刷新已取消（' + esc(when) + '），尚无可用模型库数据</p>';
       return '<p class="setting-note library-result library-cancelled">上次刷新已取消（' + esc(when) + '），正在使用 ' + esc(fmtTime(lib?.fetchedAt) || "尚未获取") + ' 的旧数据</p>';
     }
     return "";
@@ -4985,7 +5039,7 @@
     else if(job.phase==="parsing")progress="正在解析";
     else if(job.phase==="cancelled")progress="已取消，继续使用原有数据";
     else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");
-    else if(lib.count!=null)progress=lib.count+" 个模型 · "+libraryCountChange(lib);
+    else if(lib.count!=null)progress=lib.count+"个模型已更新能力指数 · "+libraryCountChange(lib);
     const busy=job.phase==="downloading"||job.phase==="parsing";
     const cancelBtn=busy?'<button class="btn" type="button" data-library-cancel>取消更新</button>':"";
     const pct=job.phase==="downloading"&&job.totalBytes>0?Math.min(100,Math.round((job.receivedBytes||0)/job.totalBytes*100)):(job.phase==="parsing"?100:null);
@@ -5043,6 +5097,13 @@
     }
   }
   $("#settings").addEventListener("click",async(e)=>{
+    const modeButton = e.target.closest("[data-classification-mode]");
+    if (modeButton) {
+      if (classificationSaving || (modeButton.dataset.classificationMode === classificationConfig().abilityMode && classificationDraft == null)) return;
+      classificationDraft = window.IRClassification.switchAbilityMode(classificationDraft || classificationConfig(), modeButton.dataset.classificationMode);
+      renderSettings();
+      return;
+    }
     if(e.target.closest("[data-classification-save]")){
       if (classificationSaving) return;
       const next = { ...(classificationDraft || classificationConfig()) };

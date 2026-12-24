@@ -51,7 +51,7 @@ writeFileSync(USAGE, JSON.stringify({provider:"p",providerAccount:"",served:"m",
 writeFileSync(IDX,JSON.stringify({offset:999999,days:{},all:{}}));
 resetUsageIndexCache();
 const ix7=await readUsageIndex(IDX,USAGE,accountOf,{keepDays:100000,forceSave:true});
-eq("index schema upgraded",ix7.version,3);
+eq("index schema upgraded",ix7.version,4);
 eq("credit paired tokens",ix7.all["p||m"].creditIn,100);
 eq("full tokens remain separate",ix7.all["p||m"].in,10100);
 // Timestamp counters include requests at the quota read and subtract later ones.
