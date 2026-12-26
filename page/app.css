@@ -355,6 +355,12 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .menu .it.on { color: var(--accent); font-weight: 600; }
 .menu .it .tick { margin-left: auto; font-size: 12px; opacity: .9; }
 .menu .sep { height: 1px; margin: 4px 2px; background: var(--line-2); }
+.menu .menu-form { display: flex; flex-direction: column; gap: 7px; min-width: 240px; max-width: 320px; padding: 8px 9px 9px; }
+.menu .menu-form-title { font-size: 12px; font-weight: 600; color: var(--fg); }
+.menu .menu-form-hint { font-size: 11px; line-height: 1.45; color: var(--fg-3); white-space: normal; }
+.menu .menu-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--fg-2); }
+.menu .menu-field input { width: 142px; min-width: 0; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--fg); font: inherit; }
+.menu .menu-form-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
 .rule-menu { min-width: 0; overscroll-behavior: contain; background: var(--card); animation: none; }
 .rule-menu .it { justify-content: space-between; white-space: nowrap; overflow-wrap: normal; min-height: 32px; }
 .rule-menu .it:focus-visible { outline-offset: -2px; background: var(--accent-soft); }

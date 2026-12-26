@@ -472,6 +472,55 @@
     el.innerHTML = "";
     for (const it of items) {
       if (it.sep) { const d = document.createElement("div"); d.className = "sep"; el.appendChild(d); continue; }
+      if (it.form) {
+        const form = document.createElement("div");
+        form.className = "menu-form";
+        const spec = it.form || {};
+        if (spec.title) {
+          const title = document.createElement("div"); title.className = "menu-form-title"; title.textContent = spec.title; form.appendChild(title);
+        }
+        if (spec.hint) {
+          const hint = document.createElement("div"); hint.className = "menu-form-hint"; hint.textContent = spec.hint; form.appendChild(hint);
+        }
+        const inputs = {};
+        for (const field of (spec.fields || [])) {
+          const label = document.createElement("label"); label.className = "menu-field";
+          const caption = document.createElement("span"); caption.textContent = field.label || field.name || ""; label.appendChild(caption);
+          const input = document.createElement("input");
+          input.type = field.type || "text";
+          input.name = field.name || "";
+          if (field.value != null && field.value !== "") input.value = String(field.value);
+          if (field.placeholder) input.placeholder = field.placeholder;
+          if (field.min != null) input.min = String(field.min);
+          if (field.max != null) input.max = String(field.max);
+          if (field.step != null) input.step = String(field.step);
+          if (field.required) input.required = true;
+          input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.preventDefault(); });
+          label.appendChild(input); form.appendChild(label); inputs[input.name] = input;
+        }
+        if (spec.note) {
+          const note = document.createElement("div"); note.className = "menu-form-hint"; note.textContent = spec.note; form.appendChild(note);
+        }
+        const actions = document.createElement("div"); actions.className = "menu-form-actions";
+        const ok = document.createElement("button"); ok.type = "button"; ok.className = "btn"; ok.textContent = spec.okLabel || "保存";
+        ok.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const values = {}; for (const [name, input] of Object.entries(inputs)) values[name] = input.value;
+          try {
+            const result = spec.pick(values);
+            if (result === true) closeMenu();
+            else if (typeof result === "string" && result) toast(result, "bad");
+          } catch (err) { note(err); toast("操作失败", "bad"); }
+        });
+        actions.appendChild(ok);
+        if (typeof spec.onBack === "function") {
+          const back = document.createElement("button"); back.type = "button"; back.className = "btn secondary"; back.textContent = "返回";
+          back.addEventListener("click", (ev) => { ev.stopPropagation(); closeMenu(); spec.onBack(); });
+          actions.appendChild(back);
+        }
+        form.appendChild(actions); el.appendChild(form);
+        continue;
+      }
       if (it.custom) {
         const wrap = document.createElement("div");
         wrap.className = "menu-custom";
@@ -891,7 +940,8 @@
     { id: "limited", name: "专属额度", cls: "limited" },
   ];
   // 手动「最快过期」：账号级默认 + 模型级覆盖，规则和宿主 lib/expiry-overrides.mjs 一致。
-  const EXPIRY_UNIT_LABELS = { "5h": "每 5 小时重置", day: "每天重置", week: "每周重置", month: "每月重置", custom: "自定义重置" };
+  const EXPIRY_FIXED_UNITS = ["day", "week", "month"];
+  const EXPIRY_FIXED_LABELS = { day: "每天重置", week: "每周重置", month: "每月重置" };
   const EXPIRY_HOUR = 3600000;
   function expiryAddMonths(ms, months) {
     const d = new Date(ms), day = d.getDate();
@@ -900,46 +950,101 @@
     d.setDate(Math.min(day, last));
     return d.getTime();
   }
-  function createExpiryOverride(unit, hours, nowMs = Date.now()) {
-    const now = Number(nowMs);
-    if (!(now > 0) || !EXPIRY_UNIT_LABELS[unit]) return null;
-    if (unit === "custom") {
-      const n = Number(hours);
-      if (!Number.isFinite(n) || n <= 0 || n > 876000) return null;
-      return { unit, hours: Math.round(n * 100) / 100, at: Math.round(now + n * EXPIRY_HOUR) };
+  function normalizeExpiryOverride(cfg) {
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
+    const at = Number(cfg.at);
+    if (!(at > 0) || !Number.isFinite(at)) return null;
+    if (cfg.unit === "5h" || cfg.unit === "custom") {
+      const hours = cfg.unit === "5h" ? 5 : Number(cfg.hours) > 0 ? Number(cfg.hours) : Number(cfg.days) > 0 ? Number(cfg.days) * 24 : 0;
+      if (!(hours > 0) || !Number.isFinite(hours) || hours > 876000) return null;
+      return { unit: "reset", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
     }
+    if (cfg.unit === "reset") {
+      const hours = Number(cfg.hours) > 0 ? Number(cfg.hours) : Number(cfg.days) > 0 ? Number(cfg.days) * 24 : 0;
+      if (!(hours > 0) || !Number.isFinite(hours) || hours > 876000) return null;
+      return { unit: "reset", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
+    }
+    if (cfg.unit === "at" || EXPIRY_FIXED_UNITS.includes(cfg.unit)) return { unit: cfg.unit, at: Math.round(at) };
+    return null;
+  }
+  function createExpiryOverride(unit, value, nowMs = Date.now()) {
+    const now = Number(nowMs);
+    if (!(now > 0) || !Number.isFinite(now)) return null;
+    if (unit === "at") {
+      const at = Number(value);
+      if (!(at > now) || !Number.isFinite(at)) return null;
+      return { unit: "at", at: Math.round(at) };
+    }
+    if (unit === "reset") {
+      const hours = Number(value?.hours), at = Number(value?.at);
+      if (!Number.isFinite(hours) || hours <= 0 || hours > 876000) return null;
+      if (!(at > now) || !Number.isFinite(at) || at > now + hours * EXPIRY_HOUR) return null;
+      return { unit: "reset", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
+    }
+    if (!EXPIRY_FIXED_UNITS.includes(unit)) return null;
     if (unit === "month") return { unit, at: expiryAddMonths(now, 1) };
-    const span = unit === "5h" ? 5 : unit === "week" ? 7 * 24 : 24;
-    return { unit, at: Math.round(now + span * EXPIRY_HOUR) };
+    return { unit, at: Math.round(now + (unit === "week" ? 7 : 1) * 24 * EXPIRY_HOUR) };
   }
   function resolveExpiryOverride(cfg, nowMs = Date.now()) {
-    if (!cfg || typeof cfg !== "object" || !EXPIRY_UNIT_LABELS[cfg.unit]) return null;
-    let at = Number(cfg.at);
-    if (!(at > 0) || !Number.isFinite(at)) return null;
+    const value = normalizeExpiryOverride(cfg);
+    if (!value) return null;
+    let at = value.at;
     const now = Number(nowMs) || 0;
-    if (cfg.unit === "custom") {
-      const hours = Number(cfg.hours) > 0 ? Number(cfg.hours) : Number(cfg.days) > 0 ? Number(cfg.days) * 24 : 0;
-      if (!(hours > 0) || !Number.isFinite(hours)) return null;
+    if (value.unit === "at") return at > now ? { unit: "at", at } : null;
+    if (value.unit === "reset") {
+      const step = value.hours * EXPIRY_HOUR;
       let guard = 0;
-      while (at <= now && guard++ < 100000) at += hours * EXPIRY_HOUR;
-      return { unit: "custom", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
+      while (at <= now && guard++ < 100000) at += step;
+      return { unit: "reset", hours: value.hours, at: Math.round(at) };
     }
     let guard = 0;
-    while (at <= now && guard++ < 100000) at = cfg.unit === "month" ? expiryAddMonths(at, 1) : at + (cfg.unit === "5h" ? 5 : cfg.unit === "week" ? 7 * 24 : 24) * EXPIRY_HOUR;
-    return { unit: cfg.unit, at: Math.round(at) };
+    while (at <= now && guard++ < 100000) at = value.unit === "month" ? expiryAddMonths(at, 1) : at + (value.unit === "week" ? 7 : 1) * 24 * EXPIRY_HOUR;
+    return { unit: value.unit, at: Math.round(at) };
   }
   function expiryOverrideOf(r, m) {
     const ownKey = modelKeyOf(r, m), accountKey = accountOptionKey(r);
     const own = state.expiryOverrides?.[ownKey] || null;
     const account = state.expiryOverrides?.[accountKey] || null;
-    if (own) return { cfg: own, inherited: false, key: ownKey };
-    if (account) return { cfg: account, inherited: true, key: accountKey };
+    if (own && resolveExpiryOverride(own)) return { cfg: normalizeExpiryOverride(own), inherited: false, key: ownKey };
+    if (account && resolveExpiryOverride(account)) return { cfg: normalizeExpiryOverride(account), inherited: true, key: accountKey };
     return null;
   }
   function expiryUnitLabel(cfg) {
-    if (!cfg) return "";
-    if (cfg.unit === "custom") return "每 " + (Number.isFinite(Number(cfg.hours)) ? Number(cfg.hours) : Number(cfg.days) * 24 || "") + " 小时重置";
-    return EXPIRY_UNIT_LABELS[cfg.unit] || "";
+    const value = normalizeExpiryOverride(cfg);
+    if (!value) return "";
+    if (value.unit === "at") return "设定时间过期";
+    if (value.unit === "reset") return "设定时间重置 · 每 " + value.hours + " 小时";
+    return "固定时间重置 · " + (EXPIRY_FIXED_LABELS[value.unit] || "");
+  }
+  function expiryModeOf(cfg) {
+    const value = normalizeExpiryOverride(cfg);
+    if (!value) return "";
+    return value.unit === "at" ? "at" : value.unit === "reset" ? "reset" : "fixed";
+  }
+  // 本地日期/时间表单值（不要用 UTC，否则用户看到的 8:00 会差时区）。
+  function expiryPad2(n) { return String(n).padStart(2, "0"); }
+  function expiryDateValue(ms) {
+    const d = new Date(Number(ms) || 0);
+    return d.getFullYear() + "-" + expiryPad2(d.getMonth() + 1) + "-" + expiryPad2(d.getDate());
+  }
+  function expiryTimeValue(ms) {
+    const d = new Date(Number(ms) || 0);
+    return expiryPad2(d.getHours()) + ":" + expiryPad2(d.getMinutes());
+  }
+  function expiryLocalTime(dateText, timeText, defaultEndOfDay) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateText || ""));
+    if (!m) return NaN;
+    const y = Number(m[1]), mo = Number(m[2]), day = Number(m[3]);
+    let h = defaultEndOfDay ? 23 : 0, mi = defaultEndOfDay ? 59 : 0, sec = defaultEndOfDay ? 59 : 0;
+    const rawTime = String(timeText || "").trim();
+    if (rawTime) {
+      const t = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(rawTime);
+      if (!t) return NaN;
+      h = Number(t[1]); mi = Number(t[2]); sec = t[3] ? Number(t[3]) : 0;
+    }
+    const d = new Date(y, mo - 1, day, h, mi, sec, 0);
+    if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day || h > 23 || mi > 59 || sec > 59) return NaN;
+    return d.getTime();
   }
   // 账号默认只来自账号行亲自设置；聚合值永不写回这个稳定键。
   const accountOptionKey = (r) => r.providerId + "|" + (r.account || "") + "|@account";
@@ -2369,17 +2474,31 @@
   });
 
   // 最快过期：账号行设置对下面所有模型生效，模型行只覆盖自己。
-  function setExpiryOverride(r, m, unit, hours) {
+  function expiryOverrideText(cfg, nowMs = Date.now()) {
+    const value = normalizeExpiryOverride(cfg);
+    if (!value) return "";
+    const resolved = resolveExpiryOverride(value, nowMs);
+    if (!resolved) return "";
+    if (value.unit === "at") return "设定时间过期（" + (fmtTime(value.at, nowMs) || "所选时间") + " 到期，之后清除设置）";
+    if (value.unit === "reset") return "设定时间重置（每 " + value.hours + " 小时，下次 " + (fmtTime(resolved.at, nowMs) || "所选时间") + "）";
+    return "固定时间重置（" + (EXPIRY_FIXED_LABELS[value.unit] || expiryUnitLabel(value)) + "）";
+  }
+  function setExpiryOverride(r, m, cfg) {
     const key = m ? modelKeyOf(r, m) : accountOptionKey(r);
     state.expiryOverrides = asMap(state.expiryOverrides);
-    if (unit == null) delete state.expiryOverrides[key];
-    else {
-      const cfg = createExpiryOverride(unit, hours);
-      if (!cfg) { toast("自定义小时数需大于 0，最多 876000 小时", "bad"); return; }
-      state.expiryOverrides[key] = cfg;
+    let normalized = null;
+    if (cfg != null) {
+      normalized = normalizeExpiryOverride(cfg);
+      if (!normalized || !resolveExpiryOverride(normalized)) {
+        toast("最快过期设置无效或时间已过，请重新选择", "bad");
+        return false;
+      }
+      state.expiryOverrides[key] = normalized;
+    } else {
+      delete state.expiryOverrides[key];
     }
     state.dirtyKeys.expiryOverrides.add(key);
-    if (!m && unit == null) {
+    if (!m && cfg == null) {
       state.expirePicks = asMap(state.expirePicks);
       delete state.expirePicks[r.key];
       store.set("expirePicks", state.expirePicks);
@@ -2387,35 +2506,108 @@
     touchConfig();
     applyOverridesToRows();
     renderEndurance();
-    toast(unit == null
+    toast(cfg == null
       ? (m ? "已恢复账号的最快过期设置" : "已恢复自动识别的最快过期")
-      : "最快过期已设为" + (unit === "custom" ? "每 " + Number(hours) + " 小时重置" : expiryUnitLabel({ unit })) + (m ? "（仅此模型）" : "（本账号所有模型）"));
+      : "最快过期已设为" + expiryOverrideText(normalized) + (m ? "（仅此模型）" : "（本账号所有模型）"));
+    return true;
+  }
+  function expiryMainLabel(mode, own) {
+    if (mode === "at") return "设定时间过期" + (own?.unit === "at" ? "（当前：" + (fmtTime(own.at) || "已设定") + "）" : "");
+    if (mode === "reset") return "设定时间重置" + (own?.unit === "reset" ? "（当前：每 " + own.hours + " 小时）" : "");
+    if (mode === "fixed") return "固定时间重置" + (own && EXPIRY_FIXED_UNITS.includes(own.unit) ? "（当前：" + (EXPIRY_FIXED_LABELS[own.unit] || "") + "）" : "");
+    return "固定时间重置";
   }
   function expirySettingItems(r, m, btn, opts = {}) {
     const ownKey = m ? modelKeyOf(r, m) : accountOptionKey(r);
-    const own = state.expiryOverrides?.[ownKey] || null;
-    const account = m ? state.expiryOverrides?.[accountOptionKey(r)] || null : null;
+    const ownRaw = state.expiryOverrides?.[ownKey] || null;
+    const own = normalizeExpiryOverride(ownRaw);
+    const activeOwn = own && resolveExpiryOverride(own) ? own : null;
+    const accountRaw = m ? normalizeExpiryOverride(state.expiryOverrides?.[accountOptionKey(r)] || null) : null;
+    const account = accountRaw && resolveExpiryOverride(accountRaw) ? accountRaw : null;
     const items = [];
     if (m && m.scope === "timed") {
       items.push({ label: "当前适用额度为限时额度，按额度自带的到期时间计算", disabled: true });
-      if (own) items.push({ sep: true }, { label: "清除此模型的手动设置", pick: () => setExpiryOverride(r, m, null) });
+      if (ownRaw) items.push({ sep: true }, { label: "清除此模型的手动设置", pick: () => setExpiryOverride(r, m, null) });
       return items;
     }
-    if (opts.custom) {
-      const current = own?.unit === "custom" ? (Number.isFinite(Number(own.hours)) ? Number(own.hours) : Number(own.days) * 24) : "";
-      items.push({ label: "自定义重置（单位：小时）", disabled: true });
-      items.push({ custom: {
-        value: current, min: 0.01, max: 876000, step: 0.01, okLabel: "保存",
-        placeholder: "例如 6.5", pick: (v) => setExpiryOverride(r, m, "custom", v),
-      } });
+    if (opts.mode === "fixed") {
+      items.push({ label: "固定时间重置 · 选择周期", disabled: true });
+      for (const unit of EXPIRY_FIXED_UNITS) {
+        items.push({
+          label: EXPIRY_FIXED_LABELS[unit],
+          on: activeOwn?.unit === unit,
+          pick: () => { setExpiryOverride(r, m, createExpiryOverride(unit, null)); },
+        });
+      }
       items.push({ sep: true }, { label: "返回", pick: () => openExpiryMenu(btn, r, m) });
       return items;
     }
-    if (m && account) items.push({ label: "继承账号设置：" + expiryUnitLabel(account), disabled: true });
+    if (opts.mode === "at") {
+      const now = Date.now();
+      const current = activeOwn?.unit === "at" ? activeOwn : null;
+      items.push({ form: {
+        title: "设定时间过期",
+        hint: "日期必填；时间不填默认当天 23:59:59。到这个时间就算到期，过期后自动清除本次设置。",
+        fields: [
+          { name: "date", type: "date", label: "过期日期", value: current ? expiryDateValue(current.at) : "", min: expiryDateValue(now), required: true },
+          { name: "time", type: "time", label: "过期时间（可不填）", value: current ? expiryTimeValue(current.at) : "", step: 1 },
+        ],
+        okLabel: "保存",
+        pick: (v) => {
+          if (!v.date) return "请选择过期日期";
+          const at = expiryLocalTime(v.date, v.time, true);
+          if (!Number.isFinite(at)) return "日期或时间格式不正确";
+          if (!(at > Date.now())) return "过期时间必须晚于当前时间";
+          const cfg = createExpiryOverride("at", at, Date.now());
+          if (!cfg) return "过期时间设置无效";
+          return setExpiryOverride(r, m, cfg) ? true : "设置失败";
+        },
+        onBack: () => openExpiryMenu(btn, r, m),
+      } });
+      return items;
+    }
+    if (opts.mode === "reset") {
+      const old = activeOwn?.unit === "reset" ? activeOwn : null;
+      const resolved = old ? resolveExpiryOverride(old) : null;
+      const hours = old ? old.hours : "";
+      items.push({ form: {
+        title: "设定时间重置",
+        hint: "填写重置间隔（小时）和下次重置时间。下次重置必须晚于现在，且不能超过当前时间 + 所填小时数。到点后按该小时数循环，例如每 24 小时。",
+        fields: [
+          { name: "hours", type: "number", label: "重置间隔（小时）", value: hours, min: 0.01, max: 876000, step: 0.01, placeholder: "例如 24", required: true },
+          { name: "date", type: "date", label: "下次重置日期", value: resolved ? expiryDateValue(resolved.at) : "", required: true },
+          { name: "time", type: "time", label: "下次重置时间", value: resolved ? expiryTimeValue(resolved.at) : "", step: 1 },
+        ],
+        okLabel: "保存",
+        pick: (v) => {
+          const h = Number(v.hours);
+          if (!Number.isFinite(h) || h <= 0 || h > 876000) return "小时数需大于 0，最多 876000";
+          if (!v.date) return "请选择下次重置日期";
+          const at = expiryLocalTime(v.date, v.time, true);
+          if (!Number.isFinite(at)) return "日期或时间格式不正确";
+          const now = Date.now();
+          if (!(at > now)) return "下次重置时间必须晚于当前时间";
+          if (at > now + h * EXPIRY_HOUR) return "下次重置时间不能超过当前时间 + " + h + " 小时";
+          const cfg = createExpiryOverride("reset", { hours: h, at }, now);
+          if (!cfg) return "重置时间设置无效";
+          return setExpiryOverride(r, m, cfg) ? true : "设置失败";
+        },
+        onBack: () => openExpiryMenu(btn, r, m),
+      } });
+      return items;
+    }
+    const mode = expiryModeOf(activeOwn);
+    // 主菜单先给三种手动设置，恢复默认紧随其后；自动识别候选放到分隔线后。
+    items.push({ label: expiryMainLabel("at", activeOwn), on: mode === "at", pick: () => openExpiryMenu(btn, r, m, { mode: "at" }) });
+    items.push({ label: expiryMainLabel("fixed", activeOwn), on: mode === "fixed", pick: () => openExpiryMenu(btn, r, m, { mode: "fixed" }) });
+    items.push({ label: expiryMainLabel("reset", activeOwn), on: mode === "reset", pick: () => openExpiryMenu(btn, r, m, { mode: "reset" }) });
+    items.push({ sep: true }, { label: "恢复默认", pick: () => setExpiryOverride(r, m, null) });
+    if (m && account) items.push({ sep: true }, { label: "继承账号设置：" + expiryUnitLabel(account), disabled: true });
     if (!m) {
       const cands = expiryCandidates(r);
-      if (!own && cands.length > 1) {
+      if (!activeOwn && cands.length > 1) {
         const picked = state.expirePicks[r.key];
+        items.push({ sep: true }, { label: "自动识别（选择候选额度）", disabled: true });
         for (const q of cands) {
           const fe = fmtExpiry(q.at);
           const amount = q.expiringLeft == null ? q.left : q.expiringLeft;
@@ -2432,24 +2624,7 @@
             },
           });
         }
-        items.push({ sep: true });
       }
-    }
-    for (const unit of ["5h", "day", "week", "month"]) {
-      items.push({
-        label: EXPIRY_UNIT_LABELS[unit],
-        on: own?.unit === unit,
-        pick: () => setExpiryOverride(r, m, unit),
-      });
-    }
-    items.push({
-      label: "自定义重置" + (own?.unit === "custom" ? "（每 " + (Number.isFinite(Number(own.hours)) ? Number(own.hours) : Number(own.days) * 24) + " 小时）" : "…"),
-      on: own?.unit === "custom",
-      pick: () => openExpiryMenu(btn, r, m, { custom: true }),
-    });
-    if (own || (!m && state.expirePicks[r.key])) {
-      items.push({ sep: true });
-      items.push({ label: m ? "恢复默认（回到账号设置 / 自动识别）" : "恢复默认", pick: () => setExpiryOverride(r, m, null) });
     }
     return items;
   }

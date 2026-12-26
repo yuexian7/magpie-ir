@@ -12,6 +12,25 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-27：最快过期三种模式与 DIC 更新异常（0.22.2 / DIC 0.6.2）
+
+用户要求：
+
+> 最快过期主菜单先出现「设定时间过期」「固定时间重置」「设定时间重置」以及恢复默认。设定时间过期：日期必填，时间不选默认当天 23:59；一次性到点后清除手动设置、恢复自动/继承。固定时间重置：选择后出现每天、每周、每月，按固定日历周期（如每周本周期结束重置）。设定时间重置：小时输入框 + 下次重置时间，下次重置不能超过输入小时，例如 24h 和今天 08:00 则今天 08:00 触发，以后每天 08:00 循环。另：DIC 更新后报 EPERM stat。
+
+### 关键实现
+
+- 新存储模型：`at`（一次性绝对时间）、`day/week/month`（固定日历周期）、`reset`（`hours` + 下次 `at` 锚点，之后按 hours 循环）。`resolveExpiryOverride` 对 `at` 到点返回 null；`normalizeExpiryOverrides` 过滤过期的一次性设置；固定周期/小时循环由解析函数向前滚动，不依赖后台定时器写盘。
+- 页面主菜单先给三种模式，再给恢复默认，自动候选后移；二级菜单新增多字段表单（date/time/number）。日期与时间使用本地时区，日期必填，时间缺省按 23:59:59。设定时间重置在保存时校验：晚于当前、且不晚于当前时间 + 所填小时数；小时最大 876000。
+- 旧数据：`5h` → reset 5 小时且沿用旧 at 锚点；旧 `custom`（hours 或 days）→ reset（小时，days ×24）；旧 day/week/month → 固定周期。旧数据由宿主与页面两个解析副本同时兼容。
+- **DIC EPERM 根因**：已安装的 0.6.1 包内有一份从源码目录复制来的旧 `node_modules`（`.modules.yaml` 的 virtualStoreDir 指向 DIC 源码工作区而不是 profile），其中 pnpm 目录符号链接在更新后 stat 报 EPERM。清理该插件自带的陈旧 node_modules 后，发现 DIC 运行时动态 import 的 `@deepseek-ai/dsh-llm` 之前只声明为 peer，真实安装环境没有把它装进可解析路径（原来靠那份复制目录凑巧解析到）。DIC 0.6.2 将该 SDK 及必需的 @deepseek-ai/cordis、@deepseek-ai/dsh-error 固定为正式运行时 dependencies，锁文件与安装校验同步；不再依赖 profile 内嵌的陈旧 node_modules。
+- 安装修复注意：只删 `C:\Users\10975\.dsh\profiles\desktop\node_modules\dsh-ir-connect\node_modules` 这份插件级残留，不动 profile 其他依赖；重新启用 DIC 后必须用新的运行时依赖安装验证。IR 的 `research/` 调试预览不提交。
+
+### 测试/发布注意
+
+- IR 新增过期专项通过：一次性到期、固定日/周/月、小时锚点循环、缺省时间、非法小时/日期、旧 5h/custom 迁移；完整回归见发布记录。
+- DIC 0.6.2 的 118 项测试、`release:prepare`、临时安装、真实 Cordis 挂载和运行时依赖闭包 import 均通过；本机 profile 已安装 0.6.2，但当前 DSH 进程仍缓存旧模块解析路径（设置 enable 返回旧 ENOENT），需重启 DSH 后确认 fiber 变为 active。
+
 ## 2026-12-26：最快过期循环小时、DIC 同步/ACK 与路由组恢复（0.22.1）
 
 用户要求：
