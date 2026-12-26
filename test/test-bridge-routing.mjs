@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { prepareRecovery, parseBridgeData } from "../lib/bridge-routing.mjs";
+import { prepareRecovery, prepareGroupRecovery, parseBridgeData } from "../lib/bridge-routing.mjs";
 import { previewGroups } from "../lib/route-preview.mjs";
 const root = await mkdtemp(join(tmpdir(), "ir-readonly-recovery-"));
 const configDir = join(root,"cfg"), pluginDir = join(root,"plugin");
@@ -75,4 +75,16 @@ for(const match of [["*"],["p/*","q/*"]]) {
 assert.deepEqual(parseBridgeData("window.__IR_DATA__ = {} ;"),{});
 for(const text of ["alert(1)","window.__IR_DATA__ = {}; alert(1)","window.__IR_DATA__ = (()=>({}))()","window.__IR_DATA__ = null;"]) assert.throws(()=>parseBridgeData(text));
 await files(); await writeFile(snap,"window.__IR_DATA__ = (()=>({}))();");assert.equal((await prepareRecovery(args)).applied,false);
+// IR 路由组（affinity=turn 等）由同一个 group/ 继续，交给 IR 中间件按 avoid 绕开坏模型。
+const irGroup={...group,affinity:"turn"};
+const irDoc={...document,groups:[irGroup]}, irData={...data,currentGroups:[irGroup],previewGroups:previewGroups([irGroup],rows)};
+await files(irDoc,irData);
+assert.equal((await prepareRecovery(args)).applied,false,"direct recovery still rejects affinity=turn");
+const groupRecovery=await prepareGroupRecovery(args);
+assert.equal(groupRecovery.applied,true,groupRecovery.reason);
+assert.equal(groupRecovery.routedModel,"q/good");assert.deepEqual(groupRecovery.ordered,["q/good","p/other","p/bad"]);assert.equal(groupRecovery.groupId,"g");assert.equal(groupRecovery.scope,"one-ir-group-model");checks+=5;
+assert.deepEqual(await prepareGroupRecovery(args),groupRecovery);checks++;
+await files({...irDoc,groups:[{...irGroup,auto:true}]},irData);assert.equal((await prepareGroupRecovery(args)).applied,false);checks++;
+await files(irDoc,{...irData,routingData:{...irData.routingData,schemes:[{...irData.routingData.schemes[0],enabled:false}]}});assert.equal((await prepareGroupRecovery(args)).applied,false);checks++;
+await files({...irDoc,groups:[{...irGroup,members:["q/good"]}]},irData);assert.equal((await prepareGroupRecovery(args)).applied,false);checks++;
 console.log("bridge-routing read-only recovery tests ok",checks,"matrix checks; retained fixtures",root);

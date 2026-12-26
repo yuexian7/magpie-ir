@@ -6,6 +6,8 @@ page/jobs.js
 page/fingerprints.js
 page/fp-service.js
 page/fp-progress.js
+page/observations.js
+page/live-observations.js
 .ir-fp-mailbox/
 .ir-hosts/
 .ir-bridge-token

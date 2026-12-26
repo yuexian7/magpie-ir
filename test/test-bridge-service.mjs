@@ -1,12 +1,13 @@
 // End-to-end loopback bridge: nonce injection, receipt stripping, defer idempotency
 // and the boundaries that keep a browser page or a non-bridge client out.
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBridgeService } from "../lib/bridge-service.mjs";
 import { ensureBridge } from "../lib/bridge-host.mjs";
 import { readAvoid, AVOID_FILE } from "../lib/avoid-journal.mjs";
+import { readOps } from "../lib/log.mjs";
 
 let pass = 0, fail = 0;
 const ok = (name, value, extra) => { if (value) pass++; else { fail++; console.log("FAIL", name, extra ?? ""); } };
@@ -38,6 +39,7 @@ await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
 const upstreamUrl = "http://127.0.0.1:" + upstream.address().port;
 
 const dir = mkdtempSync(join(tmpdir(), "ir-bridge-"));
+mkdirSync(join(dir, "page"), { recursive: true });
 const missing = await ensureBridge({pluginDir:dir, version:"0.9.0", magpieUrl:upstreamUrl, nodePath:"not-an-executable"});
 ok("incomplete install refuses to dispatch a missing runner", !missing.running && !missing.started && missing.reason === "missing_runner");
 const calls = [];
@@ -58,7 +60,8 @@ const post = async (path, body, headers = {}) => { const res = await fetch(base 
 ok("health requires token", (await get("/v1/health")).status === 401);
 ok("health identity", (await get("/v1/health", auth)).body?.name === "magpie-ir-bridge");
 ok("config requires token", (await get("/v1/config")).status === 401);
-ok("config with token", (await get("/v1/config", auth)).body?.ok === true);
+const configReply = (await get("/v1/config", auth)).body;
+ok("config with token", configReply?.ok === true && /^[a-f0-9]{24}$/.test(configReply?.revision || ""));
 
 // A normal request without the bridge token must still be forwarded (DSH discovery
 // and sub-agents use it), but must never create a tracked nonce.
@@ -77,6 +80,10 @@ ok("reply still valid JSON", (() => { try { return JSON.parse(text).choices.leng
 const rec = await get("/v1/receipt?requestId=" + id, auth);
 ok("receipt captured with real target", rec.body?.receipt?.provider === "prov" && rec.body?.receipt?.model === "bad-model");
 ok("receipt keeps source", rec.body?.receipt?.source === "message" && rec.body?.receipt?.eligible === true);
+await new Promise((r) => setTimeout(r, 30));
+const liveFile = readFileSync(join(dir, "page", "live-observations.js"), "utf8");
+ok("upstream error appears in live observations before host refresh", liveFile.includes("bad-model") && liveFile.includes('"kind":"message"'));
+ok("upstream error also enters persistent activity log", (await readOps(join(dir, ".ir-log.txt"), "activity.upstream", 5)).some((x) => x.model === "bad-model" && x.kind === "message"));
 
 ok("defer rejects mismatch", (await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "other", source: "message" }, auth)).status === 409);
 const d1 = await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "bad-model", source: "message" }, auth);
@@ -84,6 +91,13 @@ ok("defer applies", d1.body?.applied === true && d1.body?.routedModel === "good-
 ok("matched terminal receipt persists actual leaf before defer ACK", (await readAvoid(join(dir, AVOID_FILE)))["prov|bad-model"] > Date.now());
 const d2 = await post("/v1/defer", { requestId: id, sessionId: sid, provider: "prov", model: "bad-model", source: "message" }, auth);
 ok("defer is idempotent", d2.body?.applied === true && d2.body?.replay === true && calls.length === 1);
+
+// Config sync is explicit: health exposes the revision DIC must ACK.
+let healthNow = (await get("/v1/health", auth)).body;
+ok("config revision exposed", healthNow?.configRevision === configReply.revision && healthNow?.configSynced === false);
+await post("/v1/heartbeat", { peer: "dsh-ir-connect", version: "0.6.0", configAck: configReply.revision }, auth);
+healthNow = (await get("/v1/health", auth)).body;
+ok("config ack recorded", healthNow?.configAck === configReply.revision && healthNow?.configSynced === true);
 
 // The recovery route may be consumed exactly once, and only for the same session+model.
 const resumeHeaders = { "x-ir-bridge-token": token, "x-ir-bridge-session-id": sid, "x-ir-bridge-resume-id": id };

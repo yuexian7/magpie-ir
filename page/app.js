@@ -136,6 +136,8 @@
     quotaPicks: store.get("quotaPicks", {}),
     // 每个账号「最快过期」显示哪一份额度（页面本地选择，无需写回宿主）
     expirePicks: store.get("expirePicks", {}),
+    // 手动最快过期：账号级默认 + 模型级覆盖（provider|account|...）。
+    expiryOverrides: {},
     // 上下文压缩要用的模型：以宿主保存的清单为准，页面只在本地改草稿。
     compressModels: [],
     compressSaved: null,
@@ -172,6 +174,7 @@
       typeOverrides: new Set(),
       scopes: new Set(),
       quotaPicks: new Set(),
+      expiryOverrides: new Set(),
       perUnitDefaults: new Set(),
       actualModels: new Set(),
       abilityScores: new Set(),
@@ -455,10 +458,11 @@
   const menu = { el: null, owner: null };
   function closeMenu() {
     if (!menu.el) return;
+    const owner = menu.owner;
     menu.el.hidden = true;
-    menu.el.classList.remove("group-model-picker", "real-model-picker");
+    menu.el.classList.remove("group-model-picker", "real-model-picker", "fp-model-picker");
     menu.el.style.maxHeight="";menu.el.style.bottom="auto";
-    if (menu.owner) menu.owner.classList.remove("on");
+    if (owner) { owner.classList.remove("on"); if (owner.id === "fpModel") owner.setAttribute("aria-expanded", "false"); }
     menu.el = null;
     menu.owner = null;
   }
@@ -511,7 +515,7 @@
   }
   function positionMenu(anchor,el) {
     const r = anchor.getBoundingClientRect();
-    el.style.left = "0px"; el.style.top = "0px";
+    el.style.left = "0px"; el.style.top = "0px"; el.style.right = "auto"; el.style.bottom = "auto";
     const w = el.offsetWidth, h = el.offsetHeight;
     let left = r.left;
     if (left + w > innerWidth - 8) left = Math.max(8, innerWidth - w - 8);
@@ -548,7 +552,7 @@
   let classificationDraft = null;
   let classificationSaving = null;
   const classificationConfig = () => window.IRClassification.normalizeClassification(state.settings?.classification);
-  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores", "callLimits"];
+  const CONFIG_MAPS = ["typeOverrides", "scopes", "quotaPicks", "quotaFlips", "perUnitDefaults", "actualModels", "abilityScores", "callLimits", "expiryOverrides"];
   let saveTimer = 0;
   let saveChain = Promise.resolve();
 
@@ -601,6 +605,7 @@
       typeOverrides: state.typeOverrides || {},
       scopes: state.scopes || {},
       quotaPicks: state.quotaPicks || {},
+      expiryOverrides: state.expiryOverrides || {},
       perUnitDefaults: state.perUnitDefaults || {},
       actualModels: state.actualModels || {},
       abilityScores: state.abilityScores || {},
@@ -764,6 +769,7 @@
       reconcileOverrideMap("typeOverrides", d.typeOverrides, true);
       reconcileOverrideMap("scopes", d.scopes, true);
       reconcileOverrideMap("quotaPicks", d.quotaPicks, true);
+      reconcileOverrideMap("expiryOverrides", d.expiryOverrides, true);
       reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults, true);
       reconcileOverrideMap("actualModels", d.actualModels, true);
       reconcileOverrideMap("abilityScores", d.abilityScores, true);
@@ -779,6 +785,7 @@
       reconcileOverrideMap("typeOverrides", d.typeOverrides ?? state.options.typeOverrides, false);
       reconcileOverrideMap("scopes", d.scopes ?? state.options.scopes, false);
       reconcileOverrideMap("quotaPicks", d.quotaPicks ?? state.options.quotaPicks, false);
+      reconcileOverrideMap("expiryOverrides", d.expiryOverrides ?? state.options.expiryOverrides, false);
       reconcileOverrideMap("perUnitDefaults", d.perUnitDefaults ?? state.options.perUnitDefaults, false);
       reconcileOverrideMap("actualModels", d.actualModels ?? state.options.actualModels, false);
       // 宿主会按最新模型库依赖换算人工能力值；这里是只读快照，用户下次
@@ -883,6 +890,57 @@
     { id: "timed", name: "限时额度", cls: "timed" },
     { id: "limited", name: "专属额度", cls: "limited" },
   ];
+  // 手动「最快过期」：账号级默认 + 模型级覆盖，规则和宿主 lib/expiry-overrides.mjs 一致。
+  const EXPIRY_UNIT_LABELS = { "5h": "每 5 小时重置", day: "每天重置", week: "每周重置", month: "每月重置", custom: "自定义重置" };
+  const EXPIRY_HOUR = 3600000;
+  function expiryAddMonths(ms, months) {
+    const d = new Date(ms), day = d.getDate();
+    d.setDate(1); d.setMonth(d.getMonth() + (months || 1));
+    const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+    d.setDate(Math.min(day, last));
+    return d.getTime();
+  }
+  function createExpiryOverride(unit, hours, nowMs = Date.now()) {
+    const now = Number(nowMs);
+    if (!(now > 0) || !EXPIRY_UNIT_LABELS[unit]) return null;
+    if (unit === "custom") {
+      const n = Number(hours);
+      if (!Number.isFinite(n) || n <= 0 || n > 876000) return null;
+      return { unit, hours: Math.round(n * 100) / 100, at: Math.round(now + n * EXPIRY_HOUR) };
+    }
+    if (unit === "month") return { unit, at: expiryAddMonths(now, 1) };
+    const span = unit === "5h" ? 5 : unit === "week" ? 7 * 24 : 24;
+    return { unit, at: Math.round(now + span * EXPIRY_HOUR) };
+  }
+  function resolveExpiryOverride(cfg, nowMs = Date.now()) {
+    if (!cfg || typeof cfg !== "object" || !EXPIRY_UNIT_LABELS[cfg.unit]) return null;
+    let at = Number(cfg.at);
+    if (!(at > 0) || !Number.isFinite(at)) return null;
+    const now = Number(nowMs) || 0;
+    if (cfg.unit === "custom") {
+      const hours = Number(cfg.hours) > 0 ? Number(cfg.hours) : Number(cfg.days) > 0 ? Number(cfg.days) * 24 : 0;
+      if (!(hours > 0) || !Number.isFinite(hours)) return null;
+      let guard = 0;
+      while (at <= now && guard++ < 100000) at += hours * EXPIRY_HOUR;
+      return { unit: "custom", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
+    }
+    let guard = 0;
+    while (at <= now && guard++ < 100000) at = cfg.unit === "month" ? expiryAddMonths(at, 1) : at + (cfg.unit === "5h" ? 5 : cfg.unit === "week" ? 7 * 24 : 24) * EXPIRY_HOUR;
+    return { unit: cfg.unit, at: Math.round(at) };
+  }
+  function expiryOverrideOf(r, m) {
+    const ownKey = modelKeyOf(r, m), accountKey = accountOptionKey(r);
+    const own = state.expiryOverrides?.[ownKey] || null;
+    const account = state.expiryOverrides?.[accountKey] || null;
+    if (own) return { cfg: own, inherited: false, key: ownKey };
+    if (account) return { cfg: account, inherited: true, key: accountKey };
+    return null;
+  }
+  function expiryUnitLabel(cfg) {
+    if (!cfg) return "";
+    if (cfg.unit === "custom") return "每 " + (Number.isFinite(Number(cfg.hours)) ? Number(cfg.hours) : Number(cfg.days) * 24 || "") + " 小时重置";
+    return EXPIRY_UNIT_LABELS[cfg.unit] || "";
+  }
   // 账号默认只来自账号行亲自设置；聚合值永不写回这个稳定键。
   const accountOptionKey = (r) => r.providerId + "|" + (r.account || "") + "|@account";
   const optionOf = (map, r, m) => map?.[modelKeyOf(r, m)] || map?.[accountOptionKey(r)] || null;
@@ -1174,41 +1232,55 @@
   }
  function providerExpiryCell(r) {
    const cands = expiryCandidates(r);
-    if (!cands.length) return "";
+    const override = r.expiryOverride;
     const picked = state.expirePicks[r.key];
-    const chosen = cands.find((q) => q.id === picked) || cands[0];
-    const fe = fmtExpiryCell(chosen.at);
-    const amount = chosen.expiringLeft == null ? chosen.left : chosen.expiringLeft;
-    const unit = chosen.unit || r.unit || "";
-    const numText = fmtNumCell(amount, cnUnits()) || "";
+    const chosen = cands.find((q) => q.id === picked) || cands[0] || null;
+    const fe = fmtExpiryCell(override ? override.at : chosen?.at);
+    const amount = override ? r.expiringLeft : (chosen ? (chosen.expiringLeft == null ? chosen.left : chosen.expiringLeft) : null);
+    const unit = (chosen?.unit || r.unit || "").trim();
+    const numText = finite(amount) ? (fmtNumCell(amount, cnUnits()) || "") : "";
     // 一格里同时有额度、单位和到期日：按可用宽度从「数字+单位」往后退，
     // 到期日永远保留（列的含义），单位实在放不下时退到 title。
     const timeText = fe ? fe.text : "";
-    const caretW = cands.length < 2 ? 0 : 16;
-    const avail = expiryTextAvail() - caretW - (timeText ? 4 + estTextPx(timeText, 12) : 0);
-    const withUnit = numText + (unit ? " " + unit : "");
+    const avail = expiryTextAvail() - 16 - (timeText ? 4 + estTextPx(timeText, 12) : 0);
+    const withUnit = numText ? numText + (unit ? " " + unit : "") : "";
     const text = estTextPx(withUnit, 12) <= avail ? withUnit : estTextPx(numText, 12) <= avail ? numText : "";
-    const inner = '<span class="expiry-amount">' + esc(text) + "</span>" +
-      '<span class="expiry-time ' + (fe ? fe.tone : "") + '">' + esc(fe ? fe.text : "") + "</span>";
-    const full = "额度 " + (withUnit || numText) + "，到期 " + ((fe && fe.full) || "未知") + "（精确到分钟见这里，单元格只显示日期）";
-    if (cands.length < 2) return '<span class="expiry-chip static" title="' + esc(full) + '">' + inner + "</span>";
-    return '<button class="expiry-chip' + (picked && picked !== cands[0]?.id ? " manual" : "") + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="' + esc("选择最快过期使用哪一份额度；当前 " + full) + '" title="' + esc(full + "。点击选择用哪一份额度的最快过期") + '">' +
+    const inner = (text ? '<span class="expiry-amount">' + esc(text) + "</span>" : "") +
+      (timeText ? '<span class="expiry-time ' + (fe ? fe.tone : "") + '">' + esc(timeText) + "</span>" : "");
+    const full = override
+      ? "手动最快过期（" + expiryUnitLabel(override) + "）：额度 " + (withUnit || numText || "未设置") + "，到期 " + ((fe && fe.full) || "未知")
+      : chosen
+        ? "额度 " + (withUnit || numText) + "，到期 " + ((fe && fe.full) || "未知") + "（精确到分钟见这里，单元格只显示日期）"
+        : "没有自动识别到最快过期，可手动设置";
+    const classes = "expiry-chip" + (override || (picked && picked !== cands[0]?.id) ? " manual" : "") + (timeText || text ? "" : " empty");
+    return '<button class="' + classes + '" type="button" data-expiry="' + esc(r.key) + '" aria-label="' + esc((timeText || text ? "修改最快过期；当前 " : "设置最快过期；") + full) + '" title="' + esc(full + "。点击设置或修改最快过期") + '">' +
       inner + '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
   }
 
   // 模型行的最快过期：按 tokens/1额度 估算这份最快过期额度还能跑多少 token。
- function modelExpiryCell(r, m) {
+  function modelExpiryCell(r, m) {
     if (m.type === "free") return "";
     // 供应商改了「tokens/1额度」后，续航 token 要跟着一起折算，
     // 不能还亮着宿主上一次按旧基线算出来的数。
     const per = shownPerUnit(r, m);
     const estimable = per > 0;
     const tokens = finite(m.expiringLeft) && per > 0 ? m.expiringLeft * per : (estimable ? m.expiringTokens : null);
-    if (!finite(tokens) || tokens <= 0) return "";
     const fe = m.expiringAt ? fmtExpiryCell(m.expiringAt) : null;
-    return '<span class="expiry-event" title="' + esc("≈ " + fmtTok(tokens, cnUnits()) + " token" + (fe && fe.full ? "，到期 " + fe.full : "")) + '">' +
-      '<span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>" +
-      (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") + "</span>";
+    const hasTokens = finite(tokens) && tokens > 0;
+    const hasAmount = finite(m.expiringLeft);
+    const content = hasTokens
+      ? '<span class="expiry-tokens">≈ ' + esc(fmtTok(tokens, cnUnits())) + " token</span>"
+      : hasAmount
+        ? '<span class="expiry-amount">' + esc(fmtNumCell(m.expiringLeft, cnUnits())) + (m.unit ? " " + esc(m.unit) : "") + "</span>"
+        : "";
+    const empty = !content && !fe;
+    const title = (hasTokens ? "≈ " + fmtTok(tokens, cnUnits()) + " token" : hasAmount ? fmtNumCell(m.expiringLeft, cnUnits()) + " " + (m.unit || "额度") : "没有自动识别到最快过期") +
+      (fe?.full ? "，到期 " + fe.full : "") + "。点击设置或修改这个模型的最快过期";
+    const inherited = m.expiryOverride?.inherited === true;
+    const classes = "expiry-chip model-expiry" + (m.expiryOverride ? " manual" : "") + (inherited ? " inherited" : "") + (empty ? " empty" : "");
+    return '<button class="' + classes + '" type="button" data-expiry-model="' + esc(modelDomValue(r, m)) + '" aria-label="' + esc(title) + '" title="' + esc(title) + '">' +
+      content + (fe ? '<span class="expiry-time ' + fe.tone + '">' + esc(fe.text) + "</span>" : "") +
+      '<svg class="expiry-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>';
   }
 
   // 「剩余额度」选择框：按钮本身就是剩余额度（数字 + 单位），
@@ -1489,7 +1561,7 @@
     const cfg = state.abilityScores[key];
     const manual = !!(cfg && finite(Number(cfg.value)));
     const value = manual ? Number(cfg.value) : m.intelligence;
-    if (!finite(value)) return '<span class="dim">无</span>';
+    if (!finite(value)) return '<button class="ability empty" type="button" data-ability="' + esc(modelDomValue(r, m)) + '" aria-label="能力评分：未设置，点击填写" title="没有模型库能力评分，点击填写 0–100 的人工值"></button>';
     const title = manual
       ? "人工能力评分 " + fmtAbility(value) + "；参照模型库 " + esc(cfg.depKey || "无") + "（" + fmtAbility(cfg.depScore) + "）。模型库更新时按参照比例同步，点按修改"
       : "模型库能力评分 " + fmtAbility(value) + "。点按可填写 0–100 的人工值，并选择最接近的模型库参照";
@@ -1624,7 +1696,7 @@
     // 重复的 ID 只会把名字挤成省略号。
     const nameFits = estTextPx(String(shownName), 13) <= providerNameAvail() - 40;
     const sameLabel = !shownId || shownId === shownName || !nameFits;
-    return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" data-real-model="'+esc(modelDomValue(r,m))+'" title="'+esc(title)+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span>'+(sameLabel?'':'<span class="id">'+esc(shownId)+'</span>')+'</span><span aria-hidden="true">⌄</span></button>';
+    return '<button type="button" class="expiry-chip real-model-chip'+(changed?" manual":"")+(inherited?" inherited":"")+'" title="'+esc(title)+'" data-real-model="'+esc(modelDomValue(r,m))+'" data-model-label="'+esc(providerModelLabel(m))+'">'+'<span class="txt"><span class="nm">'+esc(shownName)+'</span>'+(sameLabel?'':'<span class="id">'+esc(shownId)+'</span>')+'</span><span class="real-model-caret" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></span></button>';
   }
   function applyRealModelFeedback() {
     // 与 isRankingVariant 使用同一词边界；只看供应商原始身份，不能用自动候选洗掉变种标记。
@@ -1775,6 +1847,33 @@
   }
 
   // 把本地覆盖映射回行数据，供表格与预览共用。
+  function rowExpiryOverride(r) {
+    const cfg = state.expiryOverrides?.[accountOptionKey(r)];
+    return cfg ? { cfg, key: accountOptionKey(r) } : null;
+  }
+  function refreshRowExpiry(r, soon) {
+    const previous = r.expiryAuto;
+    const autoLeft = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : (previous?.left ?? null);
+    const autoAt = soon ? soon.at : (previous?.at ?? null);
+    const autoEvents = soon
+      ? concreteExpiryEvents(soon)
+      : (Array.isArray(previous?.events) ? previous.events : concreteExpiryEvents(r));
+    r.expiryAuto = { left: autoLeft, at: autoAt, events: autoEvents };
+    const edit = rowExpiryOverride(r);
+    const resolved = edit ? resolveExpiryOverride(edit.cfg) : null;
+    if (resolved) {
+      r.expiringLeft = r.totalLeft;
+      r.expiringAt = resolved.at;
+      r.expiringEvents = [];
+      r.expiryOverride = { ...resolved, inherited: false };
+    } else {
+      r.expiringLeft = autoLeft;
+      r.expiringAt = autoAt;
+      r.expiringEvents = autoEvents;
+      r.expiryOverride = null;
+    }
+    r.expiringRaw = r.expiringLeft;
+  }
   function applyOverridesToRows() {
     applyRealModelFeedback();
     for (const r of (state.data?.rows || [])) {
@@ -1798,9 +1897,7 @@
       r.totalUsed = q ? q.used : null;
       const soon = (r.quotas || []).filter((x) => x.scope !== "limited" && x.at != null && (x.expiringLeft == null ? x.left : x.expiringLeft) > 0)
         .sort((a, b) => (a.at - b.at) || ((a.id === qid ? 1 : 0) - (b.id === qid ? 1 : 0)))[0] || null;
-      r.expiringAt = soon?.at || null;
-      r.expiringLeft = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : null;
-      r.expiringEvents = concreteExpiryEvents(soon || r);
+      refreshRowExpiry(r, soon);
       applyManualPerUnit(r, Number(state.perUnitDefaults[r.key]));
       for (const m of r.models || []) recomputeScope(r, m);
     }
@@ -1898,7 +1995,7 @@
   // 行点击：展开 / 收起。R7：展开一个就收起其他所有
   document.addEventListener("click", (e) => {
     const t = e.target;
-    if (t.closest("[data-account-option],[data-real-model],[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],.menu")) return;
+    if (t.closest("[data-account-option],[data-real-model],[data-type],[data-scope],[data-calllimit],[data-quota],[data-perunit-pick],[data-expiry],[data-expiry-model],.menu")) return;
     const pr = t.closest(".prow");
     if (!pr) return;
     const key = pr.dataset.row;
@@ -1953,12 +2050,8 @@
     const soon = (r.quotas || [])
       .filter((q) => q.scope !== "limited" && q.at != null && (q.expiringLeft == null ? q.left : q.expiringLeft) > 0)
       .sort((a, b) => (a.at - b.at) || ((a.id === pick?.id ? 1 : 0) - (b.id === pick?.id ? 1 : 0)))[0] || null;
-    r.expiringRaw = soon ? (soon.expiringLeft == null ? soon.left : soon.expiringLeft) : null;
-    r.expiringAt = soon ? soon.at : null;
     // 换额度后若当前候选没有任何事件，保留宿主给的事件，避免「最快过期」被清空。
-    const soonEvents = concreteExpiryEvents(soon || {});
-    r.expiringEvents = soonEvents.length ? soonEvents : concreteExpiryEvents(r);
-    r.expiringLeft = r.expiringRaw;
+    refreshRowExpiry(r, soon);
     for (const m of r.models || []) recomputeScope(r, m);
   }
 
@@ -2057,11 +2150,18 @@
   // 模型自己的到期事件以宿主下发为准（宿主已按 scope 选好窗口）；
   // 只有用户改成限时 / 专属额度时才按所选窗口重算，选不中时回退宿主值。
   function recomputeScope(r, m) {
-    if (!m.expiryBase) m.expiryBase = {
-      left: m.expiringLeft ?? null,
-      at: m.expiringAt ?? null,
-      events: concreteExpiryEvents(m),
-    };
+    if (!m.expiryBase) {
+      const auto = m.expiryAuto && typeof m.expiryAuto === "object" ? m.expiryAuto : null;
+      m.expiryBase = auto ? {
+        left: auto.left ?? null,
+        at: auto.at ?? null,
+        events: Array.isArray(auto.events) ? auto.events.slice() : concreteExpiryEvents(m),
+      } : {
+        left: m.expiringLeft ?? null,
+        at: m.expiringAt ?? null,
+        events: concreteExpiryEvents(m),
+      };
+    }
     const pick = (r.quotas || []).find((x) => x.id === r.quotaPick) || null;
     let left = pick ? pick.left : null;
     let expLeft = m.expiryBase.left, expAt = m.expiryBase.at;
@@ -2083,10 +2183,22 @@
         expEvents = m.expiryBase.events.slice();
       }
     }
+    let override = null;
+    const edit = expiryOverrideOf(r, m);
+    if (edit && m.type !== "free" && m.scope !== "timed") {
+      const resolved = resolveExpiryOverride(edit.cfg);
+      if (resolved) {
+        expLeft = left;
+        expAt = resolved.at;
+        expEvents = [];
+        override = { ...resolved, inherited: edit.inherited };
+      }
+    }
     m.quotaLeft = left != null ? left : null;
     m.expiringLeft = expLeft;
     m.expiringAt = expAt;
     m.expiringEvents = expEvents;
+    m.expiryOverride = override;
     m.expiringLabel = expEvents[0]?.labelRaw || null;
     // 显示用的每单位 token 与表格一致：固定值 → 样本 → 用户近似值 → 默认近似值。
     const per = shownPerUnit(r, m);
@@ -2256,42 +2368,109 @@
     openMenu(picker, items);
   });
 
-  // 最快过期：选择用哪一份额度显示。
+  // 最快过期：账号行设置对下面所有模型生效，模型行只覆盖自己。
+  function setExpiryOverride(r, m, unit, hours) {
+    const key = m ? modelKeyOf(r, m) : accountOptionKey(r);
+    state.expiryOverrides = asMap(state.expiryOverrides);
+    if (unit == null) delete state.expiryOverrides[key];
+    else {
+      const cfg = createExpiryOverride(unit, hours);
+      if (!cfg) { toast("自定义小时数需大于 0，最多 876000 小时", "bad"); return; }
+      state.expiryOverrides[key] = cfg;
+    }
+    state.dirtyKeys.expiryOverrides.add(key);
+    if (!m && unit == null) {
+      state.expirePicks = asMap(state.expirePicks);
+      delete state.expirePicks[r.key];
+      store.set("expirePicks", state.expirePicks);
+    }
+    touchConfig();
+    applyOverridesToRows();
+    renderEndurance();
+    toast(unit == null
+      ? (m ? "已恢复账号的最快过期设置" : "已恢复自动识别的最快过期")
+      : "最快过期已设为" + (unit === "custom" ? "每 " + Number(hours) + " 小时重置" : expiryUnitLabel({ unit })) + (m ? "（仅此模型）" : "（本账号所有模型）"));
+  }
+  function expirySettingItems(r, m, btn, opts = {}) {
+    const ownKey = m ? modelKeyOf(r, m) : accountOptionKey(r);
+    const own = state.expiryOverrides?.[ownKey] || null;
+    const account = m ? state.expiryOverrides?.[accountOptionKey(r)] || null : null;
+    const items = [];
+    if (m && m.scope === "timed") {
+      items.push({ label: "当前适用额度为限时额度，按额度自带的到期时间计算", disabled: true });
+      if (own) items.push({ sep: true }, { label: "清除此模型的手动设置", pick: () => setExpiryOverride(r, m, null) });
+      return items;
+    }
+    if (opts.custom) {
+      const current = own?.unit === "custom" ? (Number.isFinite(Number(own.hours)) ? Number(own.hours) : Number(own.days) * 24) : "";
+      items.push({ label: "自定义重置（单位：小时）", disabled: true });
+      items.push({ custom: {
+        value: current, min: 0.01, max: 876000, step: 0.01, okLabel: "保存",
+        placeholder: "例如 6.5", pick: (v) => setExpiryOverride(r, m, "custom", v),
+      } });
+      items.push({ sep: true }, { label: "返回", pick: () => openExpiryMenu(btn, r, m) });
+      return items;
+    }
+    if (m && account) items.push({ label: "继承账号设置：" + expiryUnitLabel(account), disabled: true });
+    if (!m) {
+      const cands = expiryCandidates(r);
+      if (!own && cands.length > 1) {
+        const picked = state.expirePicks[r.key];
+        for (const q of cands) {
+          const fe = fmtExpiry(q.at);
+          const amount = q.expiringLeft == null ? q.left : q.expiringLeft;
+          const unit = q.unit || r.unit || "";
+          items.push({
+            label: "自动 · " + (q.name || "未命名额度") + "  " + fmtNum(amount, cnUnits()) + (unit ? " " + unit : "") + "  ·  " + (fe ? fe.text : ""),
+            on: q.id === (picked || cands[0].id),
+            pick: () => {
+              state.expirePicks = asMap(state.expirePicks);
+              state.expirePicks[r.key] = q.id;
+              store.set("expirePicks", state.expirePicks);
+              renderEndurance();
+              toast("最快过期已切换");
+            },
+          });
+        }
+        items.push({ sep: true });
+      }
+    }
+    for (const unit of ["5h", "day", "week", "month"]) {
+      items.push({
+        label: EXPIRY_UNIT_LABELS[unit],
+        on: own?.unit === unit,
+        pick: () => setExpiryOverride(r, m, unit),
+      });
+    }
+    items.push({
+      label: "自定义重置" + (own?.unit === "custom" ? "（每 " + (Number.isFinite(Number(own.hours)) ? Number(own.hours) : Number(own.days) * 24) + " 小时）" : "…"),
+      on: own?.unit === "custom",
+      pick: () => openExpiryMenu(btn, r, m, { custom: true }),
+    });
+    if (own || (!m && state.expirePicks[r.key])) {
+      items.push({ sep: true });
+      items.push({ label: m ? "恢复默认（回到账号设置 / 自动识别）" : "恢复默认", pick: () => setExpiryOverride(r, m, null) });
+    }
+    return items;
+  }
+  function openExpiryMenu(btn, r, m, opts = {}) {
+    const items = expirySettingItems(r, m, btn, opts);
+    if (items.length) openMenu(btn, items);
+  }
   document.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-expiry]");
     if (!btn) return;
     e.stopPropagation();
     const r = findRow(btn.dataset.expiry);
-    if (!r) return;
-    const cands = expiryCandidates(r);
-    if (cands.length < 2) return;
-    const picked = state.expirePicks[r.key];
-    const items = cands.map((q) => {
-      const fe = fmtExpiry(q.at);
-      const amount = q.expiringLeft == null ? q.left : q.expiringLeft;
-      const unit = q.unit || r.unit || "";
-      return {
-        label: (q.name || "未命名额度") + "  " + fmtNum(amount, cnUnits()) + (unit ? " " + unit : "") + "  ·  " + (fe ? fe.text : ""),
-        on: q.id === (picked || cands[0].id),
-        pick: () => {
-          state.expirePicks = asMap(state.expirePicks);
-          state.expirePicks[r.key] = q.id;
-          store.set("expirePicks", state.expirePicks);
-          renderEndurance();
-          toast("最快过期已切换");
-        },
-      };
-    });
-    items.push({ sep: true });
-    items.push({
-      label: "恢复默认", pick: () => {
-        state.expirePicks = asMap(state.expirePicks);
-        delete state.expirePicks[r.key];
-        store.set("expirePicks", state.expirePicks);
-        renderEndurance();
-      },
-    });
-    openMenu(btn, items);
+    if (r) openExpiryMenu(btn, r, null);
+  });
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expiry-model]");
+    if (!btn) return;
+    e.stopPropagation();
+    const r = findRowByDomKey(btn.dataset.expiryModel);
+    const m = r ? findModelDom(r, btn.dataset.expiryModel) : null;
+    if (r && m) openExpiryMenu(btn, r, m);
   });
 
   // 页面点出来的动作（写压缩规则、识别图片…）先记成本地「进行中」。
@@ -2420,7 +2599,7 @@
     const g = j.groups;
     if (g && (g.phase === "done" || g.phase === "error")) add("g" + g.token);
     const l = j.library;
-    if (l && ["done","ready","error","cancelled"].includes(l.phase)) add("l" + (l.token || l.fetchedAt || 0) + ":" + l.phase);
+    if (l && ["done","ready","error","cancelled"].includes(l.phase) && !libraryJobWillRetry(l)) add(libraryNoticeKey(l));
     const ge = j.groupsEdit;
     if (ge && (ge.phase === "done" || ge.phase === "error")) add("ge" + (ge.token || 0) + (ge.phase || ""));
     const f = j.fingerprint;
@@ -2490,7 +2669,7 @@
       const g = state.jobs?.groups;
       if (g && g.phase === "done" && !seenNotice("g" + g.token)) { toast("路由组已保存"); }
       if (g && g.phase === "error" && !seenNotice("g" + g.token)) { toast(g.error || "路由组保存失败"); }
-      const l = state.jobs?.library, lt = "l" + (l?.token || l?.fetchedAt || 0) + ":" + l?.phase;
+      const l = state.jobs?.library, lt = libraryNoticeKey(l);
       if (l && ["done","ready"].includes(l.phase) && !seenNotice(lt)) {
         toast("模型库已更新" + (l.count ? "（" + l.count + " 个模型，" + libraryCountChange(l) + "）" : ""));
         state.data={...state.data,modelLibrary:libraryDisplayMeta(state.data?.modelLibrary,l)};
@@ -2498,8 +2677,13 @@
         await pullData();
         if(state.tab==="settings")renderSettings();
       }
-      if (l && l.phase === "error" && !seenNotice(lt)) {
-        toast("模型库更新失败：" + (l.error || "未知错误"), "bad");
+      if (l && l.phase === "error") {
+        const retry = libraryJobWillRetry(l);
+        if (retry) {
+          if (!seenNotice(lt + ":retry")) toast("模型库下载波动，正在自动重试（第 " + Math.min(Number(l.maxAttempts) || 0, (Number(l.attempt) || 0) + 1) + " / " + (Number(l.maxAttempts) || 0) + " 次）…");
+        } else if (!seenNotice(lt)) {
+          toast("模型库更新失败：" + (l.error || "未知错误"), "bad");
+        }
       }
       const ge = state.jobs?.groupsEdit, get = "ge" + (ge?.token || 0) + (ge?.phase || "");
       if (ge && ge.phase === "done" && !seenNotice(get)) {
@@ -2609,7 +2793,7 @@
       }
     }
     const l = state.jobs?.library, g = state.jobs?.groups, ge = state.jobs?.groupsEdit, f = state.jobs?.fingerprint, fb = state.jobs?.fpbank;
-    const active = ["running", "downloading", "parsing"].includes(l?.phase) || g?.phase === "saving" || ["saving","running"].includes(ge?.phase) || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
+    const active = ["running", "downloading", "parsing"].includes(l?.phase) || libraryJobWillRetry(l) || g?.phase === "saving" || ["saving","running"].includes(ge?.phase) || f?.phase === "running" || fb?.phase === "running" || state.jobs?.compress?.phase === "running" || state.jobs?.bridge?.phase === "testing" || pendingJobs.size > 0;
     // 没有进行中的任务就停掉轮询；页面不再周期性重读任何数据。
     if (active) jobPollTimer = setTimeout(pollJobs, 2000);
   }
@@ -4197,6 +4381,32 @@
     const chosen = efforts.find((e) => e.id === fpState.effort) || efforts.find((e) => e.id === row?.defaultEffort) || efforts[0] || null;
     return chosen ? chosen.id : "";
   }
+  function fpModelMenuEntries() {
+    const out = [];
+    for (const p of fpCatalog()) {
+      const models = (p.models || []).map((m) => ({
+        key: fpKeyOf({ provider: p.id, model: m.id }),
+        label: providerModelLabel({ apiId: m.id, id: m.id, name: m.name }),
+      }));
+      if (!models.length) continue;
+      out.push({ group: true, label: p.name || p.id });
+      for (const model of models) out.push(model);
+    }
+    return out;
+  }
+  // 打开时把选中项放在可见区倒数第二行（下面至少留一行），
+  // 没有足够的上文时用更矮的菜单，而不是在顶部塞空白。
+  function fpModelMenuLayout({ maxHeight = 360, rowHeight = 32, before = 0, after = 0 } = {}) {
+    const row = Math.max(20, Number(rowHeight) || 32);
+    const cap = Math.max(2 * row, Number(maxHeight) || 360);
+    const height = Math.min(cap, Math.max(2 * row, Math.max(0, before) + 2 * row));
+    const bottomPad = Math.max(0, row - Math.max(0, after));
+    const scrollTop = Math.max(0, before - (height - 2 * row));
+    return { height, bottomPad, scrollTop };
+  }
+  function fpModelLabel(row) {
+    return row && row.name && row.name !== row.model ? row.name + " · " + row.model : row?.model || "选择模型";
+  }
   // 只显示供应商原名称和调用 ID；真实模型映射留在后台或专用选择菜单。
   function providerModelLabel(m) {
     const id = String(m?.apiId || m?.id || "");
@@ -4536,14 +4746,7 @@
     }
     const selected = fpSelection();
     const effort = fpEffortOf(selected);
-    let optionsHtml = "";
-    for (const p of fpCatalog()) {
-      const opts = (p.models || []).map((m) => {
-        const key = fpKeyOf({ provider: p.id, model: m.id });
-        return '<option value="' + esc(key) + '"' + (selected && fpKeyOf(selected) === key ? " selected" : "") + '>' + esc(providerModelLabel(m)) + '</option>';
-      }).join("");
-      if (opts) optionsHtml += '<optgroup label="' + esc(p.name || p.id) + '">' + opts + '</optgroup>';
-    }
+    const selectedLabel = fpModelLabel(selected);
     const efforts = selected?.efforts || [];
     const effortOptions = efforts.length
       ? efforts.map((e) => '<option value="' + esc(e.id) + '"' + (e.id === effort ? " selected" : "") + '>' + esc(e.name || e.id) + '</option>').join("")
@@ -4595,7 +4798,7 @@
         '<div class="fp-head"><h2>模型指纹</h2><div class="fp-head-side">' + bankHead + '</div></div>' +
       '<p class="setting-note">通过本机 DSH 的「IR连接」（DIC）插件测试：IR 把所选模型、思考档位和测试内容交给 DIC，DIC 在默认工作区开 3 个聊天模式会话作答，回答原样交回，由本地参考库比对。每轮 3 个请求，默认 1 轮，可设 2–3 轮并在同一会话继续；全部结束后三个会话直接归档。会消耗额度。连接中断时会自动尝试恢复，恢复后接着这次测试继续（进度已保留）；确实失败后可以点「重试测试」再试一次。测试前不会改动 magpie 的任何配置。</p>' +
         '<div class="fp-controls">' +
-          '<label class="fp-field">模型（DSH）<select id="fpModel">' + optionsHtml + '</select></label>' +
+          '<div class="fp-field"><span>模型（DSH）</span><button class="fp-model-select" id="fpModel" type="button" aria-haspopup="listbox" aria-expanded="false" title="' + esc(selectedLabel) + '"><span class="fp-model-current">' + esc(selectedLabel) + '</span><svg class="fp-select-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button></div>' +
           '<label class="fp-field">思考档位<select id="fpEffort"' + (efforts.length ? "" : " disabled") + '>' + effortOptions + '</select></label>' +
           '<label class="fp-field">轮数<select id="fpRounds">' + [1, 2, 3].map((n) => '<option value="' + n + '"' + (fpState.rounds === n ? " selected" : "") + '>' + n + " 轮（" + (n * 3) + " 个请求）</option>").join("") + '</select></label>' +
           '<button class="btn primary" id="fpStart" type="button"' + (running ? " disabled" : "") + '>' + (fpState.cancelling ? "正在取消…" : running ? "测试中…" : "开始测试") + '</button>' +
@@ -4663,15 +4866,80 @@
       '<div class="fp-history">' + rows + '</div>' +
       '</section>';
   }
+  function fpChooseModel(key) {
+    if (!key) return;
+    if (state.jobs?.fingerprint?.phase === "running") fpCancel();
+    fpState.key = key;
+    fpState.effort = "";
+    store.set("fp.modelKey", fpState.key);
+    store.set("fp.effort", "");
+    renderFingerprint();
+  }
+  function openFpModelMenu(anchor) {
+    closeMenu();
+    const el = $("#menu");
+    if (!el) return;
+    el.innerHTML = "";
+    el.classList.add("fp-model-picker");
+    const options = document.createElement("div");
+    options.className = "fp-model-options";
+    options.setAttribute("role", "listbox");
+    options.setAttribute("aria-label", "模型（DSH）");
+    const top = document.createElement("div"); top.className = "fp-model-spacer";
+    const content = document.createElement("div"); content.className = "fp-model-content";
+    const currentKey = fpSelection() ? fpKeyOf(fpSelection()) : "";
+    for (const entry of fpModelMenuEntries()) {
+      if (entry.group) {
+        const head = document.createElement("div");
+        head.className = "fp-model-group";
+        head.textContent = entry.label;
+        content.appendChild(head);
+        continue;
+      }
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "it fp-model-option" + (entry.key === currentKey ? " on" : "");
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(entry.key === currentKey));
+      option.dataset.fpModelKey = entry.key;
+      option.textContent = entry.label;
+      option.title = entry.label;
+      content.appendChild(option);
+    }
+    const bottom = document.createElement("div"); bottom.className = "fp-model-spacer";
+    options.append(top, content, bottom);
+    el.appendChild(options);
+    el.hidden = false;
+    const selected = content.querySelector('[aria-selected="true"]') || content.querySelector(".fp-model-option");
+    const rowHeight = selected ? Math.max(1, selected.offsetHeight) : 32;
+    const before = selected ? selected.offsetTop : 0;
+    const after = selected ? Math.max(0, content.offsetHeight - before - selected.offsetHeight) : 0;
+    const layout = fpModelMenuLayout({ maxHeight: Math.min(360, Math.max(2 * rowHeight, innerHeight - 32)), rowHeight, before, after });
+    options.style.height = layout.height + "px";
+    bottom.style.height = layout.bottomPad + "px";
+    positionMenu(anchor, el);
+    options.scrollTop = layout.scrollTop;
+    menu.el = el;
+    menu.owner = anchor;
+    anchor.classList.add("on");
+    anchor.setAttribute("aria-expanded", "true");
+  }
   $("#fingerprint").addEventListener("change", (e) => {
-    const model = e.target.closest("#fpModel");
-    if (model) { if (state.jobs?.fingerprint?.phase === "running") fpCancel(); fpState.key = model.value; fpState.effort = ""; store.set("fp.modelKey", fpState.key); store.set("fp.effort", ""); renderFingerprint(); return; }
     const effort = e.target.closest("#fpEffort");
     if (effort) { fpState.effort = effort.value; store.set("fp.effort", fpState.effort); renderFingerprint(); return; }
     const rounds = e.target.closest("#fpRounds");
     if (rounds) { fpState.rounds = [1, 2, 3].includes(Number(rounds.value)) ? Number(rounds.value) : 1; store.set("fp.rounds", fpState.rounds); }
   });
+  document.addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-fp-model-key]");
+    if (!pick) return;
+    e.stopPropagation();
+    const key = pick.dataset.fpModelKey;
+    closeMenu();
+    fpChooseModel(key);
+  });
   $("#fingerprint").addEventListener("click", async (e) => {
+    if (e.target.closest("#fpModel")) { openFpModelMenu(e.target.closest("#fpModel")); return; }
     if (e.target.closest("#fpStart")) { fpStart(); return; }
     if (e.target.closest("#fpRetry")) { fpRetry(); return; }
     const retryQuestion = e.target.closest("[data-fp-retry]");
@@ -4913,11 +5181,24 @@
   let activityRead = null;
   function activityPageVisible() { return state.tab === "settings" && !document.hidden; }
   function loadActivity() {
-    if (!activityRead) activityRead = inject("observations.js?_=" + Date.now(), "ir-observations")
-      .then(() => {
-        const snapshot = window.__IR_ACTIVITY__;
-        return snapshot && typeof snapshot === "object" ? (snapshot.activity || snapshot) : null;
-      }).finally(() => { activityRead = null; });
+    if (!activityRead) activityRead = (async () => {
+      const stamp = Date.now();
+      await Promise.allSettled([
+        inject("observations.js?_=" + stamp, "ir-observations"),
+        inject("live-observations.js?_=" + stamp, "ir-live-observations"),
+      ]);
+      const snapshot = window.__IR_ACTIVITY__;
+      const base = snapshot && typeof snapshot === "object" ? (snapshot.activity || snapshot) : null;
+      const liveSnapshot = window.__IR_LIVE_ACTIVITY__;
+      const live = liveSnapshot && typeof liveSnapshot === "object" ? (liveSnapshot.activity || liveSnapshot) : null;
+      if (!base && !live) return null;
+      const merged = base && typeof base === "object" ? { ...base } : {};
+      for (const [id, list] of Object.entries(live || {})) {
+        if (!Array.isArray(list)) continue;
+        merged[id] = [...list, ...(Array.isArray(merged[id]) ? merged[id] : [])];
+      }
+      return merged;
+    })().finally(() => { activityRead = null; });
     return activityRead;
   }
   async function pollActivity(generation) {
@@ -5001,6 +5282,16 @@
     const cards=cols.flatMap(col=>Array.from(col.children)),heights=cards.map(card=>card.getBoundingClientRect().height+16);
     let left=0,right=0;cards.forEach((card,i)=>{const side=left<=right?0:1;cols[side].append(card);if(side===0)left+=heights[i];else right+=heights[i];});
   }
+  function libraryJobWillRetry(job, nowMs = Date.now()) {
+    if (!job || job.phase !== "error") return false;
+    const attempt = Number(job.attempt), max = Number(job.maxAttempts), at = Number(job.finishedAt ?? job.updatedAt ?? 0);
+    if (!Number.isFinite(attempt) || !Number.isFinite(max) || attempt <= 0 || max <= attempt) return false;
+    // 宿主长时间没来接重试时，不让旧错误永远伪装成「正在重试」。
+    return at > 0 && nowMs - at < 5 * 60_000;
+  }
+  function libraryNoticeKey(job) {
+    return "l" + (job?.token || job?.fetchedAt || 0) + ":" + (job?.phase || "") + ":" + (Number(job?.attempt) || 0);
+  }
   function libraryCountChange(meta) {
     const delta=meta.countDelta;
     return !finite(delta)?"首次获取":delta===0?"与上次一致":delta>0?"比上次增加 "+delta+" 个":"比上次减少 "+Math.abs(delta)+" 个";
@@ -5038,6 +5329,10 @@
       return '<p class="setting-note library-result library-ok">上次刷新成功 · ' + esc(when) + ' · ' + esc(count != null ? count : "?") + '个模型已更新能力指数（' + esc(libraryDeltaText(delta)) + '）· 数据截止 ' + esc(job.dataDate || lib?.dataDate || "暂无数据日期") + '</p>';
     }
     if (job.phase === "error") {
+      if (libraryJobWillRetry(job)) {
+        const attempt = Number(job.attempt) || 1, max = Number(job.maxAttempts) || attempt + 1;
+        return '<p class="setting-note library-result library-retrying">模型库下载波动，正在自动重试（第 ' + esc(Math.min(max, attempt + 1)) + ' / ' + esc(max) + ' 次）…</p>';
+      }
       if (!(lib?.fetchedAt > 0)) return '<p class="setting-note warning-note library-result library-bad">上次刷新失败：' + esc(job.error || "未知错误") + '（' + esc(when) + '），尚无可用模型库数据，请重试</p>';
       const oldAt = fmtTime(lib?.fetchedAt) || "尚未获取";
       const oldCount = lib?.count != null ? "，" + lib.count + " 个模型" : "";
@@ -5108,9 +5403,9 @@
     if(job.phase==="downloading")progress=(job.retrying&&!(job.receivedBytes>0)?"连接中断，正在重试 · ":"已接收 ")+sizeText(job.receivedBytes)+(job.totalBytes?" / "+sizeText(job.totalBytes):"");
     else if(job.phase==="parsing")progress="正在解析";
     else if(job.phase==="cancelled")progress="已取消，继续使用原有数据";
-    else if(job.phase==="error")progress="下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":"");
+    else if(job.phase==="error")progress=libraryJobWillRetry(job)?("网络波动，正在自动重试（第 "+Math.min(Number(job.maxAttempts)||0,(Number(job.attempt)||0)+1)+" / "+(Number(job.maxAttempts)||0)+" 次）"):("下载失败："+(job.error||"未知错误")+(job.hasCache?"，继续使用旧缓存":""));
     else if(lib.count!=null)progress=lib.count+"个模型已更新能力指数 · "+libraryCountChange(lib);
-    const busy=job.phase==="downloading"||job.phase==="parsing";
+    const busy=job.phase==="downloading"||job.phase==="parsing"||libraryJobWillRetry(job);
     const cancelBtn=busy?'<button class="btn" type="button" data-library-cancel>取消更新</button>':"";
     const pct=job.phase==="downloading"&&job.totalBytes>0?Math.min(100,Math.round((job.receivedBytes||0)/job.totalBytes*100)):(job.phase==="parsing"?100:null);
     const bar=busy?'<div class="progress'+(pct==null?" indeterminate":"")+'" role="progressbar" aria-valuemin="0" aria-valuemax="100"'+(pct!=null?' aria-valuenow="'+pct+'"':"")+'><span style="width:'+(pct==null?35:pct)+'%"></span></div>':"";

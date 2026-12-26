@@ -19,7 +19,7 @@ assert.equal(ctx.label({name:"same",providerId:"p",id:"same"}),"same · p");
 assert.equal(ctx.label({providerId:"p",id:"call-id"}),"call-id · p");
 assert.ok(app.includes("label:realModelMenuLabel(m)")&&app.includes("b.textContent=realModelMenuLabel(m)"));
 const chipStart=app.indexOf("  function realModelChip("),chipEnd=app.indexOf("  function applyRealModelFeedback(",chipStart);
-Object.assign(ctx,{realModelSelection:()=>({}),esc:String,modelDomValue:()=>"p/m",estTextPx:s=>s.length*10,providerNameAvail:()=>150});
+Object.assign(ctx,{realModelSelection:()=>({}),esc:String,modelDomValue:()=>"p/m",estTextPx:s=>s.length*10,providerNameAvail:()=>150,providerModelLabel:m=>m.name||m.apiId||m.id});
 vm.runInNewContext(app.slice(chipStart,chipEnd)+";this.chip=realModelChip;",ctx);
 assert.ok(!ctx.chip({}, {name:"很长很长的模型名称必须占满宽度",apiId:"id"}).includes('<span class="id">'),"名称���省略时不抢占ID宽度");
 assert.ok(ctx.chip({}, {name:"短名",apiId:"id"}).includes('<span class="id">id'));

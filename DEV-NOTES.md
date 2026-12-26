@@ -12,6 +12,28 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-26：最快过期循环小时、DIC 同步/ACK 与路由组恢复（0.22.1）
+
+用户要求：
+
+> 最快过期内置选项改成每 5 小时重置、每天重置、每周重置、每月重置、自定义重置；自定义单位是小时；设置成功后从当前时间开始计时，到期进入下一循环。
+> DIC 任务返回中断后不自动继续；IR 首次连通、每次刷新数据、添加上游异常关键词后要把全部异常类型同步给 DIC，DIC 确认收到才算结束，否则持续同步；DIC 检测到中断后报给 IR，IR 确认并移到队尾后回告 DIC，DIC 再发送「继续」，下一次请求不能再次经过坏模型；观察记录要实时显示，不等插件刷新数据。
+> 改完上传 GitHub。
+
+### 关键根因与实现
+
+- **DIC 根本没走 IR 桥**：本机 DSH 的 `magpie` provider baseURL 是 `http://127.0.0.1:3425/v1`，IR 桥在 `34679`。DIC 只在请求 baseURL 精确等于桥地址时才加 request-id，因此 IR 看不到请求、没有回执，自动继续永远不触发。DIC 0.6.1 在 `llm/stream` 和 `llm-pi-ai/request-headers` 两处对 `magpie` / `magpie-responses` / `magpie-anthropic` 在内存中改走桥地址；桥再原样转发到原来的 Magpie，provider/model/API 类型和鉴权头不变。停用插件时不改。
+- **配置同步没有 ACK**：桥的 `/v1/config` 增加配置版本；DIC 心跳带 `configAck`；健康接口回显 `configRevision` / `configAck` / `configSynced`。配置刷新或关键词修改后版本变化，DIC 重新读取并确认，未确认持续轮询。
+- **观察记录只等宿主刷新**：桥收到错误回执时立即写 `activity.upstream` 日志（`makeLogger`）并原子更新 `page/live-observations.js`；页面 `loadActivity` 同时注入 `observations.js` 与 live 文件，每 5 秒合并、去重显示。
+- **路由组恢复被严格 simpleGroup 拒绝**：`prepareGroupRecovery` 不要求组是静态 named group；只要组存在、routing 是启用的 IR 方案、坏模型是组成员，就退回同一个 `group/` 别名，让 IR 中间件按 avoid 日志绕开坏模型。`bridge-runtime.defer` 先试 `prepareRecovery`，失败再试组恢复。
+- **最快过期循环**：`expiry-overrides.mjs` 单位改为 `5h/day/week/month/custom`；custom 存 `{unit:"custom",hours,at}`，最大 876000 小时；旧 `{days}` 读取 ×24。页面同步副本和二级小时输入菜单。
+
+### 测试/发布注意
+
+- DIC 测试新增自动改桥、停用不改、配置 ACK 用例；共 118 项通过（`fp-reconnect` 在全量并发下偶发超时，单测通过）。
+- IR 新增 bridge 配置 ACK、live 观察记录、过期循环测试；全量 144/145，`test-rules` 唯一一项是实时额度数据反算基线偏差。
+- 发布前清理 `research/` 调试脚本、`test-full*.log`；不要 `git add research`。
+
 ## 2026-12-24：指纹输出上限、单题重试与思考档位（0.22.0）
 
 用户要求：

@@ -69,7 +69,7 @@ function harness(seed={}){
 
 const base=nowRef;
 {
-  // 1) 锁还在但 pid 已死：下一次 tick 立即判错；30 秒后换新 token 自动重试一次，成功后 ready 单调。
+  // 1) 锁还在但 pid 已死：下一次 tick 立即判错；15 秒后换新 token 自动重试，成功后 ready 单调。
   const h=harness({job:{token:1000,phase:"downloading",automatic:false,attempt:1,maxAttempts:2,updatedAt:base-61000,receivedBytes:5},lock:{token:1000,pid:DEAD_PID,beatAt:base-2000},state:{lastLibraryToken:1000}});
   await h.manage({irLibraryRefreshAt:1000});
   let job=h.getJob();
@@ -79,10 +79,10 @@ const base=nowRef;
   assert.equal(h.spawns.length,0,"must not spawn in the same tick that writes the death terminal");
   assert.equal(h.getProgress().phase,"error");assert.equal(h.getProgress().token,1000);
   assert.ok(h.logs.some(x=>x.action==="library.dead"),"dead worker must leave an op log");
-  h.clock.now+=29000;await h.manage({irLibraryRefreshAt:1000});
-  assert.equal(h.spawns.length,0,"no retry before 30 seconds");
+  h.clock.now+=14000;await h.manage({irLibraryRefreshAt:1000});
+  assert.equal(h.spawns.length,0,"no retry before the retry delay");
   h.clock.now+=1500;await h.manage({irLibraryRefreshAt:1000});
-  assert.equal(h.spawns.length,1,"one automatic retry after 30 seconds");
+  assert.equal(h.spawns.length,1,"one automatic retry after the retry delay");
   job=h.getJob();assert.equal(job.phase,"downloading");assert.equal(job.attempt,2);assert.equal(job.retryOf,1000);assert.equal(job.automatic,true);
   assert.ok(job.token>1000,"retry token must pass the monotonic gate");
   assert.equal(h.spawns[0].args[2],"automatic");
@@ -98,11 +98,30 @@ const base=nowRef;
 }
 
 {
-  // 2) 重试也失败（attempt=2）后不得无限重试；手动刷新永远可以重开新周期。
-  const h=harness({job:{token:2000,phase:"error",automatic:true,attempt:2,maxAttempts:2,retryOf:1900,updatedAt:base-31000,finishedAt:base-31000,error:"网络失败"},state:{lastLibraryToken:2000,lastLibraryRetryOf:1900}});
+  // 1b) 连续两次自动重试都要发生，第三次失败才停止。
+  const h=harness({state:{lastLibraryToken:0}});
+  await h.manage({irLibraryRefreshAt:5000});
+  assert.equal(h.spawns.length,1);
+  let job=h.getJob();
+  h.setJob(terminalLibraryJob(job,"error",{error:"第一次网络失败"}));
+  h.setLock(null);h.clock.now+=16000;await h.manage({irLibraryRefreshAt:5000});
+  assert.equal(h.spawns.length,2,"first retry");
+  job=h.getJob();assert.equal(job.attempt,2);
+  h.setJob(terminalLibraryJob(job,"error",{error:"第二次网络失败"}));
+  h.setLock(null);h.clock.now+=16000;await h.manage({irLibraryRefreshAt:5000});
+  assert.equal(h.spawns.length,3,"second retry");
+  job=h.getJob();assert.equal(job.attempt,3);
+  h.setJob(terminalLibraryJob(job,"error",{error:"第三次仍然失败"}));
+  h.setLock(null);h.clock.now+=16000;await h.manage({irLibraryRefreshAt:5000});
+  assert.equal(h.spawns.length,3,"exhausted after three attempts");
+}
+
+{
+  // 2) 第三次仍失败（attempt=3/maxAttempts=3）后不得无限重试；手动刷新永远可以重开新周期。
+  const h=harness({job:{token:2000,phase:"error",automatic:true,attempt:3,maxAttempts:3,retryOf:1900,updatedAt:base-16000,finishedAt:base-16000,error:"网络失败"},state:{lastLibraryToken:2000,lastLibraryRetryOf:2000}});
   await h.manage({irLibraryRefreshAt:2000});assert.equal(h.spawns.length,0);
-  h.clock.now+=35000;await h.manage({irLibraryRefreshAt:2000});assert.equal(h.spawns.length,0,"attempt 2 failure must not schedule attempt 3");
-  h.clock.now+=60000;await h.manage({irLibraryRefreshAt:2000});assert.equal(h.spawns.length,0,"still no third attempt");
+  h.clock.now+=16000;await h.manage({irLibraryRefreshAt:2000});assert.equal(h.spawns.length,0,"attempt 3 failure must not schedule attempt 4");
+  h.clock.now+=60000;await h.manage({irLibraryRefreshAt:2000});assert.equal(h.spawns.length,0,"still no fourth attempt");
   h.clock.now+=1000;const manualToken=h.clock.now;
   await h.manage({irLibraryRefreshAt:manualToken});
   assert.equal(h.spawns.length,1,"manual click after failure must work immediately");
@@ -134,8 +153,8 @@ const base=nowRef;
   assert.ok(job.finishedAt>=base);assert.equal(h.getProgress().phase,"error");
   assert.ok(h.logs.some(x=>x.action==="library.exit"&&x.data.code===1));
   assert.equal(h.getLock(),null,"exit handler must release its own lock");
-  h.clock.now+=30001;await h.manage({irLibraryRefreshAt:5000});
-  assert.equal(h.spawns.length,2,"exit failure must auto retry once after 30 seconds");
+  h.clock.now+=15001;await h.manage({irLibraryRefreshAt:5000});
+  assert.equal(h.spawns.length,2,"exit failure must auto retry after the retry delay");
   job=h.getJob();assert.equal(job.attempt,2);assert.equal(job.retryOf,5000);assert.equal(job.automatic,true);assert.equal(h.spawns[1].args[2],"automatic");
 }
 
@@ -173,5 +192,5 @@ const base=nowRef;
   const afterChange=writes;await jobsCtx.updateJob("library",current);assert.equal(writes,afterChange);
 }
 
-console.log("library retry: dead pid/lock immediate terminal, 30s single automatic retry, ready monotonic, bounded attempts, manual reopen, progress heal, exit handler, idle job dedupe PASS");
+console.log("library retry: dead pid/lock immediate terminal, 15s automatic retries, ready monotonic, bounded attempts, manual reopen, progress heal, exit handler, idle job dedupe PASS");
 }finally{Date.now=realNowFn;}

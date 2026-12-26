@@ -51,7 +51,8 @@ vm.runInNewContext(feedback,feedbackCtx);feedbackCtx.applyRealModelFeedback();as
 feedbackCtx.chooseRealModel(r,m,null);assert.equal(Object.keys(state.actualModels).length,0);assert.equal(m.realModel.id,"new");assert.equal(m.intelligence,90);assert.equal(m.context,50000);
 assert.ok(app.includes("await pullData();"));assert.ok(app.includes('if(state.tab==="settings")renderSettings();'));
 assert.ok(app.includes("数据截止"));assert.ok(host.includes("s.libraryMeta = modelLibraryMeta"));
-assert.ok(app.includes('lt = "l" + (l?.token || l?.fetchedAt || 0) + ":" + l?.phase'),"每次手动任务单独显示失败或成功，不能被旧相同phase吞掉");
+assert.ok(app.includes('lt = libraryNoticeKey(l)') && app.includes('function libraryNoticeKey(job)'),"每次手动任务单独显示失败或成功，且重试次数不会吞掉最终失败");
+assert.ok(app.includes('+ ":" + (Number(job?.attempt) || 0)'),"提示键包含尝试次数");
 const manageSource=host.slice(host.indexOf("async function manageModelLibrary("),host.indexOf("let groupBusy",host.indexOf("async function manageModelLibrary(")));
 const managed={lastLibraryToken:5},meta={mtimeMs:7,size:20,fetchedAt:Date.now()},patches=[];
 const manageCtx={libraryBusy:false,num:Number,loadState:async()=>managed,readJSONFile:async()=>({token:5,phase:"ready",fetchedAt:meta.fetchedAt,count:2}),readModelLibraryMeta:async()=>meta,

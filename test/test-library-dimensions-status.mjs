@@ -30,7 +30,7 @@ assert.equal(renamed.dimensions.production.agentWorkflow,10);
 assert.equal(renamed.dimensions.production.contentCreation,20);
 
 const app = readFileSync("page/app.js","utf8");
-const start = app.indexOf("  function libraryCountChange("), end = app.indexOf("  function renderSettings(",start);
+const start = app.indexOf("  function libraryJobWillRetry("), end = app.indexOf("  function renderSettings(",start);
 assert.ok(start>0 && end>start);
 const ctx = {finite:Number.isFinite,fmtTime:value=>value==null?"":"T"+value,esc:value=>String(value).replaceAll("<","&lt;")};
 vm.runInNewContext(app.slice(start,end),ctx);
@@ -53,6 +53,14 @@ for (const phase of ["error","cancelled"]) {
   assert.doesNotMatch(cached,/<offline>/);
 }
 assert.equal(ctx.libraryResultHtml({phase:"downloading"},{}),"");
+{
+  const retrying = ctx.libraryResultHtml({phase:"error",attempt:1,maxAttempts:3,updatedAt:Date.now(),error:"fetch failed"},{});
+  assert.match(retrying,/正在自动重试/);
+  assert.doesNotMatch(retrying,/上次刷新失败/);
+  const final = ctx.libraryResultHtml({phase:"error",attempt:3,maxAttempts:3,updatedAt:Date.now(),error:"fetch failed"},{});
+  assert.match(final,/上次刷新失败/);
+  assert.doesNotMatch(final,/正在自动重试/);
+}
 
 // Client labels must stay in sync with all 15 server sources (12 dimensions + 3 totals).
 const labelStart=app.indexOf("  const ABILITY_SOURCE_LABELS = "),labelEnd=app.indexOf("\n",labelStart);

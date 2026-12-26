@@ -54,6 +54,7 @@ import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
+import { normalizeExpiryOverrides } from "./lib/expiry-overrides.mjs";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 // magpie 注册中间件策略时用插件目录名做前缀（npm/git 安装是包名，文件夹安装
@@ -84,7 +85,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.0";
+const VERSION = "0.22.1";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -740,6 +741,7 @@ function routingKey(o) {
     .update(JSON.stringify([
       o?.schemes ?? null, o?.typeOverrides ?? null, o?.scopes ?? null,
       o?.quotaPicks ?? null, o?.perUnitDefaults ?? null, o?.quotaFlips ?? null, o?.abilityScores ?? null, o?.callLimits ?? null,
+      o?.expiryOverrides ?? null,
       o?.settings ?? null, o?.groupPlans ?? null, o?.groupModelSelections ?? null, o?.actualModels ?? null,
       o?.irRefreshAt ?? null,
     ]))
@@ -992,6 +994,8 @@ async function refresh(options, reason, readOpts = {}) {
   const callLimits = stored.callLimits && typeof stored.callLimits === "object" ? stored.callLimits : {};
   // 每个模型选的额度类型（R15）：通用 / 限时 / 专属，以及选了哪些窗口
   const scopes = stored.scopes && typeof stored.scopes === "object" ? stored.scopes : {};
+  // 「最快过期」手动设置的账号默认 / 模型覆盖；只影响续航展示与路由数据。
+  const expiryOverrides = normalizeExpiryOverrides(stored.expiryOverrides);
   // 每一行用户手动指定的「总剩余额度」窗口（R12）
   const quotaPicks = stored.quotaPicks && typeof stored.quotaPicks === "object" ? stored.quotaPicks : {};
   // 「额度反算修正」：200/200 这类无方向等额比例读反后，用户按 provider|account|quota
@@ -1014,7 +1018,7 @@ async function refresh(options, reason, readOpts = {}) {
     const irMonths = Number.isFinite(monthsRaw) && monthsRaw >= 1 && monthsRaw <= 24 ? monthsRaw : 3;
     const ctx = {
       providersJson, pluginProviders, quota, quotaHistory, creditsDaily, settings, ix,
-      typeOverrides, scopes, quotaPicks, perUnitDefaults, quotaFlips,
+      typeOverrides, scopes, quotaPicks, perUnitDefaults, quotaFlips, expiryOverrides,
       magpieQuotaRead, irQuotaRecord, irQuotaRecordMonths: irMonths,
       estimateCache: estimateCache && typeof estimateCache.models === "object" ? estimateCache.models : null,
     };
@@ -1277,6 +1281,7 @@ async function refresh(options, reason, readOpts = {}) {
     scopes,
     quotaPicks,
     quotaFlips,
+    expiryOverrides,
     perUnitDefaults,
     // 指纹测试指定的「实际模型」：页面据此显示，宿主据此换用实际模型比对能力与价格。
     actualModels,
@@ -1433,7 +1438,7 @@ const USER_ACTIONS = Object.freeze({
   irBridgeTestAt: "bridge.test",
   irGroupEdit: "route-groups.edit", irCompressRule: "compression.save",
   schemes: "routing-schemes.save", settings: "setting.change",
-  typeOverrides: "billing-type.change", perUnitDefaults: "estimate-default.change",
+  typeOverrides: "billing-type.change", perUnitDefaults: "estimate-default.change", expiryOverrides: "expiry-override.change",
   quotaPicks: "quota-window.change", scopes: "quota-scope.change", groupPlans: "route-plan.change",
 });
 function canonicalOption(value) {
@@ -1456,7 +1461,7 @@ function optionAuditMap(options) {
     if (key === "configDir" || key === "irResumeAt" || key.endsWith("PollMs")) continue;
     // 设置与逐模型覆盖展开到第二级，日志能直接指出哪个开关 / 模型变了；
     // 只保存散列和键名，不写任何选项值、图片、密钥或正文。
-    if (["settings", "typeOverrides", "perUnitDefaults", "quotaPicks", "scopes"].includes(key) && value && typeof value === "object" && !Array.isArray(value)) {
+    if (["settings", "typeOverrides", "perUnitDefaults", "quotaPicks", "scopes", "expiryOverrides"].includes(key) && value && typeof value === "object" && !Array.isArray(value)) {
       for (const [sub, v] of Object.entries(value)) out[key + "." + sub] = optionDigest(v);
     } else out[key] = optionDigest(value);
   }
@@ -1550,9 +1555,10 @@ async function manageModelLibrary(options, force, run) {
   const st=await loadState(),now=Date.now();
   let job=await readJSONFile(LIBRARY_JOB);
   let newManual=force&&requested>(st.lastLibraryToken||0);
-  // 一次刷新最多两次尝试（原始 + 自动重试一次）。锁/心跳判断给足 60 秒，
-  // 但锁缺失、token 不符或 pid 已死必须立即收尾，不能等满 180 秒。
-  const MAX_ATTEMPTS=2,RETRY_DELAY_MS=30000,DEAD_WAIT_MS=60000,EXHAUSTED_COOLDOWN_MS=30*60_000;
+  // 一次刷新最多三次尝试（原始 + 两次自动重试）。中途失败只写成「正在重试」，
+  // 页面不会提前报失败；只有最后一次仍失败才落成用户可见的失败。
+  // 锁/心跳判断给足 60 秒，但锁缺失、token 不符或 pid 已死必须立即收尾。
+  const MAX_ATTEMPTS=3,RETRY_DELAY_MS=15000,DEAD_WAIT_MS=60000,EXHAUSTED_COOLDOWN_MS=30*60_000;
   const note=(level,msg,data)=>{try{if(typeof log==="undefined"||!log)return;const fn=log[level];if(typeof fn==="function")fn(msg,data);}catch{}};
   const op=(action,data)=>{try{if(typeof log==="undefined"||!log)return;const fn=log.op;if(typeof fn==="function")fn(action,data);}catch{}};
 
