@@ -950,6 +950,16 @@
     d.setDate(Math.min(day, last));
     return d.getTime();
   }
+  function nextFixedBoundary(unit, fromMs) {
+    const d = new Date(Number(fromMs));
+    if (unit === "day") return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+    if (unit === "week") {
+      const addDays = ((8 - d.getDay()) % 7) || 7;
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + addDays).getTime();
+    }
+    if (unit === "month") return new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+    return NaN;
+  }
   function normalizeExpiryOverride(cfg) {
     if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
     const at = Number(cfg.at);
@@ -982,8 +992,7 @@
       return { unit: "reset", hours: Math.round(hours * 100) / 100, at: Math.round(at) };
     }
     if (!EXPIRY_FIXED_UNITS.includes(unit)) return null;
-    if (unit === "month") return { unit, at: expiryAddMonths(now, 1) };
-    return { unit, at: Math.round(now + (unit === "week" ? 7 : 1) * 24 * EXPIRY_HOUR) };
+    return { unit, at: nextFixedBoundary(unit, now) };
   }
   function resolveExpiryOverride(cfg, nowMs = Date.now()) {
     const value = normalizeExpiryOverride(cfg);
@@ -997,9 +1006,7 @@
       while (at <= now && guard++ < 100000) at += step;
       return { unit: "reset", hours: value.hours, at: Math.round(at) };
     }
-    let guard = 0;
-    while (at <= now && guard++ < 100000) at = value.unit === "month" ? expiryAddMonths(at, 1) : at + (value.unit === "week" ? 7 : 1) * 24 * EXPIRY_HOUR;
-    return { unit: value.unit, at: Math.round(at) };
+    return { unit: value.unit, at: nextFixedBoundary(value.unit, now) };
   }
   function expiryOverrideOf(r, m) {
     const ownKey = modelKeyOf(r, m), accountKey = accountOptionKey(r);

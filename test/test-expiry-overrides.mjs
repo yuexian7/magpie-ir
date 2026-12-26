@@ -29,13 +29,18 @@ assert.equal(createExpiryOverride("at", NOW, NOW), null);
 assert.deepEqual(normalizeExpiryOverrides({ old: oneShot }, NOW + 4 * HOUR), {});
 assert.deepEqual(normalizeExpiryOverrides({ live: oneShot }, NOW + HOUR), { live: oneShot });
 
-// 2) 固定时间重置：每天/每周/每月固定周期滚动。
-const day = createExpiryOverride("day", null, NOW);
-assert.equal(day.at, NOW + DAY);
-assert.equal(createExpiryOverride("week", null, NOW).at, NOW + 7 * DAY);
-assert.equal(createExpiryOverride("month", null, NOW).at, expiryAddMonths(NOW, 1));
-assert.equal(resolveExpiryOverride(day, NOW + 2 * DAY).at, NOW + 3 * DAY, "每天按周期顺延");
-assert.equal(resolveExpiryOverride(createExpiryOverride("week", null, NOW), NOW + 8 * DAY).at, NOW + 14 * DAY);
+// 2) 固定时间重置：到下一个自然周期起点，不是保存后固定小时数。
+const localMs = (y, m, d, h = 0, mi = 0) => new Date(y, m - 1, d, h, mi).getTime();
+const tueNoon = localMs(2026, 12, 15, 12); // 2026-12-15 周二
+try { assert.equal(new Date(tueNoon).getDay(), 2); } catch { throw new Error('test fixture must be Tuesday'); }
+const day = createExpiryOverride("day", null, tueNoon);
+assert.equal(day.at, localMs(2026, 12, 16), "每天 → 次日 00:00");
+assert.equal(createExpiryOverride("week", null, tueNoon).at, localMs(2026, 12, 21), "每周 → 下周一 00:00");
+assert.equal(createExpiryOverride("month", null, tueNoon).at, localMs(2027, 1, 1), "每月 → 下月 1 日 00:00");
+assert.equal(resolveExpiryOverride(day, localMs(2026, 12, 16, 0)).at, localMs(2026, 12, 17, 0), "刚好在边界时进入下一天");
+const oldWeek = { unit: "week", at: localMs(2026, 12, 19, 20) };
+assert.equal(resolveExpiryOverride(oldWeek, tueNoon).at, localMs(2026, 12, 21), "旧任意时刻也归到下一个自然周界");
+assert.equal(resolveExpiryOverride({ unit: "month", at: tueNoon }, localMs(2027, 1, 1, 0)).at, localMs(2027, 2, 1), "月边界继续滚动");
 
 // 3) 设定时间重置：首次锚点必须晚于现在且不超过当前+小时数；之后每 N 小时滚动。
 const reset = createExpiryOverride("reset", { hours: 24, at: NOW + 2 * HOUR }, NOW);
@@ -56,13 +61,13 @@ assert.deepEqual(normalizeExpiryOverrides({ k: { unit: "day", at: NOW + DAY, ext
 // 5) 账号级设置：账号行和下面所有模型都使用同一到期时间；额度取当前余额。
 {
   const at = NOW + 3 * DAY;
-  const data = collect(ctx({ expiryOverrides: { "p|a|@account": { unit: "day", at } } }));
+  const data = collect(ctx({ expiryOverrides: { "p|a|@account": { unit: "at", at } } }));
   const row = rowOf(data), m = modelOf(data, "m");
   assert.equal(row.expiringAt, at);
   assert.equal(row.expiringLeft, row.totalLeft);
   assert.equal(m.expiringAt, at);
   assert.equal(m.expiringLeft, m.quotaLeft);
-  assert.equal(m.expiryOverride.unit, "day");
+  assert.equal(m.expiryOverride.unit, "at");
   assert.equal(m.expiryOverride.inherited, true);
   assert.deepEqual(m.expiryAuto, { left: null, at: null, events: [] });
 }
@@ -72,7 +77,7 @@ assert.deepEqual(normalizeExpiryOverrides({ k: { unit: "day", at: NOW + DAY, ext
   const accountAt = NOW + 2 * DAY, modelAt = NOW + 5 * DAY;
   const data = collect(ctx({ expiryOverrides: {
     "p|a|@account": { unit: "reset", hours: 24, at: accountAt },
-    "p|a|m": { unit: "week", at: modelAt },
+    "p|a|m": { unit: "reset", hours: 24, at: modelAt },
   } }));
   assert.equal(modelOf(data, "m").expiringAt, modelAt);
   assert.equal(modelOf(data, "m").expiryOverride.inherited, false);
