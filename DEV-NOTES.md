@@ -13,6 +13,39 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-30：异常避让统一 1 小时，DIC 自动继续打通（0.22.8）
+
+用户要求：
+
+> 1、所有异常类型，模型都 统一移到队尾1小时再恢复。2、移到队尾后还要告诉DIC让DIC在中断会话里自动发送"继续"，这个流程打通了没？？
+
+### 改动
+
+- 统一 TTL = 1 小时（3600000ms）：
+  - `routing-core.mjs`：`markAvoid` / `markModelAvoid` 默认值、`noteUsage` 的模型级避让全部 1 小时（不再区分硬拒绝 15 分钟 / 其它 5 分钟）。
+  - `lib/usage-avoid.mjs`：`TTL_HARD_MS`/`TTL_BUSY_MS`/`TTL_SOFT_MS` 统一为 `AVOID_TTL_MS = 60 * 60_000`；扫描窗口 `since` 从 20 分钟放宽到 65 分钟，尾部读取从 1.5MB 放宽到 4MB，避免 1 小时避让被窗口或截断提前丢掉。
+  - `lib/routing-source.mjs` 与生成的 `routing.mjs`：`markGuardHit(..., 300000)` → `3600000`。
+  - `lib/bridge-service.mjs`：回执落盘 `recordAvoid(..., now()+300_000)` → `now()+3_600_000`；`/v1/defer` 回执 `until: now()+5*60_000` → `now()+3_600_000`。
+  - `lib/bridge-routing.mjs`：`MAX_TTL` `600_000` → `3_900_000`（允许 1 小时 + 5 分钟余量）。
+  - `page/app.js` / `README.md`：上游异常说明改为「统一排到队尾 1 小时再恢复；400/403/404/422/409 一次即生效，其它错误累计两次」。
+
+### DIC 自动继续链路（已打通）
+
+链路（IR 与 DIC 两个仓库协作）：
+
+1. IR 中间件 `bridge-response.mjs` 在终端错误回复上附加回执：`source=message`（HTTP 状态命中 400/401/402/403/404/406/409/422）或 `source=content`（正文命中关键词），`terminal:true`。
+2. DSH 的「IR连接」（DIC，仓库 `dsh-ir-connect`）在 `turn/end` 为 error 且命中上游错误时，取回执并调用 IR 桥接 `POST /v1/defer`。
+3. IR `/v1/defer` 校验回执目标一致后：`recordAvoid` 落盘 1 小时避让，`bridge-runtime.defer` 算出下一个可用模型/同一 IR 组，返回 `applied`、`until`、`ordered`、`routedModel`、`revision`。
+4. DIC 校验 ack 后，在中断会话里创建用户消息「继续」，并把 `x-ir-bridge-resume-id` 带到下一次推理；IR 校验回执与路由后把请求发到新模型。
+5. 前置条件：IR 设置里「上游错误（message）处理」或「上游回复（content）异常时跳过」至少开一个（DIC 从 IR `/v1/config` 读这两个开关）；DIC 插件已连接且 `protocol=1`；该路由组确实是 IR 路由方式，且组里存在坏模型以外的可见成员。
+
+验证：
+
+- 修正 `test/test-bridge-cross.mjs` 里过期的 DIC 名字与默认路径（默认自动找 `D:/WorkSpace/DSH插件/dsh-ir-connect`，也兼容旧名 `dsh-upstream-auto-continue`）；否则该跨插件验收会静默 SKIP。
+- `node test/test-bridge-cross.mjs` 通过：真实 IR 桥接 + 真实 DIC 引擎，终端回执 → `/v1/defer` → 写避让 → ack → DIC 自动发「继续」→ 续发命中新模型，且 providers.json 未被改写。
+- 单元回归：`test-409-busy-avoid`、`test-upstream-skip`、`test-preview-avoid-recovery`、`test-bridge-routing`、`test-bridge-service`、`test-preview-degradation-errors` 全部通过（TTL 期望已改为 1 小时）。
+- 全量 `node test/run.mjs` 见本轮结尾。
+
 ## 2026-12-30：409 模型繁忙单次即排队尾（0.22.7）
 
 用户反馈：

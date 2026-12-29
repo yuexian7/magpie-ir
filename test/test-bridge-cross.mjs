@@ -12,7 +12,8 @@ import {createBridgeService} from '../lib/bridge-service.mjs';
 import {createBridgeRuntime} from '../lib/bridge-runtime.mjs';
 import {createBridgeResponse} from '../lib/bridge-response.mjs';
 import {testBridge, bridgeStatus} from '../lib/bridge-host.mjs';
-const dsh=process.env.IR_TEST_DSH || 'D:/WorkSpace/DSH插件/dsh-upstream-auto-continue';
+const candidates=[process.env.IR_TEST_DSH,'D:/WorkSpace/DSH插件/dsh-ir-connect','D:/WorkSpace/DSH插件/dsh-upstream-auto-continue'].filter(Boolean);
+const dsh=candidates.find(p=>existsSync(join(p,'lib','bridge.js')) && existsSync(join(p,'test','helpers','harness.js'))) || candidates[0];
 if(!existsSync(join(dsh,'lib','bridge.js')) || !existsSync(join(dsh,'test','helpers','harness.js'))){
   console.log('SKIP cross-project acceptance: companion DSH checkout not found; set IR_TEST_DSH to run it');
   process.exit(0);
@@ -46,8 +47,8 @@ try {
  const checking=testBridge({pluginDir:root});const heartbeat=setInterval(()=>void h.engine.connect(),200);
  try{assert.equal((await checking).connected,true);}finally{clearInterval(heartbeat);}
  await h.engine.connect();
- for(const by of ['magpie-ir','dsh-upstream-auto-continue']) {
-   if(by==='dsh-upstream-auto-continue') assert.equal(await h.engine.connect(true),true);
+ for(const by of ['magpie-ir','dsh-ir-connect']) {
+   if(by==='dsh-ir-connect') assert.equal(await h.engine.connect(true),true);
    const ir=await bridgeStatus({pluginDir:root}), dshStatus=h.engine.status();
    assert.equal(ir.connected,true);assert.deepEqual(dshStatus.lamps,{dshToIr:'green',irToDsh:'green'});
    assert.equal(ir.linkTest.from,by);assert.equal(ir.linkTest.phase,'verified');

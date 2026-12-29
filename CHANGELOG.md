@@ -1,6 +1,13 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.8：异常避让统一 1 小时，DIC 自动继续打通
+
+- **统一 1 小时**：所有异常类型（400/401/402/403/404/406/409/422、5xx、连接失败、插件判定的上游异常）命中模型后，统一排到队尾 1 小时再恢复；400/403/404/422/409 一次即生效，其它错误累计两次。此前是 400/403/404/422 15 分钟、409 5 分钟、其它 15 分钟。
+- **持久表窗口放宽**：`recentProviderAvoidInfo` 的扫描窗口从 20 分钟放宽到 65 分钟、读取尾部从 1.5MB 放宽到 4MB，保证 1 小时避让不会因为窗口或截断提前丢失。
+- **IR 连接（DIC）回执同步**：bridge 落盘的避让与 `/v1/defer` 回执的 `until` 也统一为 1 小时；`MAX_TTL` 放宽到 65 分钟，DIC 收到 ack 后仍会立即在中断会话里发「继续」。
+- **跨插件联调**：修正 `test-bridge-cross.mjs` 里过期的 DIC 插件名/默认路径（`dsh-ir-connect`）。跨插件验收现在会自动运行并通过：IR 桥接 + 真实 DIC 引擎，终端回执 → `/v1/defer` → 写避让 → ack → DIC 自动发「继续」→ 续发命中新模型。
+- **验证**：更新 `test-upstream-skip`、`test-preview-avoid-recovery`、`test-409-busy-avoid`、`test-bridge-routing` 的 TTL 期望为 1 小时；跨插件联调与全量离线测试通过。
 ## 0.22.7：409 模型繁忙单次即排队尾
 
 - **问题**：上游返回 409（如 FreePi 的 `model_at_capacity`「This model is busy right now」）时，模型没有被 IR 排到队尾，下一次请求仍先撞同一个模型。原因是持久/预览避让表 `recentProviderAvoidInfo` 只把 400/403/404/422 当作「一次即生效」，409 被归进「累计两次才避让」，单次 409 根本不出现在 `DATA.avoid` 里，预览的「暂时暂停使用」也不会列出它。

@@ -28,13 +28,13 @@ var MODEL_AVOID = {};
 export function markAvoid(provider, ms) {
   var p = String(provider || "");
   if (!p) return;
-  var until = Date.now() + (ms > 0 ? ms : 120000);
+  var until = Date.now() + (ms > 0 ? ms : 3600000);
   if (!(AVOID[p] > until)) AVOID[p] = until;
 }
 export function markModelAvoid(provider, model, ms) {
   var p = String(provider || ""), m = String(model || "");
   if (!p || !m) return;
-  var until = Date.now() + (ms > 0 ? ms : 120000);
+  var until = Date.now() + (ms > 0 ? ms : 3600000);
   var k = p + "|" + m;
   if (!(MODEL_AVOID[k] > until)) MODEL_AVOID[k] = until;
 }
@@ -61,11 +61,8 @@ export function noteUsage(row) {
   var failed = st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|quota/.test(err);
   var model = row.served || row.model || "";
   if (st === 0 || st === 408 || st === 429 || st >= 500) return;
-  // 400/403/404/422 是上游对这个模型的硬拒绝：出现一次就把它压到队尾 15 分钟，
-  // 409（模型繁忙 / 容量不足，如 FreePi 的 model_at_capacity）也一次即生效但只压 5 分钟，
-  // 因为它通常是暂时的；其它错误 5 分钟。
-  var hard = st === 400 || st === 403 || st === 404 || st === 422;
-  if (failed && model) markModelAvoid(row.provider, model, hard ? 900000 : 300000);
+  // 所有异常类型统一：命中的模型排到队尾 1 小时再恢复，下次请求先试别的模型。
+  if (failed && model) markModelAvoid(row.provider, model, 3600000);
 }
 export function avoidUntil(provider) {
   var p = String(provider || "");

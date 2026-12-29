@@ -15,23 +15,23 @@ try {
   // Hard rejection: one failure suffices. Repeated reads must not renew it.
   await write([line(6, "hard", "m", 403)]);
   const first = await recentProviderAvoidInfo(file, NOW);
-  assert.equal(first["hard|m"].until, NOW + 9 * MIN, "expiry is event timestamp plus TTL, not refresh timestamp");
-  assert.equal((await recentProviderAvoidInfo(file, NOW + 8 * MIN))["hard|m"].until, NOW + 9 * MIN);
-  assert.equal((await recentProviderAvoidInfo(file, NOW + 9 * MIN))["hard|m"], undefined, "expires at TTL boundary");
+  assert.equal(first["hard|m"].until, NOW + 54 * MIN, "expiry is event timestamp plus TTL, not refresh timestamp");
+  assert.equal((await recentProviderAvoidInfo(file, NOW + 8 * MIN))["hard|m"].until, NOW + 54 * MIN);
+  assert.equal((await recentProviderAvoidInfo(file, NOW + 54 * MIN))["hard|m"], undefined, "expires at TTL boundary");
 
   // Soft failure: requires two failures, expiry follows the latest actual failure.
   await write([line(9, "soft", "m", 500), line(4, "soft", "m", 503), line(12, "soft", "old", 500), line(5, "soft", "old", 500)]);
   const soft = await recentProviderAvoidInfo(file, NOW);
-  assert.equal(soft["soft|m"].until, NOW + 11 * MIN);
-  assert.equal(soft["soft|old"].until, NOW + 10 * MIN);
+  assert.equal(soft["soft|m"].until, NOW + 56 * MIN);
+  assert.equal(soft["soft|old"].until, NOW + 55 * MIN);
   assert.equal(soft["soft|m"].status, 503);
-  assert.equal((await recentProviderAvoidInfo(file, NOW + 9 * MIN))["soft|m"].until, NOW + 11 * MIN);
-  assert.equal((await recentProviderAvoidInfo(file, NOW + 11 * MIN))["soft|m"], undefined);
+  assert.equal((await recentProviderAvoidInfo(file, NOW + 9 * MIN))["soft|m"].until, NOW + 56 * MIN);
+  assert.equal((await recentProviderAvoidInfo(file, NOW + 56 * MIN))["soft|m"], undefined);
 
   // Out-of-order rows, future timestamps, and old single soft failures cannot renew avoidance.
   await write([line(3, "soft", "m", 503), line(7, "soft", "m", 500), JSON.stringify({ t: new Date(NOW + MIN).toISOString(), provider: "future", model: "m", status: 500 }), line(4, "once", "m", 500)]);
   const ordered = await recentProviderAvoidInfo(file, NOW);
-  assert.equal(ordered["soft|m"].until, NOW + 12 * MIN);
+  assert.equal(ordered["soft|m"].until, NOW + 57 * MIN);
   assert.equal(ordered["soft|m"].status, 503);
   assert.equal(ordered.future, undefined);
   assert.equal(ordered["once|m"], undefined);
@@ -46,7 +46,7 @@ try {
     const seats = [{ key: "hard", provider: "hard", model: "m" }, { key: "hard", provider: "hard", model: "n" }];
     Date.now = () => NOW;
     assert.deepEqual(make(data).s("g", seats), [1, 0], "active expiry postpones failed model");
-    Date.now = () => NOW + 9 * MIN;
+    Date.now = () => NOW + 54 * MIN;
     assert.deepEqual(make(data).s("g", seats), [0, 1], "same DATA.avoid recovers without a fresh refresh");
   } finally { Date.now = realNow; }
 } finally { await rm(dir, { recursive: true, force: true }); }

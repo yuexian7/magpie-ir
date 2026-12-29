@@ -210,17 +210,17 @@ eq("老配置自动开启错误包装检测", legacyHits, ["模型不可见"]);
 // ---- 硬错误（400/403/404/422）的避让 ----
 // magpie 只在 429/5xx 时自己换下一个候选；400 会直接把错误交给 agent 收场，
 // 插件拿不到改道入口。所以 400 出现一次就要让下一次请求不再先撞同一个模型。
-eq("400 的模型避让延长到 15 分钟", (() => {
+eq("400 的模型避让延长到 1 小时", (() => {
   const t = Date.now();
   noteUsage({ provider: "hard", model: "m-hard", status: 400 });
   const left = modelAvoidUntil("hard", "m-hard") - t;
   // noteUsage 内部自己取 Date.now()；跨毫秒时 left 会比 15 分钟多半毫秒，留出余量。
-  return left > 14 * 60_000 && left <= 15 * 60_000 + 1000;
+  return left > 59 * 60_000 && left <= 60 * 60_000 + 1000;
 })(), true);
 eq("403 也算硬拒绝", (() => {
   const t = Date.now();
   noteUsage({ provider: "hard", model: "m-403", status: 403 });
-  return modelAvoidUntil("hard", "m-403") - t > 14 * 60_000;
+  return modelAvoidUntil("hard", "m-403") - t > 59 * 60_000;
 })(), true);
 eq("5xx 不记模型避让", (() => {
   noteUsage({ provider: "soft", model: "m-soft", status: 502 });
@@ -242,7 +242,7 @@ const avoid = await recentProviderAvoid(usageFile, NOW);
 eq("单次 400 立即写进避让表", avoid["atomcode|Qwen4-35B-A3B"] > NOW, true);
 eq("单次 5xx 暂不避让", !avoid["freepi|deepseek-v4.1-flash"], true);
 eq("两次 5xx 才避让", avoid["flaky|m1"] > NOW, true);
-eq("避让截止锚定真实失败加15分钟", avoid["atomcode|Qwen4-35B-A3B"], NOW + 9 * 60_000);
+eq("避让截止锚定真实失败加1小时", avoid["atomcode|Qwen4-35B-A3B"], NOW + 54 * 60_000);
 const avoidDetails = await recentProviderAvoidInfo(usageFile, NOW);
 eq("避让表带上 magpie 记录的错误状态", avoidDetails["atomcode|Qwen4-35B-A3B"].status, 400);
 eq("两次 5xx 的避让带上最后一次状态", avoidDetails["flaky|m1"].status, 502);
