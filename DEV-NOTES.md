@@ -12,6 +12,28 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-29：嵌套路由组的 IR 顺序（0.22.3）
+
+用户要求：
+
+> IR 插件好像有点问题啊，为什么 magpie 中的路由组，如果路由组里还有路由组，为什么子路由组的路由方式即使用的是 IR 路由方式，实际路由的模型好像根本没按照路由顺序来？我看着跟“按顺序”的一样啊。你修复下，如果路由组内包含子路由组，那么 IR 路由时会将子路由组移到队尾并只路由模型直到所有模型不可用才会路由子路由组，如果 magpie 路由到了其中一个子路由组，且子路由组用的是 IR 路由，那么子路由组里的模型当然就是遵循 IR 路由顺序来，子路由组里还有路由组那跟前面一样规则就行了。修复好上传 GitHub。
+
+### 根因
+
+- `host.js` 的 `buildPools` 只遍历 `g.placed`，把它当成员清单；但 magpie 的真实成员是 `members + match`，`placed` 只是排序。成员只写在 `members` 的组因此拿不到逐模型额度信息，运行时 `infoOf` 又回退到供应商代表，实际顺序就接近「按顺序」。
+- Magpie 计划父组时，每个子路由组只交给策略一个「代表座位」（子组自己的第一个候选的供应商 key）。IR 没有识别这些座位，子组代表会按供应商指标和父组直接模型混排，而不是等直接模型都不可用后再进入。
+
+### 修复
+
+- `lib/route-preview.mjs` 新增 `groupRoutingLayout`：按 magpie 语义解析每个组的直接成员（点名直连模型或 `group/<id>`），保留不在当前模型目录里的点名成员（避免直接把座位误判成子组），并给子组记下其内部可能出现的供应商集合与预期席位数量。`resolveGroupEntries` 增加 `keepMissing` 选项，供运行时布局使用。
+- `host.js` 的 `buildPools` 改用 `members + match`（旧数据只有 `placed` 时仍兼容回退），组池只放直接模型；新增 `groupLayout` 写入 `routing.mjs` 的 DATA。
+- `routing-core.mjs` 按 `groupLayout` 和座位 key 做一次动态规划匹配：优先保证直接模型不被误判、预期席位坐满，再识别子组座位；排序末尾把子组整体稳定移到直接模型之后，直接模型（含避让/休息）不看子组。子组自己再被 Magpie 询问策略时使用自己的 `group/<child>` 池，递归生效；子组之间仍按各自代表座位的指标参与相对顺序。
+
+### 测试
+
+- 新增 `test/test-nested-group-routing.mjs`：父组池只含直接模型、父/子/孙组递归置尾、只有子组的父组保持子组顺序、同供应商直接模型与子组代表不误伤。
+- 专项回归：`test-nested-group-routing`、`test-group-ability-host`、`test-ability-routing`、`test-middleware`、`test-chat-limit-*`、`test-routing` 通过。
+
 ## 2026-12-27：最快过期三种模式与 DIC 更新异常（0.22.2 / DIC 0.6.2）
 
 用户要求：

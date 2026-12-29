@@ -49,7 +49,7 @@ import {backupGroupState} from "./lib/group-state-backup.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoidInfo, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
-import { previewGroups, buildChatOnlyByGroup } from "./lib/route-preview.mjs";
+import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 
@@ -85,7 +85,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.2";
+const VERSION = "0.22.3";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -283,7 +283,7 @@ async function writeEstimates(estimates) {
 // 页面上再显示中文名。启用的方案才会出现。
 // 中间件与「预览路由顺序」共用同一份 DATA：预览要算的就该是真跑的那套顺序，
 // 另写一份逻辑迟早跟真正生效的规则对不上。
-function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly, groupAbilitySources, avoidInfo) {
+function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, aliases, compact, retry, chatOnly, groupAbilitySources, avoidInfo, groupLayout) {
   return {
     v: VERSION,
     pools,
@@ -308,6 +308,8 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 请求钩子的 soft-defer 提示；不改组，不在策略运行时保存请求状态。
     chatOnly: chatOnly || {},
     groupAbilitySources: groupAbilitySources || {},
+    // 每个路由组直接成员的类型与供应商：策略据此把子路由组座位排到队尾。
+    groupLayout: groupLayout || {},
   };
 }
 
@@ -583,7 +585,7 @@ function seatInfo(m) {
 // 组池：key = "group/<gid>"，按成员供应商 id 索引。
 // 运行时 Magpie 只按供应商选择账号与上游，所以每组/供应商仍只留一个代表；
 // 全部模型另外写入 modelInfo，供页面预览逐模型计算顺序。
-function buildPools(providersJson, rows) {
+export function buildPools(providersJson, rows) {
   const byProvider = new Map();
   const rowsByProvider = new Map();
   for (const r of rows) {
@@ -610,12 +612,16 @@ function buildPools(providersJson, rows) {
   }
 
   const pools = {};
+  // 成员来源按 Magpie 语义：members + match；placed 只负责排序，不是成员清单。
+  // 旧数据只有 placed 时仍按 placed 当成员，避免历史组全部失去模型信息。
+  const groupLayout = groupRoutingLayout(providersJson?.groups || [], rows);
   for (const g of providersJson?.groups || []) {
     // 隐藏的路由组不读、不算、不进路由数据（R4）。
     if (g.hidden === true) continue;
     const bag = {};
-    for (const placed of g.placed || []) {
-      const slug = String(placed);
+    for (const item of groupLayout["group/" + g.id] || []) {
+      if (!item || item.t !== "m" || !item.p) continue;
+      const slug = item.p + "/" + (item.m || "");
       const i = slug.indexOf("/");
       const pid = i < 0 ? slug : slug.slice(0, i);
       const mid = i < 0 ? "" : slug.slice(i + 1);
@@ -635,7 +641,7 @@ function buildPools(providersJson, rows) {
     const info = seatInfo(m);
     if (info) provs[pid] = info;
   }
-  return { pools, provs, modelInfo };
+  return { pools, provs, modelInfo, groupLayout };
 }
 
 // 最近 20 分钟内反复报错的供应商和具体模型，连同被 magpie 记录下来的错误状态。
@@ -1175,7 +1181,7 @@ async function refresh(options, reason, readOpts = {}) {
   // 路由组的池子与「预览路由顺序」都要用，先算好，payload 和 routing.mjs 共用同一份。
   let routingData = null;
   try {
-    const { pools, provs, modelInfo } = buildPools(providersJson, data.rows);
+    const { pools, provs, modelInfo, groupLayout } = buildPools(providersJson, data.rows);
     const avoidInfo = await recentProviderAvoidInfo(join(cfg, "usage.jsonl"), t0);
     for (const [key, value] of Object.entries(avoidInfo)) value.source = "magpie";
     // 插件自己判定的上游异常也并进避让表：magpie 的 usage.jsonl 只记网关
@@ -1239,7 +1245,7 @@ async function refresh(options, reason, readOpts = {}) {
       // 上游异常后 agent 把同一条请求原样重发时，中间件把它改到同组没报错的模型。
       enabled: false, // 安全撤回：忽略旧 retryRoute 配置，不生成可用重发器
       windowMs: 300000,
-    }, chatOnly, groupAbilitySources, avoidInfo);
+    }, chatOnly, groupAbilitySources, avoidInfo, groupLayout);
     routingData.chatToolTargets=toolView.targets;
     routingData.classification = normalizeClassification(stored.settings?.classification);
   } catch (err) {

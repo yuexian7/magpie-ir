@@ -97,13 +97,24 @@ export function make(DATA) {
   var pools = (DATA && DATA.pools) || {};
   var provs = (DATA && DATA.providers) || {};
   var schemes = (DATA && DATA.schemes) || [];
+  // 每个路由组的直接成员布局：模型或子路由组。子路由组只有一个
+  // 供应商级座位（Magpie 用它的第一个候选当代表），IR 必须把它排到队尾。
+  var groupLayout = (DATA && DATA.groupLayout) || {};
   // 宿主算出的「最近一直在报错的供应商」：一段时间内排到最后。
   var avoidTable = (DATA && DATA.avoid) || {};
+
+  function poolName(value) {
+    return String(value || "").replace(/^\x00peek\x00/, "").replace(/^\/+/, "");
+  }
+
+  function hasLayout(p) {
+    return groupLayout != null && Object.prototype.hasOwnProperty.call(groupLayout, p);
+  }
 
   function infoOf(pool, seat) {
     // magpie 的组预览用 "\x00peek\x00" + 池名干跑策略（internal/routes/peek.go）。
     // 页面预览自己建池，不会带这个前缀；但兼容它，策略即使被干跑也按同一份池算。
-    pool = String(pool || "").replace(/^\x00peek\x00/, "").replace(/^\/+/, "");
+    pool = poolName(pool);
     var raw = seat && seat.key;
     var key = stripKey(raw);
     var bag = has(pools, pool) ? pools[pool] : null;
@@ -290,6 +301,106 @@ export function make(DATA) {
     for (i = 0; i < missing.length; i++) out.push(missing[i]);
     return out;
   }
+  // 子路由组座位识别。Magpie 只把「组的第一个候选」的供应商 key 交给策略，
+  // 不告诉 JS 哪个座位来自 group/xxx；DATA.groupLayout 保存了该组的直接成员
+  // 顺序，因此按座位 key 和成员顺序做一次动态规划匹配：
+  //   · 直接模型占 0..n 个同供应商座位，匹配到该成员得一个直接模型分；
+  //   · 子路由组占 0 或 1 个供应商属于该子组的座位，匹配到得一个子组匹配分。
+  // 依次优先保证直接模型不被误判、直接模型的预期席位尽可能坐满，最后才匹配
+  // 子组。识别失败时退化为「只标记不可能属于直接成员的座位」，宁可少移也不
+  // 把直接模型错误地移到子路由组后面。
+  function groupAccepts(entry, key) {
+    var ps = entry && entry.ps || [];
+    for (var i = 0; i < ps.length; i++) if (ps[i] === key) return true;
+    return false;
+  }
+
+  function fallbackNested(layout, keys) {
+    var direct = {}, nested = {}, hasNested = false, i, j;
+    for (i = 0; i < layout.length; i++) {
+      var entry = layout[i] || {};
+      if (entry.t === "m" && entry.p) direct[entry.p] = true;
+      if (entry.t === "g") {
+        hasNested = true;
+        var ps = entry.ps || [];
+        for (j = 0; j < ps.length; j++) nested[ps[j]] = true;
+      }
+    }
+    if (!hasNested) return null;
+    var marks = [], found = false;
+    for (i = 0; i < keys.length; i++) {
+      if (!direct[keys[i]] && nested[keys[i]]) { marks[i] = true; found = true; }
+      else marks[i] = false;
+    }
+    return found ? marks : null;
+  }
+
+  function nestedSeats(pool, seats) {
+    var p = poolName(pool);
+    if (!hasLayout(p) || !seats.length) return null;
+    var layout = groupLayout[p] || [], n = seats.length, m = layout.length, i, j, k;
+    var keys = [], hasGroup = false;
+    for (i = 0; i < n; i++) keys.push(stripKey(seats[i] && seats[i].key));
+    for (i = 0; i < m; i++) if (layout[i] && layout[i].t === "g") hasGroup = true;
+    if (!hasGroup) return null;
+    // 1e9 / 1e6 把三项分数分开：直接模型数 > 直接席位填充数 > 子组匹配数。
+    var BIG = 1000000000, MID = 1000000;
+    var dp = [], pick = [];
+    for (i = 0; i <= m; i++) {
+      dp[i] = []; pick[i] = [];
+      for (j = 0; j <= n; j++) { dp[i][j] = -1; pick[i][j] = null; }
+    }
+    dp[0][0] = 0;
+    for (i = 0; i < m; i++) {
+      var entry = layout[i] || {};
+      for (j = 0; j <= n; j++) {
+        if (dp[i][j] < 0) continue;
+        // 成员本轮没有座位（不可用、被停用、模型目录里没有）：跳过。
+        if (dp[i][j] > dp[i + 1][j]) { dp[i + 1][j] = dp[i][j]; pick[i + 1][j] = { from: j, k: 0 }; }
+        if (entry.t === "m") {
+          var provider = entry.p || "";
+          var expected = entry.n > 0 ? entry.n : 1;
+          for (k = 1; j + k <= n; k++) {
+            if (keys[j + k - 1] !== provider) break;
+            var modelScore = dp[i][j] + BIG + (k < expected ? k : expected) * MID;
+            if (modelScore > dp[i + 1][j + k]) {
+              dp[i + 1][j + k] = modelScore;
+              pick[i + 1][j + k] = { from: j, k: k };
+            }
+          }
+        } else if (j < n && groupAccepts(entry, keys[j])) {
+          var groupScore = dp[i][j] + 1;
+          if (groupScore > dp[i + 1][j + 1]) {
+            dp[i + 1][j + 1] = groupScore;
+            pick[i + 1][j + 1] = { from: j, k: 1 };
+          }
+        }
+      }
+    }
+    if (dp[m][n] < 0) return fallbackNested(layout, keys);
+    var marks = [];
+    i = m; j = n;
+    while (i > 0) {
+      var step = pick[i][j];
+      if (!step) return fallbackNested(layout, keys);
+      if (layout[i - 1] && layout[i - 1].t === "g" && step.k === 1) marks[j - 1] = true;
+      j = step.from; i--;
+    }
+    return marks;
+  }
+
+  // 子路由组整体移到队尾：直接模型（包括正在避让/休息的）都排在它们前面，
+  // 只有直接模型全部不可用时 Magpie 才会继续走向子路由组。
+  function deferNested(pool, seats, out) {
+    var marks = nestedSeats(pool, seats);
+    if (!marks) return out;
+    var direct = [], nested = [], i;
+    for (i = 0; i < out.length; i++) {
+      if (marks[out[i]]) nested.push(out[i]); else direct.push(out[i]);
+    }
+    return direct.concat(nested);
+  }
+
   // why 非空时顺便记下每个模型被第几条规则选中（预览页要用）。
   // 规则 4 只排序、不淘汰：前三列过滤后留下的全部候选都按该列的指标
   // 排进这条优先级，指标相同保持路由组原顺序，缺指标的按原顺序垫底。
@@ -352,7 +463,8 @@ export function make(DATA) {
         !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);
       if (skip) deferred.push(out[i]); else kept.push(out[i]);
     }
-    return kept.concat(deferred);
+    // 子路由组永远排在直接模型（包括正在避让/休息的直接模型）之后。
+    return deferNested(pool, seats, kept.concat(deferred));
   }
 
   var strategies = {};
