@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fingerprintStartupReady } from "../host.js";
+import { fingerprintStartupReady } from "../lib/fingerprint-startup.mjs";
 const t=100000;
 assert.equal(fingerprintStartupReady(t+1000,t+35000,t,true,true),false,"新 Bun 实例不能提前发计费请求");
 assert.equal(fingerprintStartupReady(t+35000,t+35000,t,true),true);

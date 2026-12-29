@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { make, noteUsage, avoidUntil, markAvoid, modelAvoidUntil } from "../routing-core.mjs";
 import { makeGuard, findKeyword, responseText, hasToolCalls, errorText, isErrorReply, onAccount } from "../lib/upstream-guard.mjs";
-import { recentProviderAvoid, recentProviderAvoidInfo } from "../host.js";
+import { recentProviderAvoid, recentProviderAvoidInfo } from "../lib/usage-avoid.mjs";
 
 let pass = 0, fail = 0;
 const eq = (n, g, w) => { const ok = JSON.stringify(g) === JSON.stringify(w); ok ? pass++ : (fail++, console.log("FAIL", n, "got", JSON.stringify(g), "want", JSON.stringify(w))); };
@@ -214,7 +214,8 @@ eq("400 的模型避让延长到 15 分钟", (() => {
   const t = Date.now();
   noteUsage({ provider: "hard", model: "m-hard", status: 400 });
   const left = modelAvoidUntil("hard", "m-hard") - t;
-  return left > 14 * 60_000 && left <= 15 * 60_000;
+  // noteUsage 内部自己取 Date.now()；跨毫秒时 left 会比 15 分钟多半毫秒，留出余量。
+  return left > 14 * 60_000 && left <= 15 * 60_000 + 1000;
 })(), true);
 eq("403 也算硬拒绝", (() => {
   const t = Date.now();

@@ -52,6 +52,10 @@ import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout, modelCatalog, resolveGroupEntries } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
+import { routingSource } from "./lib/routing-source.mjs";
+import { buildPools } from "./lib/host-pools.mjs";
+import { recentProviderAvoidInfo, recentProviderAvoid } from "./lib/usage-avoid.mjs";
+import { fingerprintStartupReady } from "./lib/fingerprint-startup.mjs";
 import { hasCompactModelRule } from "./lib/compact-route.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
@@ -86,7 +90,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.5";
+const VERSION = "0.22.6";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -314,134 +318,6 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
   };
 }
 
-// Pure emitter: the isolated hook test loads this exact source without booting a host.
-export function routingSource(routingData) {
-  // 数字只保留 4 位有效数字：额度会变，全精度会让文件一直被改写、中间件一直重载。
-  const round = (o) => {
-    if (typeof o !== "number") {
-      if (Array.isArray(o)) return o.map(round);
-      if (o && typeof o === "object") { const r = {}; for (const [k, v] of Object.entries(o)) r[k] = round(v); return r; }
-      return o;
-    }
-    if (!Number.isFinite(o)) return o;
-    // 到期/避让时间戳是毫秒整数，按 4 位有效数字会 rounds 到「天」级，
-    // 让 payload 与中间件看到不同的截止时间。时间戳保持原值。
-    if (Number.isInteger(o) && Math.abs(o) >= 1e12) return o;
-    return Number(o.toPrecision(4));
-  };
-  const json = JSON.stringify(round(routingData));
-  // Computed once per generation, not by walking every group on each request.
-  const modelHints = Object.values(routingData.chatOnly || {}).some((refs) => Array.isArray(refs) && refs.length > 0);
-  // 钩子始终导出，message 与 content 分别按显式开关判断；
-  // 桥接只向已绑定请求附加实际 provider 的终端回执。
-  const hooks = `import { makeGuard, onAccount as guardOnAccount } from "./lib/upstream-guard.mjs";
-import { compactTarget, restoreAskedModel } from "./lib/compact-route.mjs";
-import { createRetryRouter, restoreRetryAsked } from "./lib/upstream-retry.mjs";
-import { createBridgeResponse } from "./lib/bridge-response.mjs";
-// moejs 没有 Node API / fetch / 定时器，绝不能在此导入落盘模块。
-// 实际终端回执由长驻 Node 桥接服务持久化；普通网关错误由宿主读 usage。
-function noteGuardHit(provider, model) {
-  try { markGuardHit(provider, model, 300000); } catch (e) {}
-}
-const BRIDGE_RESPONSE = createBridgeResponse(DATA.guard, { onHit: noteGuardHit });
-const GUARD = makeGuard(DATA.guard, { onHit: noteGuardHit });
-const RETRY = createRetryRouter({
-  // 0.8.0 的请求文本匹配不隔离会话；安全停用，不再自动改写普通请求。
-  enabled: false,
-  windowMs: DATA.retry && DATA.retry.windowMs,
-  pools: DATA.pools, avoid: DATA.avoid,
-});
-// Resolve a group hint from this hook's final body. The gateway must compare the
-// returned id with its actual final group: a later middleware can still rewrite it.
-function hintGroupId(model) {
-  if (typeof model !== "string") return "";
-  var name = model.trim();
-  if (name.indexOf("magpie/") === 0) name = name.slice(7);
-  if (name.slice(-4) === "[1m]") name = name.slice(0, -4);
-  var explicit = name.indexOf("group/") === 0;
-  if (explicit) name = name.slice(6);
-  else if (name.indexOf("/") >= 0) return ""; // provider/model, never a group alias
-  var colon = name.lastIndexOf(":");
-  if (colon > 0 && /^(off|none|minimal|low|medium|high|xhigh|max)$/i.test(name.slice(colon + 1))) name = name.slice(0, colon);
-  if (!name || explicit) return name;
-  var groups = DATA.compact && DATA.compact.groups;
-  if (!groups) return "";
-  if (!Object.prototype.hasOwnProperty.call(groups, name)) name = name.toLowerCase();
-  return Object.prototype.hasOwnProperty.call(groups, name) && typeof groups[name] === "string" ? groups[name] : "";
-}
-// Same evidence as the archive scanner: tools, non-none tool_choice, or legacy functions.
-function carriesTools(body) {
-  return !!body && (Array.isArray(body.tools) && body.tools.length > 0 ||
-    body.tool_choice != null && body.tool_choice !== "none" ||
-    Array.isArray(body.functions) && body.functions.length > 0);
-}
-function deferChatModels(body, ctx) {
-  if (!carriesTools(body)) return;
-  var target=DATA.chatToolTargets && DATA.chatToolTargets[hintGroupId(body.model)];
-  if(target) {body.model="group/"+target;return body;}
-  return;
-}
-// Existing bridge/compaction/retry behavior is independent of optional native hints.
-export function onRequest(body, ctx) {
-  try {
-    if (!ctx) ctx = {};
-    var changed = BRIDGE_RESPONSE.onRequest(body, ctx);
-    if (changed) body = changed;
-    var target = compactTarget(body, ctx, DATA.compact);
-    if (target && body && typeof body === "object") {
-      var asked = String(body.model || "");
-      body.model = target;
-      try { if (!ctx.state) ctx.state = {}; ctx.state.irCompactAsked = asked; } catch (e) {}
-      changed = body;
-    } else {
-      // 压缩接管优先；旧文本匹配自动改道保留空操作兼容，不可重新启用。
-      changed = RETRY.onRequest(body, ctx) || changed;
-    }
-    if (requestModelHints) {
-      // The hint alone never marks a field on body or changes the hook's return.
-      try { changed = deferChatModels(changed || body, ctx) || changed; } catch (e) {}
-    }
-    return changed;
-  } catch (e) {}
-}
-export function onProvider(body, ctx) {
-  if (ctx && ctx.state && ctx.state.irBridge) return BRIDGE_RESPONSE.onProvider(body, ctx);
-  return GUARD.onProvider(body, ctx);
-}
-export function onEvent(ev, ctx) {
-  var out = ctx && ctx.state && ctx.state.irBridge ? BRIDGE_RESPONSE.onEvent(ev, ctx) : GUARD.onEvent(ev, ctx);
-  RETRY.onEvent(out || ev, ctx);
-  if (ctx && ctx.state && ctx.state.irCompactAsked) return restoreAskedModel(out || ev, ctx);
-  if (ctx && ctx.state && ctx.state.irRerouteAsked) return restoreRetryAsked(out || ev, ctx);
-  return out;
-}
-export function onResponse(reply, ctx) {
-  var out = ctx && ctx.state && ctx.state.irBridge ? BRIDGE_RESPONSE.onResponse(reply, ctx) : GUARD.onResponse(reply, ctx);
-  RETRY.onResponse(out || reply, ctx);
-  return out;
-}
-export function onAccount(account, ctx) { return guardOnAccount(account, ctx); }
-`;
-  // onUsage 与 strategies 共用一个运行时：上游报错时把该供应商记进避让表，
-  // 下一次请求就排到最后，不必等宿主重算（真异常能立即换人）。
-  return `// 由 host.js 生成，请勿手改。改路由方案请在插件页面里改。
-import { make, noteUsage, markGuardHit } from "./routing-core.mjs";
-const DATA = ${json};
-export const requestModelHints = ${modelHints};
-export const strategies = make(DATA);
-// 旧键只给仍写着 IR/Smart、IR/endurance、IR/IRCompact 的路由组使用。非枚举
-// 属性不会出现在 magpie 的路由方式选择器里，运行时仍命中同一策略。
-for (var ai = 0; ai < (DATA.aliases || []).length; ai++) {
-  var key = DATA.aliases[ai];
-  var al = String(key).toLowerCase();
-  var target = (al === "ircompact" ? strategies.ircompact : strategies.smart);
-  if (!Object.prototype.hasOwnProperty.call(strategies, key) && target) Object.defineProperty(strategies, key, { value: target, enumerable: false, configurable: true });
-}
-export function onUsage(row, options) { try { noteUsage(row); } catch (e) {} }
-
-` + hooks;
-}
-
 // collect 的公开行只含续航字段；分类和价格必须补回供应商原始模型元数据。
 function enrichProviderMetadata(rows, pluginProviders) {
   const byProvider = new Map();
@@ -538,181 +414,6 @@ function ensureProviderMetadata(providersJson, pluginProviders, modelLibrary, qu
     added.push(pid);
   }
   return added;
-}
-
-// 一个供应商在一个池子里的代表信息（供策略决策）
-function seatInfo(m) {
-  if (!m) return null;
-  // 这些值会进 routing.mjs。取整到有意义的粒度，避免「ttft 变了 0.1ms」
-  // 就让中间件重载、宿主重启：路由策略只需要粗排。
-  const q = (v, step) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v / step) * step : null);
-  // collect 的行是唯一事实来源：实测、共享、手动基线、倍率折算都参与路由；
-  // 只有缺失/非正数/非有限值才是未知。5h/7day 已由「最快过期」取代。
-  // 小额度模型的 perUnit/expireLeft 可能小于 1 token（甚至小于 0.5 USD），
-  // 不能按整数取整，否则有效值会变成 0/null。大幅值才做粗取整。
-  const positive = (v) => {
-    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return null;
-    const rounded = v < 1 ? Number(v.toPrecision(3)) : v < 100 ? Math.round(v * 100) / 100 : q(v, 1);
-    return Number.isFinite(rounded) && rounded > 0 ? rounded : v;
-  };
-  const left = positive(m.totalTokens) ?? (positive(m.perUnit) && positive(m.quotaLeft) ? positive(m.perUnit * m.quotaLeft) : null);
-  const expireTokens = positive(m.expiringTokens) ?? (positive(m.perUnit) && positive(m.expiringLeft) ? positive(m.perUnit * m.expiringLeft) : null);
-  return {
-    type: m.type,
-    rate: positive(m.rate),
-    expireAt: q(m.expiringAt, 3600_000),
-    expireLeft: positive(m.expiringLeft),
-    expireTokens,
-    totalTokens: left,
-    perUnit: positive(m.perUnit),
-    context: m.context,
-    price: m.price,
-    inputPrice: m.inputPrice,
-    outputPrice: m.outputPrice,
-    intelligence: m.intelligence,
-    abilityScores: m.abilityScores,
-    abilityRanks: m.abilityRanks,
-    releasedAt: m.releasedAt ?? null,
-    account: m.account,
-    model: m.id || m.apiId,
-    id: m.id,
-    apiId: m.apiId || m.id,
-    ttft: q(m.ttft, 10),
-    tps: positive(m.tps),
-    left,
-  };
-}
-
-// 组池：key = "group/<gid>"，按成员供应商 id 索引。
-// 运行时 Magpie 只按供应商选择账号与上游，所以每组/供应商仍只留一个代表；
-// 全部模型另外写入 modelInfo，供页面预览逐模型计算顺序。
-export function buildPools(providersJson, rows) {
-  const byProvider = new Map();
-  const rowsByProvider = new Map();
-  for (const r of rows) {
-    let same = rowsByProvider.get(r.providerId);
-    if (!same) rowsByProvider.set(r.providerId, same = []);
-    same.push(r);
-    const cur = byProvider.get(r.providerId);
-    // 同一供应商多账号/多货币时，取总额度最宽的那个当代表（策略只做粗排）
-    if (!cur || (r.totalLeft || 0) > (cur.totalLeft || 0)) byProvider.set(r.providerId, r);
-  }
-  const modelInfo = {};
-  // 先放 Magpie 内部模型键，再补 apiId 旧别名；别名不覆盖另一模型。
-  for (const row of rows) for (const m of row.models || []) {
-    const info = seatInfo(m);
-    if (!info) continue;
-    const model = m.id || m.apiId;
-    modelInfo[row.providerId + "|" + model] = info;
-  }
-  for (const row of rows) for (const m of row.models || []) {
-    const model = m.id || m.apiId;
-    if (!m.apiId || m.apiId === model) continue;
-    const alias = row.providerId + "|" + m.apiId;
-    if (!modelInfo[alias]) modelInfo[alias] = seatInfo(m);
-  }
-
-  const pools = {};
-  // 成员来源按 Magpie 语义：members + match；placed 只负责排序，不是成员清单。
-  // 旧数据只有 placed 时仍按 placed 当成员，避免历史组全部失去模型信息。
-  const groupLayout = groupRoutingLayout(providersJson?.groups || [], rows);
-  for (const g of providersJson?.groups || []) {
-    // 隐藏的路由组不读、不算、不进路由数据（R4）。
-    if (g.hidden === true) continue;
-    const bag = {};
-    for (const item of groupLayout["group/" + g.id] || []) {
-      if (!item || item.t !== "m" || !item.p) continue;
-      const slug = item.p + "/" + (item.m || "");
-      const i = slug.indexOf("/");
-      const pid = i < 0 ? slug : slug.slice(0, i);
-      const mid = i < 0 ? "" : slug.slice(i + 1);
-      const row = rowsByProvider.get(pid)?.find((r) => r.models.some((x) => x.id === mid || x.apiId === mid));
-      if (!row) continue;
-      const m = row.models.find((x) => x.id === mid) || row.models.find((x) => x.apiId === mid);
-      const info = seatInfo(m);
-      if (!info) continue;
-      // 同一供应商在组里只留一个（键会撞），取额度大的
-      if (!bag[pid] || (info.left || 0) > (bag[pid].left || 0)) bag[pid] = info;
-    }
-    if (Object.keys(bag).length) pools["group/" + g.id] = bag;
-  }
-  const provs = {};
-  for (const [pid, row] of byProvider) {
-    const m = row.models.slice().sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0))[0];
-    const info = seatInfo(m);
-    if (info) provs[pid] = info;
-  }
-  return { pools, provs, modelInfo, groupLayout };
-}
-
-// 最近 20 分钟内反复报错的供应商和具体模型，连同被 magpie 记录下来的错误状态。
-// 只读 usage.jsonl 末尾，所以刷新时多花十几毫秒，不碰主索引；boot 不走这里。
-// 返回：键（provider 或 provider|model）→ { until, status, count, hard }，供预览说明为什么排队尾。
-export async function recentProviderAvoidInfo(usagePath, nowMs) {
-  const out = {};
-  let fh;
-  try {
-    fh = await open(usagePath, "r");
-    const size = (await fh.stat()).size;
-    const span = Math.min(size, 1_500_000);
-    if (!span) return out;
-    const buf = Buffer.alloc(span);
-    // 若只读尾部，第一行可能被截断；discard 可保证每次 count 一致。
-    await fh.read(buf, 0, span, size - span);
-    const lines = buf.toString("utf8").split("\n");
-    if (span < size) lines.shift();               // 头一行可能是半条
-    const since = nowMs - 20 * 60_000;
-    const count = {}, modelCount = {}, hardModel = {}, last = {};
-    // TTL 锚定真实失败时间；只刷新同一批日志不得延长避让，也不得向上取整。
-    const ttlMs = 15 * 60_000;
-    for (const ln of lines) {
-      if (!ln || ln.charCodeAt(0) !== 123) continue;
-      let o;
-      try { o = JSON.parse(ln); } catch { continue; }
-      const t = Date.parse(o.t || "");
-      if (!isFinite(t) || t < since || t > nowMs) continue;
-      const st = Number(o.status) || 0;
-      const err = String(o.errType || o.errorType || o.err_type || o.error_type || o.kind || "").toLowerCase();
-      // 不再只看 0/429/5xx：401/403/404/400 里大量是「这个模型/密钥不能用」，
-      // 它们同样该排到最后。errType 明确带错误语义时也照记。
-      const failed = st === 0 || st >= 400 || /error|fail|refus|reject|invalid|denied|unavailable|rate|quota/.test(err);
-      if (!failed) continue;
-      const pid = String(o.provider || "");
-      const model = String(o.served || o.model || "");
-      // 400/403/404/422 是上游对这个模型的硬拒绝（参数、可见性、能力不匹配），
-      // 同一条请求再试一次也一样失败；只出现一次就避让，别等第二次中断。
-      const hard = st === 400 || st === 403 || st === 404 || st === 422;
-      // 有模型名时只记模型级：同一供应商的其它模型可能是好的，不能被一起排掉。
-      if (pid && model) {
-        const key = pid + "|" + model;
-        modelCount[key] = (modelCount[key] || 0) + 1;
-        if (hard) hardModel[key] = (hardModel[key] || 0) + 1;
-        if (!last[key] || t >= last[key].at) last[key] = { status: st, hard, at: t };
-      } else if (pid) {
-        count[pid] = (count[pid] || 0) + 1;
-        if (!last[pid] || t >= last[pid].at) last[pid] = { status: st, hard: false, at: t };
-      }
-    }
-    // 硬拒绝按 1 次算：网关自己只在 429/5xx 时换人，400 会直接把这轮交给
-    // agent 收场；插件能做的是让下一次请求不再先撞同一个模型。
-    const put = (key, n, hard) => {
-      const until = (last[key]?.at || 0) + ttlMs;
-      if (until > nowMs) out[key] = { until, status: last[key]?.status ?? 0, count: n, hard };
-    };
-    for (const key of Object.keys(hardModel)) put(key, modelCount[key] || 0, true);
-    for (const key of Object.keys(count)) if (count[key] >= 2) put(key, count[key], false);
-    for (const key of Object.keys(modelCount)) if (modelCount[key] >= 2) put(key, modelCount[key], false);
-  } catch {}
-  finally { if (fh) { try { await fh.close(); } catch {} } }
-  return out;
-}
-
-// 兼容旧调用：只要「键 → 避让截止时间」的避让表（与 recentProviderAvoidInfo 同一次解析规则）。
-export async function recentProviderAvoid(usagePath, nowMs) {
-  const info = await recentProviderAvoidInfo(usagePath, nowMs);
-  const out = {};
-  for (const [key, value] of Object.entries(info)) out[key] = value.until;
-  return out;
 }
 
 // ---------------------------------------------------------------- 版本文件
@@ -2630,11 +2331,6 @@ function startupReplacementSettled(configDir) {
     if (!(instanceBornAt >= st.mtimeMs)) return false;
   } catch { return false; }
   return !otherHostAlive();
-}
-// 生产的放行证据必须是完整等待 + 配置连续稳定；新实例并非网关稳定证明。
-export function fingerprintStartupReady(now, deadline, optionsChangedAt, bun, replacementSettled = false) {
-  if (bun) return Number.isFinite(optionsChangedAt) && now >= deadline && now - optionsChangedAt >= 35_000;
-  return now >= deadline || replacementSettled;
 }
 // 指纹测试：IR 生成题目并比对参考库，DIC（本机 DSH 的「IR连接」插件）在默认
 // 工作区开 3 个聊天会话执行。任务状态由常驻 bridge 进程保存；这里只负责发起、

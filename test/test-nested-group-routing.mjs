@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { buildPools } from '../host.js';
+import { buildPools } from '../lib/host-pools.mjs';
 import { make } from '../routing-core.mjs';
 
 const now = Date.now();

@@ -1,6 +1,11 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.6：修复新版 Magpie 下插件加载失败
+
+- **问题**：Magpie 提示插件未加载成功、中间件缺失、IR 读不到数据。原因是 Magpie 的插件加载器会把入口模块导出的每个函数都当作插件函数调用，`host.js` 从 0.22.3 起额外导出的 `buildPools` 被用错误参数调用并抛错，导致整个插件加载失败、`data.js` 与 `routing.mjs` 都没有生成。
+- **修复**：把 `routingSource`、`buildPools`、`recentProviderAvoidInfo` / `recentProviderAvoid`、`fingerprintStartupReady` 移到独立 lib 模块，`host.js` 只保留默认插件导出；测试改为从新模块导入。
+- **回归**：新增 `test-host-module-exports.mjs`，模拟 Magpie 的 `servers(mod)` 断言只拿到一个插件函数，并检查 `host.js` 不允许再有具名导出。
 ## 0.22.5：意图规则不再挡住压缩路由组
 
 - **压缩优先只认具体模型**：只有路由组里存在 `compact: true` 且把压缩请求优先交给具体模型的规则时，IR 才让出接管。只配置意图规则、暂停规则、带 `intent` 条件的规则，或 `compact` 规则只指向另一个路由组（如 `group/ir-easy`）时，压缩请求仍改走 `ir-compress`。

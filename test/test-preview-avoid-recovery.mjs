@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { recentProviderAvoidInfo } from "../host.js";
+import { recentProviderAvoidInfo } from "../lib/usage-avoid.mjs";
 import { make } from "../routing-core.mjs";
 
 const MIN = 60_000;

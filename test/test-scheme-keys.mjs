@@ -3,7 +3,7 @@
 //   · 压缩组 routing 写 /ircompact；
 //   · routingSource 不把不存在的真键当别名预置。
 import assert from "node:assert/strict";
-import { routingSource } from "../host.js";
+import { routingSource } from "../lib/routing-source.mjs";
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra) => { if (cond) pass++; else { fail++; console.log("FAIL", name, extra ?? ""); } };

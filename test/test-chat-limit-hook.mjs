@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { routingSource } from "../host.js";
+import { routingSource } from "../lib/routing-source.mjs";
 import { auditTree, importSpecifiers } from "../lib/middleware-audit.mjs";
 import { clearChatOnly, markChatOnly } from "../routing-core.mjs";
 

@@ -11,6 +11,33 @@
 - 每次发版都要提交 Git、更新 `package.json` 与 `host.js` 的版本号，并通过 `research/create-release.mjs` 创建 GitHub Release（标签 `vX.Y.Z`）。
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
+- Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
+
+## 2026-12-30：修复 Magpie 下 IR 插件加载失败（0.22.6）
+
+用户反馈：
+
+> magpie报错了，提示没有加载成功，中间件也没加载，IR完全读取不到数据，修复一下
+
+### 根因
+
+- Magpie 的 `plugin-loaded.json` 记录 IR 加载失败：`TypeError: {} is not iterable at buildPools (host.js:592:14)`。
+- Magpie 插件宿主（`.cache/magpie/plugin-host/host-*.js`）的 `servers(mod)` 逻辑：若默认导出不是带 `server`/`id`/`tui` 的对象，则遍历 `Object.values(mod)` 把**所有导出的函数**都当作插件函数，逐个用 `(input, p.options)` 调用。
+- `host.js` 为测试额外导出了 `buildPools`、`routingSource`、`recentProviderAvoidInfo`、`recentProviderAvoid`、`fingerprintStartupReady`。其中 `buildPools` 在 0.22.3 新增导出（供嵌套路由组测试），加载时被 Magpie 用 `(input, options)` 调用，`rows` 变成对象，`for (const r of rows)` 抛错，整个插件加载失败；因此 `page/data.js`、`routing.mjs`、`.ir-state.json` 都不会生成，页面无数据、中间件也未加载。
+- 其余导出函数恰好不会在被误调时抛错，但同样被 Magpie 每次加载时无意义调用，必须一并移除导出。
+
+### 修复
+
+- 新建 `lib/routing-source.mjs`（`routingSource`）、`lib/host-pools.mjs`（`seatInfo` + `buildPools`，引用 `route-preview.mjs` 的 `groupRoutingLayout`）、`lib/usage-avoid.mjs`（`recentProviderAvoidInfo` / `recentProviderAvoid`）、`lib/fingerprint-startup.mjs`（`fingerprintStartupReady`）。
+- `host.js` 改为从这些模块导入，删除原函数，模块只保留 `export default function IntelligentRoutingPlugin`。
+- 6 个受影响的测试改为从新 lib 模块导入函数；`test-v097-features.mjs` 改从 `lib/routing-source.mjs` 检查生成的钩子文本，`test-group-ability-host.mjs` 的 `buildRoutingData` 切片终点改为 `function enrichProviderMetadata(`；行为不变。
+- `test-upstream-skip.mjs` 的「400 的模型避让延长到 15 分钟」原本要求 `until - t <= 15 分钟`，但 `noteUsage` 内部另取 `Date.now()`，跨毫秒时会多出 1ms 而偶发失败；改为允许 1 秒余量。
+
+### 验证
+
+- 新增 `test/test-host-module-exports.mjs`：模拟 Magpie 的 `servers(mod)`，断言 `Object.keys(mod)` 只有 `default`、只会得到一个插件函数、`host.js` 源码不再有具名导出与 `export function buildPools`；Node 与 Magpie 的 Bun 1.5.0 都验证只导出 `default`。
+- 用 Bun 1.5.0 + 真实配置副本 + 真实插件 options 启动重构后的宿主：`page/data.js`、`page/data-version.js`、`routing.mjs`、`.ir-state.json` 全部生成，41 行 / 50 个模型。
+- 完整回归 147/148，唯一失败仍为 `test-rules.mjs` 的实时额度数据基线偏差（OfficeAce 推算换算率、金额未知行），与本次改动无关。
 
 ## 2026-12-29：意图规则不再挡住压缩路由组（0.22.5）
 

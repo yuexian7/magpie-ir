@@ -52,7 +52,7 @@ assert.deepEqual(plain(dataCtx.sources),{'group/ir-one':'visual','group/ir-two':
 assert.equal(dataCtx.publicGroups.find(g=>g.id==='foreign').abilitySource,'abilityIndex','foreign state source never leaks');assert.equal(dataCtx.publicGroups.find(g=>g.id==='ir-one').abilitySource,'visual');
 const schemaLine=host.slice(host.indexOf('    groupSettingsSchema:'),host.indexOf('    // 压缩模型是',host.indexOf('    groupSettingsSchema:')));
 const schema=vm.runInNewContext('({'+schemaLine+'}).groupSettingsSchema',{GROUP_SETTINGS,GROUP_MEMBER_FIELDS,ABILITY_SOURCES});const virtual=schema.find(spec=>spec.key==='abilitySource');assert.equal(virtual.type,'segments');assert.deepEqual(plain(virtual.choices),Object.entries(ABILITY_SOURCES).map(([value,source])=>({value,label:source.name})));
-const builder={VERSION:'test'};vm.runInNewContext(host.slice(host.indexOf('function buildRoutingData('),host.indexOf('// Pure emitter:'))+';this.build=buildRoutingData',builder);
+const builder={VERSION:'test'};vm.runInNewContext(host.slice(host.indexOf('function buildRoutingData('),host.indexOf('function enrichProviderMetadata('))+';this.build=buildRoutingData',builder);
 const schemes=[{slug:'a',enabled:true,abilitySource:'coding',steps:[]},{slug:'b',enabled:true,abilitySource:'visual',steps:[]}];
 const routing=builder.build(schemes,{},{});assert.deepEqual(plain(routing.groupAbilitySources),{});assert.equal(routing.schemes.some(s=>Object.hasOwn(s,'abilitySource')),false);
 const withMap=builder.build(schemes,{}, {},null,null,null,null,null,null,null,dataCtx.sources);assert.deepEqual(plain(withMap.groupAbilitySources),plain(dataCtx.sources));
