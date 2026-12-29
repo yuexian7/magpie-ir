@@ -62,7 +62,8 @@ export function noteUsage(row) {
   var model = row.served || row.model || "";
   if (st === 0 || st === 408 || st === 429 || st >= 500) return;
   // 400/403/404/422 是上游对这个模型的硬拒绝：出现一次就把它压到队尾 15 分钟，
-  // 下一条请求先去试别的模型；其它错误 5 分钟。
+  // 409（模型繁忙 / 容量不足，如 FreePi 的 model_at_capacity）也一次即生效但只压 5 分钟，
+  // 因为它通常是暂时的；其它错误 5 分钟。
   var hard = st === 400 || st === 403 || st === 404 || st === 422;
   if (failed && model) markModelAvoid(row.provider, model, hard ? 900000 : 300000);
 }

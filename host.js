@@ -54,7 +54,7 @@ import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 import { routingSource } from "./lib/routing-source.mjs";
 import { buildPools } from "./lib/host-pools.mjs";
-import { recentProviderAvoidInfo, recentProviderAvoid } from "./lib/usage-avoid.mjs";
+import { recentProviderAvoidInfo, recentProviderAvoid, latestMessageFailureAt } from "./lib/usage-avoid.mjs";
 import { fingerprintStartupReady } from "./lib/fingerprint-startup.mjs";
 import { hasCompactModelRule } from "./lib/compact-route.mjs";
 
@@ -90,7 +90,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.6";
+const VERSION = "0.22.7";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -3131,6 +3131,35 @@ export default function IntelligentRoutingPlugin(input, options) {
   }, num(opts.quotaPollMs) || QUOTA_POLL_MS);
   if (quotaWatch.unref) quotaWatch.unref();
   timers.push(quotaWatch);
+
+  // 上游 4xx（尤其 409 模型繁忙）会被 magpie 直接交给智能体收场，不自动换候选，
+  // 也不消耗额度，quotas.json 不会因此变化——光靠 quotaWatch 永远等不到刷新，
+  // 刚出错的模型会一直被撞。这里每几秒只 stat 一次 usage.jsonl，发现启动后新增的
+  // message 类错误（400/401/402/403/404/406/409/422）就触发一次刷新，让这个模型
+  // 立刻进入 DATA.avoid 排到队尾；15 秒内最多触发一次，避免刷新风暴。
+  // 429/408/5xx 不在这里处理：magpie 自己会换下一个候选。
+  let usageFailAt = Date.now();
+  let usageMtime = 0;
+  let lastUsageRefreshAt = 0;
+  const usageWatch = setInterval(async () => {
+    if (disposed || busy) return;
+    try {
+      const usagePath = join(cfg, "usage.jsonl");
+      const info = await stat(usagePath);
+      if (!(info.mtimeMs > usageMtime)) return;
+      const at = await latestMessageFailureAt(usagePath, usageFailAt + 1);
+      if (!at || at <= usageFailAt) { usageMtime = info.mtimeMs; return; }
+      // 被限流时先不消费水位，下一拍重试；否则这条失败会被永久跳过。
+      if (Date.now() - lastUsageRefreshAt < 15000) return;
+      lastUsageRefreshAt = Date.now();
+      usageFailAt = at;
+      usageMtime = info.mtimeMs;
+      log.info("usage failure refresh", { at });
+      await run("quota");
+    } catch {}
+  }, num(opts.usagePollMs) || 4000);
+  if (usageWatch.unref) usageWatch.unref();
+  timers.push(usageWatch);
 
   // 不再每 15 分钟无条件重算：页面和数据都只按显式信号更新。
   // 配置变化 / 手动刷新 / quota 文件变化由上面的 watcher 各自触发。

@@ -13,6 +13,32 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-30：409 模型繁忙单次即排队尾（0.22.7）
+
+用户反馈：
+
+> 为什么模型回复了409错误，但是IR路由里还是没把这个模型移到队尾？？？修复好上传GitHub
+
+### 根因
+
+- 真实 usage 行：`{"provider":"freepi","model":"deepseek-v4.1-flash","status":409,"err":"FreePi: This model is busy right now...","err_type":"free_pi_error","upstream_status":409}`。同一模型 25 秒内连续两次 409，说明它根本没被排到队尾。
+- `lib/usage-avoid.mjs` 的 `recentProviderAvoidInfo` 只把 400/403/404/422 当作「单次即避让」，409 属于「累计两次才避让」。因此单次 409 不进 `DATA.avoid`，预览「暂时暂停使用」段也不会显示它；`page/data.js` 与生成的 `routing.mjs` 都读这份避让表。
+- 运行时内存避让 `routing-core.noteUsage` 对 409 本来就是单次 5 分钟，与持久表阈值不一致。且 Magpie 对 4xx（含 409）直接交给智能体收场、不自动换候选、不消耗额度，`quotas.json` 不会因此变化，`quotaWatch` 永远等不到刷新，仅靠持久表也要等下一次无关刷新才生效。
+
+### 改动
+
+- `lib/usage-avoid.mjs`：新增「单次即避让」的 409（模型繁忙，TTL 5 分钟），400/403/404/422 仍是单次 15 分钟；其它错误累计两次。新增 `latestMessageFailureAt` 供宿主监视器使用。
+- `routing-core.mjs`：只更新注释说明 409 单次 5 分钟，判定逻辑不变（原本即单次）。
+- `host.js`：新增 `usageWatch`，每 4 秒 stat 一次 `usage.jsonl`，发现启动后新增的 message 类错误就 `run("quota")` 刷新一次（15 秒节流），让模型尽快进 `DATA.avoid`。
+- `page/app.js`：预览排队尾原因增加 409→「magpie 记录到 409 模型繁忙」；设置页上游错误说明补充 409 单次 5 分钟。
+- `README.md` / `CHANGELOG.md` / `releases/v0.22.7.md` 同步说明。
+- 测试：新增 `test/test-409-busy-avoid.mjs`。
+
+### 验证
+
+- 针对性：`test-409-busy-avoid.mjs`、`test-upstream-skip.mjs`、`test-preview-avoid-recovery.mjs`、`test-refresh.mjs`、`test-v07-features.mjs`、`test-host-module-exports.mjs` 全部通过。
+- 全量 `node test/run.mjs` 结果见本轮结尾。
+
 ## 2026-12-30：修复 Magpie 下 IR 插件加载失败（0.22.6）
 
 用户反馈：
