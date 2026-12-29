@@ -42,14 +42,14 @@ import { orderNativeGroups } from "./lib/group-order.mjs";
 import { enrichGroupFilterRows } from "./lib/group-filter-enrich.mjs";
 import { readNativeModelImages } from "./lib/native-image-catalog.mjs";
 import { emptyQuotaLearning, quotaUsageCounters, recordQuotaSnapshot, learnQuotaIntervals, compactQuotaSnapshots } from "./lib/quota-learning.mjs";
-import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel } from "./lib/group-models.mjs";
+import { addSelectedModels, chatToolGroups, reconcileSelectedModels, advanceProviderSelections, planGroupModelSync, removeExternalGroupModel, pruneChatOnlyMembers, restoreChatOnlyAutoOff } from "./lib/group-models.mjs";
 import { isIRGroupId, GROUP_MEMBER_FIELDS, assertIRGroupIds, assertGroupSettingsPatch, createIRGroup, deleteIRGroups } from "./lib/group-policy.mjs";
 import {renameIRGroup,renameGroupState,migrateLegacyIRGroupIds} from "./lib/group-id.mjs";
 import {backupGroupState} from "./lib/group-state-backup.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoidInfo, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
-import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout } from "./lib/route-preview.mjs";
+import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout, modelCatalog, resolveGroupEntries } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 
@@ -85,7 +85,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.3";
+const VERSION = "0.22.4";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -1403,7 +1403,8 @@ async function refresh(options, reason, readOpts = {}) {
     models: data.rows.reduce((s, r) => s + r.models.length, 0),
     changed: wroteData, hash, ms: Date.now() - t0,
   });
-  // Group model edits are drafts until an explicit save; refresh never writes providers.json.
+  // Group model edits are drafts until an explicit save; call-limit changes
+  // may also trigger the post-refresh IR member prune and write providers.json.
   return payload;
 }
 
@@ -1810,12 +1811,12 @@ const GROUP_STRING_FIELDS = new Set(["listedAs", "speed", "name", "routing", "af
 const GROUP_JSON_FIELDS = new Set(["rules", "weights", "effortMaps"]);
 const GROUP_AFFINITIES = new Set(["", "session", "turn", "off", "strict"]);
 let groupModelsBusy=false;
-async function syncGroupModels(options, run, explicit=false) {
-  if(groupModelsBusy||groupEditBusy||compressBusy)return;
+async function syncGroupModels(options, run, explicit=false, allowGroupEdit=false) {
+  if(groupModelsBusy||(groupEditBusy&&!allowGroupEdit)||compressBusy)return;
   const req=options?.irGroupModels, token=num(req?.token)||0, st=await loadState();
   if(explicit && (!token || token<= (st.lastGroupModels||0)))return;
   const selections=explicit ? req.selections : st.groupModelSelections||{};
-  if(!selections || typeof selections!=="object" || Array.isArray(selections))return;
+  if(!selections || typeof selections!=="object" || Array.isArray(selections)){if(explicit)return;}
   groupModelsBusy=true;
   try {
     if(explicit)assertIRGroupIds(Object.keys(selections));
@@ -1823,12 +1824,22 @@ async function syncGroupModels(options, run, explicit=false) {
     const script=await readFile(DATA_JS,"utf8");
     const data=JSON.parse(script.slice(script.indexOf("=")+1,script.lastIndexOf(";")));
     const library=(await readModelLibrary(MODEL_LIBRARY))?.models||[];
-    if(data.providerSig && data.providerSig!==await providerSigOf(options.configDir))throw new Error("模型目录已变化，请先刷新数据再同步路由组");
+    if(!allowGroupEdit && data.providerSig && data.providerSig!==await providerSigOf(options.configDir))throw new Error("模型目录已变化，请先刷新数据再同步路由组");
     // rows 是成功收集后的有效聊天模型快照；原配置还含决策/非聊天与旧插件模型，
     // 不能要求原配置的每个模型都出现在 rows。providerSig 检查保证快照未跨目录变更。
     // Without a library every selection would be filtered away; wait for it.
-    if(!library.length){if(explicit)await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
-    const result=planGroupModelSync({config:before,selections,providers:st.groupModelProviders||{},rows:data?.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:Array.isArray(data?.rows),selectAll:st.groupModelSelectAll||{},resolvedGroupRefs:Object.fromEntries(previewGroups(before.groups||[],data?.rows||[],{nativeMembers:true}).map(g=>[g.id,(g.models||[]).map(m=>m.placed)]))});
+    if(!library.length && explicit){await updateJob("groupsEdit",{phase:"error",token,error:"模型库尚未就绪，请先更新模型库"});return false;}
+    if(!Array.isArray(data?.rows)||!data.rows.length)return false;
+    const previousAutoOff=st.groupModelChatOff||{};
+    const matchBase=structuredClone(before);
+    for(const g of matchBase.groups||[]){const prior=new Set((previousAutoOff[g.id]||[]).map(ref=>normalizeModelRefs([String(ref)],data.rows)[0]));if(Array.isArray(g.off)&&prior.size)g.off=g.off.filter(ref=>!prior.has(normalizeModelRefs([String(ref)],data.rows)[0]));}
+    const chatCatalog=modelCatalog(data.rows,{strict:true});
+    const matchRefs=Object.fromEntries((matchBase.groups||[]).filter(g=>g&&g.id).map(g=>[g.id,resolveGroupEntries(g,chatCatalog,{strict:true,nativeMembers:true}).entries.filter(e=>!String(e.id).startsWith("group/")&&e.covered===true).map(e=>e.id)]));
+    const restored=restoreChatOnlyAutoOff(before,data.rows,st.groupModelFilters||{},previousAutoOff,matchRefs);
+    const resolvedGroups=previewGroups(restored.config.groups||[],data.rows,{nativeMembers:true});
+    const resolvedGroupRefs=Object.fromEntries(resolvedGroups.map(g=>[g.id,(g.models||[]).map(m=>m.placed)]));
+    const usableSelections=selections&&typeof selections==="object"&&!Array.isArray(selections)?selections:{};
+    const result=library.length ? planGroupModelSync({config:restored.config,selections:usableSelections,providers:st.groupModelProviders||{},rows:data.rows,entries:library,ownership:st.groupModelOwnership||{},filters:st.groupModelFilters||{},excludeIds:st.compressGroup?[st.compressGroup]:[],rowsComplete:true,selectAll:st.groupModelSelectAll||{},resolvedGroupRefs}) : {config:restored.config,selections:usableSelections,providers:st.groupModelProviders||{},ownership:st.groupModelOwnership||{},added:0,removed:0};
     const clean=result.selections,advanced={providers:result.providers};
     let compressId=st.compressGroup,compressModels=st.compressModels;
     const compress=result.config.groups?.find(g=>g.id===st.compressGroup&&g.note===COMPRESS_MARK);
@@ -1838,6 +1849,8 @@ async function syncGroupModels(options, run, explicit=false) {
       compressModels=normalizeCompressRefs(st.compressModels||compress.members,data.rows).filter(ref=>live.has(ref));
       const group=result.config.groups.find(g=>g.id===compressId);group.members=compressModels.slice();group.placed=compressModels.slice();
     }
+    const pruned=pruneChatOnlyMembers(result.config,data.rows,st.groupModelFilters||{},restored.autoOff,matchRefs);
+    result.config=pruned.config;result.autoChatOff=pruned.autoOff;
     const changed=JSON.stringify(result.config)!==JSON.stringify(before);
     if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
@@ -1846,8 +1859,8 @@ async function syncGroupModels(options, run, explicit=false) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
       await writeAtomic(file,JSON.stringify(result.config,null,2)+"\n");clearFileCache();
     }
-    const stateChanged=JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean)||JSON.stringify(st.groupModelProviders||{})!==JSON.stringify(advanced.providers)||JSON.stringify(st.groupModelOwnership||{})!==JSON.stringify(result.ownership)||st.compressGroup!==compressId||JSON.stringify(st.compressModels)!==JSON.stringify(compressModels);
-    if(explicit || stateChanged)await mutateState(s=>{s.groupModelSelections=clean;s.groupModelProviders=advanced.providers;s.groupModelOwnership=result.ownership;s.compressGroup=compressId;s.compressModels=compressModels;if(explicit)s.lastGroupModels=token;});
+    const stateChanged=JSON.stringify(st.groupModelSelections||{})!==JSON.stringify(clean)||JSON.stringify(st.groupModelProviders||{})!==JSON.stringify(advanced.providers)||JSON.stringify(st.groupModelOwnership||{})!==JSON.stringify(result.ownership)||JSON.stringify(st.groupModelChatOff||{})!==JSON.stringify(result.autoChatOff||{})||st.compressGroup!==compressId||JSON.stringify(st.compressModels)!==JSON.stringify(compressModels);
+    if(explicit || stateChanged)await mutateState(s=>{s.groupModelSelections=clean;s.groupModelProviders=advanced.providers;s.groupModelOwnership=result.ownership;s.groupModelChatOff=result.autoChatOff||{};s.compressGroup=compressId;s.compressModels=compressModels;if(explicit)s.lastGroupModels=token;});
     if(explicit){await updateJob("groupsEdit",{phase:"done",token,count:result.added,error:""});await run("manual",{forceSave:true});}
     if(changed)log.op("route-groups.auto-sync",{added:result.added,removed:result.removed});
     return changed||stateChanged;
@@ -1996,6 +2009,17 @@ async function manageGroupEdit(options, run) {
       const result=reconcileSelectedModels(before,savedSelections,data.rows||[],st.groupModelOwnership||{},savedFilters,[...ids],entries,Date.now(),Object.fromEntries((typeof previewGroups==="function"?previewGroups(before.groups||[],data.rows||[],{nativeMembers:true}):[]).map(g=>[g.id,(g.models||[]).map(m=>m.placed)])));
       before.groups=result.config.groups;savedOwnership=result.ownership;
     }
+    // 过滤开关本身也可以单独保存：勾选「禁止添加仅聊天模型」后，下一次刷新
+    // （或本函数尾部的同步）必须能立即裁剪现有成员，不必等用户再点保存。
+    if(req.filters && typeof req.filters==="object" && !Array.isArray(req.filters)){
+      savedFilters={...(savedFilters||st.groupModelFilters||{})};
+      for(const id of ids){
+        const raw=req.filters[id];
+        if(!raw||typeof raw!=="object"||Array.isArray(raw))continue;
+        const months=Number(raw.months);
+        savedFilters[id]={noChat:raw.noChat===true,imageOnly:raw.imageOnly===true,filter:raw.filter===true,...(raw.months!=null&&Number.isFinite(months)&&months>0?{months:Math.min(100,Math.max(1,Math.trunc(months)))}:{})};
+      }
+    }
     // 「全选」标记：这个组要整份模型库。宿主每次刷新都按它算，
     // 模型库新增条目、关掉「过滤 N 个月」都会自动跟上。
     if(req.selectAll&&typeof req.selectAll==="object"&&!Array.isArray(req.selectAll)){
@@ -2039,7 +2063,7 @@ async function manageGroupEdit(options, run) {
         s.groupModelFilters={...(s.groupModelFilters||{}),[id]:{noChat:false,imageOnly:false,filter:true,months:6}};
       }
       if(hasAbilitySource){s.groupAbilitySources={...(s.groupAbilitySources||{})};for(const id of ids)s.groupAbilitySources[id]=abilitySource;}
-      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
+      if(req.delete===true)for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll","groupModelChatOff","groupAbilitySources"])for(const id of ids)if(s[key])delete s[key][id];
       if(renameTo && renameFrom!==renameTo && s.groupAbilitySources && Object.hasOwn(s.groupAbilitySources,renameFrom)){s.groupAbilitySources[renameTo]=s.groupAbilitySources[renameFrom];delete s.groupAbilitySources[renameFrom];}
       if(renameTo)renameGroupState(s,renameFrom,renameTo);
       if(req.create===true || renameTo){
@@ -2056,7 +2080,10 @@ async function manageGroupEdit(options, run) {
     await updateJob("groupsEdit", { phase: "done", token, count: changed, error: "", createdGroup, createdModelFilters:createdGroup?{noChat:false,imageOnly:false,filter:true,months:6}:null, deletedIds: req.delete===true?[...ids]:[], renamedGroup:renameTo?{from:renameFrom,group:publishGroup(renameTo)}:null });
   // 任务状态已经记了 job.groupsEdit；这里补一条明确的操作日志便于回看。ids/token 都在本次提交里。
   // 个别离线测试只注入最小宿主上下文（没有 logger）；补日志失败不能把已完成的编辑翻成 error。
-  try { log.op("route-groups.edit", { token, ids: [...ids], created: req.create === true, deleted: req.delete === true }); } catch {}
+    try { log.op("route-groups.edit", { token, ids: [...ids], created: req.create === true, deleted: req.delete === true }); } catch {}
+    // 组过滤和成员草稿保存后立即复用同一同步路径，让 noChat / imageOnly 等
+    // 影响成员的选择在这次保存中就持久化；失败时由后续配置刷新重试。
+    if(typeof syncGroupModels==="function")await syncGroupModels(options,run,false,true);
     try {await run("manual", { forceSave: true });}
     catch(err){log.warn("group saved but data refresh failed",{msg:err?.message});}
   } catch (err) {

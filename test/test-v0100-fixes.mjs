@@ -27,5 +27,5 @@ state.abilityScores["manual-ability"]={value:88};
 vm.runInNewContext(block("  function applyRealModelFeedback()", "  function chooseRealModel(" )+";applyRealModelFeedback();",{state,realModelKey:()=>"p||original",modelKeyOf:()=>"manual-ability",callLimitKeyOf:()=>"p|original",finite:Number.isFinite});assert.equal(model.intelligence,88);
 assert.ok(app.includes("禁止添加仅聊天模型"));assert.ok(app.includes("仅添加支持图片输入的模型"));
 assert.ok(css.includes(".group-picker-list {overflow:auto"));assert.ok(css.includes(".group-picker-head {display:flex"));
-assert.ok(host.includes("refresh never writes providers.json"));assert.ok(app.includes("setTimeout(pollJobs, 2000)"));
+assert.ok(host.includes("call-limit changes")&&host.includes("IR member prune and write providers.json"));assert.ok(app.includes("setTimeout(pollJobs, 2000)"));
 console.log("0.10.0 immediate model metrics, native settings, selected provenance, reversible filters, explicit save and 2-second polling PASS");

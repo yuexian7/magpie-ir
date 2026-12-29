@@ -22,6 +22,12 @@ assert.equal(stored.groupModelFilters["ir-g"].months,18);assert.equal(stored.gro
 assert.equal(stored.groupModelFilters["ir-other"].months,25,"不影响其它组");
 assert.equal(stored.groupModelProviders["ir-g"].pub.enabled,false);
 assert.deepEqual([...stored.groupModelSelections["ir-g"]],["pub/old","pub/recent"]);
+// 过滤开关单独保存：不重提模型选择也必须立即写入状态，供下次刷新裁剪成员。
+await ctx.manage({configDir:"fixture",irGroupEdit:{token:2,ids:["ir-g"],patch:{},filters:{"ir-g":{filter:true,months:12,noChat:true,imageOnly:false}}}},async()=>{});
+assert.equal(job.phase,"done",job.error);
+assert.equal(stored.groupModelFilters["ir-g"].noChat,true);
+assert.equal(stored.groupModelFilters["ir-g"].months,12);
+assert.deepEqual([...stored.groupModelSelections["ir-g"]],["pub/old","pub/recent"],"过滤开关不覆盖模型选择");
 const reloaded=JSON.parse(JSON.stringify(stored));
 const refresh=planGroupModelSync({config:JSON.parse(text),selections:reloaded.groupModelSelections,providers:reloaded.groupModelProviders,filters:reloaded.groupModelFilters,ownership:reloaded.groupModelOwnership,rows,entries,now,rowsComplete:true});
 assert.deepEqual(refresh.config.groups[0].members,["local/recent"],"刷新按保存月份删除过旧成员，关闭自动添加不添未知模型");

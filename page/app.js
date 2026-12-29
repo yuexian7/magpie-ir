@@ -676,6 +676,7 @@
       // 会把后来新增的方案、默认值或设置覆盖掉。
       const next = optionsSnapshot();
       const revision = state.editRevision;
+      const callLimitSave = state.dirtyKeys.callLimits.size > 0;
       try {
         const got = await window.magpie.options.set(next);
         // 保存返回时如果又有编辑，这份响应已经过期：不能把 state.options
@@ -689,6 +690,14 @@
           state.dirty = true;
         }
         if (label) toast(label + "已保存" + (state.dirty ? "，更新仍在同步" : ""), "good");
+        // callLimits also drive IR group membership. Pull the host's fresh
+        // payload after the options write so the group view reflects the
+        // persisted prune without requiring a manual refresh.
+        if (callLimitSave) void (async () => {
+          await pullData();
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          await pullData();
+        })();
         return true;
       } catch (err) {
         note(err);
@@ -1543,7 +1552,7 @@
       delete map[modelKey]; state.dirtyKeys[mapName].add(modelKey);
     }
     touchConfig(); applyOverridesToRows(); renderEndurance(); renderGroups();
-    toast(value == null ? "该账号已恢复自动默认" : "已统一设置该账号所有模型，未来新增模型也会继承", "good");
+    toast(mapName === "callLimits" ? (value === "chat" ? "账号已设为仅聊天；禁止仅聊天模型的 IR 组将自动移除这些模型" : "账号仅聊天标记已更新") : value == null ? "该账号已恢复自动默认" : "已统一设置该账号所有模型，未来新增模型也会继承", "good");
   }
   function accountOptionMenu(anchor, r, mapName) {
     const summary = accountOptionSummary(r, mapName);
@@ -1756,7 +1765,7 @@
     touchConfig();
     m.callLimit = limit === "chat" ? "chat" : "";
     applyOverridesToRows(); renderEndurance();
-    toast(limit == null ? "调用限制已恢复账号默认 / 自动" : limit === "chat" ? "已设为仅聊天；带工具时置后需配套实验网关" : "已清除仅聊天标记");
+     toast(limit == null ? "调用限制已恢复账号默认 / 自动" : limit === "chat" ? "已设为仅聊天；禁止仅聊天模型的 IR 组将自动移除该模型" : "已清除仅聊天标记");
   }
   function callLimitMenu(anchor, r, m) {
     const chat = m.callLimit === "chat";
@@ -3932,6 +3941,8 @@
   const GROUP_NUMBER_KEYS = new Set(["context","firstToken","patience","compact"]);
   const GROUP_BOOL_KEYS = new Set(["unlists","hidden","sink","noSink","classifyImage","disabled"]);
   const groupFilterDrafts=new Map();
+  // 过滤开关会立即保存；连续点两个开关时合并成一次请求，宿主忙时稍后重试。
+  const groupFilterSaveTimers=new Map();
   const groupMemberRefsDrafts=new Map();
   // 「全选」草稿：勾了面板顶部全选的组，这个标记就是 true。
   // 它和供应商/系列小全选是两回事：小全选只是批量勾选，不会改这个标记。
@@ -4247,7 +4258,25 @@
     const value=k==="id"?"ir-"+ctl.value.trim().toLowerCase():(spec?.type==="number"||k==="context")?(ctl.value===""?0:Number(ctl.value)):ctl.value;groupSettingDrafts.set(id,{...groupSettingDrafts.get(id),[k]:value});updateGroupSave(id);
   });
   $("#groupPlans").addEventListener("change",e=>{
-    const ctl=e.target.closest("[data-group-filter]");if(!ctl)return;const id=ctl.dataset.groupId;groupFilterDrafts.set(id,{...(groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{}),[ctl.dataset.groupFilter]:ctl.checked});renderGroups();
+    const ctl=e.target.closest("[data-group-filter]");if(!ctl)return;const id=ctl.dataset.groupId,g=state.data?.currentGroups?.find(x=>String(x.id)===id);if(!g)return;
+    const filters={...(groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{}),[ctl.dataset.groupFilter]:ctl.checked};
+    groupFilterDrafts.set(id,filters);renderGroups();
+    // 只提交已保存的模型选择/供应商快照，不把其它尚未保存的草稿一起提交。
+    const prior=groupFilterSaveTimers.get(id);if(prior)clearTimeout(prior);
+    let attempt=0;
+    const queue=()=>{
+      const tryNo=attempt++;
+      const timer=setTimeout(async()=>{
+        groupFilterSaveTimers.delete(id);
+        const group=state.data?.currentGroups?.find(x=>String(x.id)===id);if(!group)return;
+        if(pendingJobs.has("groupsEdit")){if(tryNo<5)queue();return;}
+        const current=groupFilterDrafts.get(id)||state.data?.groupModelFilters?.[id]||{};
+        const ok=await saveGroupPatch(id,{}, {[id]:groupBaseSelection(group)}, {[id]:current}, {[id]:state.data?.groupModelProviders?.[id]||{}});
+        if(!ok&&tryNo<5)queue();
+      },tryNo?700:350);
+      groupFilterSaveTimers.set(id,timer);
+    };
+    queue();
   });
   $("#groupPlans").addEventListener("click",async e=>{
     const external=e.target.closest("[data-group-external-remove]"),clearModels=e.target.closest("[data-group-clear-models]");if(external||clearModels){const id=external?.dataset.groupId||clearModels.dataset.groupClearModels,g=state.data?.currentGroups?.find(g=>String(g.id)===id);if(!g||pendingJobs.has("groupsEdit"))return;const refs=groupDraftView(g).refs;groupMemberRefsDrafts.set(id,clearModels?[]:refs.filter(ref=>ref!==external.dataset.groupExternalRemove));if(clearModels){groupModelDrafts.set(id,[]);const subs=groupProviderDrafts.get(id)||state.data?.groupModelProviders?.[id]||{};groupProviderDrafts.set(id,Object.fromEntries(Object.entries(subs).map(([key,value])=>[key,{...value,enabled:false}])));}renderGroups();return;}

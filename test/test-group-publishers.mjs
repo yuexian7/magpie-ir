@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
 import {normalizeModelRefs} from "../lib/model-refs.mjs";
-import {previewGroups} from "../lib/route-preview.mjs";
-import {advanceProviderSelections,reconcileSelectedModels,planGroupModelSync} from "../lib/group-models.mjs";
+import {previewGroups,modelCatalog,resolveGroupEntries} from "../lib/route-preview.mjs";
+import {advanceProviderSelections,reconcileSelectedModels,planGroupModelSync,pruneChatOnlyMembers,restoreChatOnlyAutoOff} from "../lib/group-models.mjs";
 // 专项回归：路由组「添加模型」按发布供应商分组勾选、供应商全选/取消、
 // 「自动添加新发布模型」开关跨刷新快照，以及现有过滤规则不被破坏。
 const provider=(id,name)=>({providerId:id,providerName:name});
@@ -201,7 +201,7 @@ let stored={groupModelSelections:{"ir-g":["pub-a/old"]},groupModelProviders:{"ir
 let configText=JSON.stringify({providers:[{id:"local",models:["old","new","chat","decision-only"]},{id:"qoder-old",models:["retired-model"]}],groups:[{id:"ir-g",members:["native/keep"],placed:["native/keep"]}]});
 let configWrites=0;
 const hostRows={rows:[{providerId:"local",models:[{id:"old",realModel:{id:"pub-a/old"}},{id:"new",realModel:{id:"pub-a/new"}},{id:"chat",callLimit:"chat",realModel:{id:"pub-a/chat"}}]}]};
-const sandbox={previewGroups,groupEditBusy:false,compressBusy:false,isIRGroupId:id=>id.startsWith("ir-"),advanceProviderSelections,reconcileSelectedModels,planGroupModelSync,normalizeModelRefs,JSON,Date,num:x=>Number(x)||0,loadState:async()=>stored,mutateState:async fn=>fn(stored),join:(...parts)=>parts.join("/"),DIR:"plugin",DATA_JS:"page/data.js",MODEL_LIBRARY:"library",readFile:async path=>path==="page/data.js"?"window.__IR_DATA__ = "+JSON.stringify(hostRows)+";":configText,readModelLibrary:async()=>({models:entriesLater}),mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(path,text)=>{configText=text;configWrites++;},clearFileCache:()=>{},updateJob:async()=>{},log:{warn:()=>{},op:()=>{}}};
+const sandbox={previewGroups,modelCatalog,resolveGroupEntries,groupEditBusy:false,compressBusy:false,isIRGroupId:id=>id.startsWith("ir-"),advanceProviderSelections,reconcileSelectedModels,planGroupModelSync,pruneChatOnlyMembers,restoreChatOnlyAutoOff,normalizeModelRefs,JSON,Date,structuredClone,num:x=>Number(x)||0,loadState:async()=>stored,mutateState:async fn=>fn(stored),join:(...parts)=>parts.join("/"),DIR:"plugin",DATA_JS:"page/data.js",MODEL_LIBRARY:"library",readFile:async path=>path==="page/data.js"?"window.__IR_DATA__ = "+JSON.stringify(hostRows)+";":configText,readModelLibrary:async()=>({models:entriesLater}),mkdir:async()=>{},writeFile:async()=>{},writeAtomic:async(path,text)=>{configText=text;configWrites++;},clearFileCache:()=>{},updateJob:async()=>{},log:{warn:()=>{},op:()=>{}}};
 const syncStart=hostText.indexOf("let groupModelsBusy=false;");
 vm.runInNewContext(hostText.slice(syncStart,hostText.indexOf("async function manageGroupEdit(",syncStart))+";this.sync=syncGroupModels;",sandbox);
 assert.equal(await sandbox.sync({configDir:"cfg"},async()=>{}),true,"刷新同步写入新模型");
