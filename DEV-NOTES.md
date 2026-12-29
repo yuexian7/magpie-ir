@@ -12,6 +12,31 @@
 - 插件页面不能直接联网或读文件；页面数据、任务状态都由短命宿主写入静态文件。
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 
+## 2026-12-29：意图规则不再挡住压缩路由组（0.22.5）
+
+用户要求：
+
+> 上下文压缩路由组 在这种有添加意图模型来判断路由的情况下，不起作用。明确一下，如果路由组内没有设置压缩上下文时优先哪个模型的规则，那么其它任何意图规则命中都依然改用IR的压缩上下文路由组。
+
+### 根因
+
+- Magpie 源码：意图规则带 `intent` 条件，只在普通轮次由组分类器判定；压缩请求的 `q.Intent` 为空，分类器不参与，`compactFit` 只按规则条件匹配压缩请求。
+- 实测本机 `general` 组有 8 条意图规则和最后一条 `{use:"group/ir-easy", compact:true}`。这条规则没有直接指定具体模型，却让 IR 原先把整个组判成「有组级压缩规则」并让出；压缩请求被 magpie 送到 `group/ir-easy`，不再经过 IR 的压缩组。
+- 原判断只看 `rules.some(r => r.compact === true)`，也会把暂停规则、带意图条件而压缩时不可能命中的规则、以及仅指向另一个路由组的规则当成模型级优先规则。
+
+### 修复
+
+- `lib/compact-route.mjs` 新增 `hasCompactModelRule(group)`：只有规则 `compact:true`、非暂停/非延迟、无 `intent` 条件，且 `use`/`more` 至少有一个非 `group/` 的具体模型目标时才返回真。
+- `host.js` 的 `compactGroupRules` 改用该判断；意图规则和只指向路由组的压缩规则不再进入让出名单，压缩请求仍由 `routing.mjs` 接管到 `ir-compress`。
+- 真正为压缩指定具体模型的规则（例如 `{use:"p/m", compact:true}`）继续优先，保持 0.7.6 的既有契约；不修改用户的 `providers.json`。
+- 页面和 README 的压缩优先级说明同步为「为压缩指定的具体模型规则优先」。
+
+### 验证
+
+- 扩展现有 `test-v076-compact.mjs`：覆盖纯意图规则、指向路由组的压缩规则、具体模型压缩规则、带意图条件、暂停和含 `more` 的组合；宿主fixture 增加带分类器、意图规则和 `group/ir-easy` 压缩规则的组，生成的中间件改到 `group/ir-compress`。
+- `test-chat-limit-hook.mjs`、`test-scheme-keys.mjs`、`test-v073-provider-host.mjs` 等压缩/路由回归通过。
+- 完整回归 146/147，唯一失败仍为 `test-rules.mjs` 的实时额度数据基线偏差（OfficeAce 推算换算率、金额未知行），与本次改动无关。
+
 ## 2026-12-29：仅聊天实时移出 IR 路由组（0.22.4）
 
 用户要求：

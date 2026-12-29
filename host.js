@@ -52,6 +52,7 @@ import { auditTree } from "./lib/middleware-audit.mjs";
 import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout, modelCatalog, resolveGroupEntries } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
+import { hasCompactModelRule } from "./lib/compact-route.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
 import { normalizeExpiryOverrides } from "./lib/expiry-overrides.mjs";
@@ -85,7 +86,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.4";
+const VERSION = "0.22.5";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -300,7 +301,7 @@ function buildRoutingData(schemes, pools, providers, guard, avoid, modelInfo, al
     // 这些旧键指回同名策略，等用户在页面里重新保存才会换掉。
     aliases: aliases || [],
     schemes: schemes.filter((s) => s.enabled).map((s) => ({ slug: s.slug, name: s.name, enabled: true, steps: s.steps })),
-    // 压缩接管：目标路由组、原路由组的 compact 规则（这些组优先），
+    // 压缩接管：目标路由组、原路由组「压缩时优先具体模型」的规则，
     // 以及 id/名字到组 id 的映射（中间件拿到的是 agent 问的 model 原文）。
     compact: compact || { enabled: false, group: "", groupRules: [], groups: {} },
     retry: retry || { enabled: false, windowMs: 300000 },
@@ -1212,7 +1213,7 @@ async function refresh(options, reason, readOpts = {}) {
     }
     const compactGroupId = String(st.compressGroup || "ir-compress");
     const compactGroup = visibleGroups.find((g) => g && g.id === compactGroupId && Array.isArray(g.members) && g.members.length > 0);
-    const compactGroupRules = visibleGroups.filter((g) => g && g.id !== compactGroupId && Array.isArray(g.rules) && g.rules.some((r) => r && r.compact === true)).map((g) => g.id);
+    const compactGroupRules = visibleGroups.filter((g) => g && g.id !== compactGroupId && hasCompactModelRule(g)).map((g) => g.id);
     const compactGroups = {};
     const compactNames = {};
     for (const g of visibleGroups) if (g && g.name) compactNames[g.name] = (compactNames[g.name] || 0) + 1;
@@ -2962,8 +2963,8 @@ async function manageFpBank(options, run) {
 // ---------------------------------------------------------------- 上下文压缩
 // 插件不再往每个路由组写 compact 规则。压缩模型保存在插件自己的状态里，
 // 保存时只维护一个专用路由组 ir-compress：成员就是勾选的模型，routing 指向
-// 内置的 ircompact（按续航排序）。中间件只在「原请求没有可用的组级压缩规则」
-// 时把压缩请求改到该组；组级 compact 规则仍由 magpie 自己优先处理。
+// 内置的 ircompact（按续航排序）。中间件只在「原请求没有为压缩指定具体模型
+// 的组级规则」时把压缩请求改到该组；这种模型级 compact 规则仍由 magpie 自己优先处理。
 let compressBusy = false;
 const COMPRESS_MARK = "IR 插件：上下文压缩模型（自动维护）";
 // 使用 magpie 原生组级 effort，而不是只保存一个页面展示用的档位。

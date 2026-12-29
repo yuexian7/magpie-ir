@@ -5634,7 +5634,7 @@
       '<p class="setting-note"><b>能力评分</b>：可用量页可以手工填 0–100。没有模型库成绩的模型，保存时会挑一个库成绩最接近的模型当参照；之后每次刷新模型库，按 新参照分 ÷ 旧参照分 × 原值（四舍五入、夹在 0–100）同步，并重新挑参照。例：A=60，参照 B=59；B 降到 57 后 A=round(57/59×60)=58。</p></div></section>'+
       '<section class="set-group bridge-group"><div class="set-group-head"><h2>IR连接（DIC）</h2></div><div class="set-group-body" id="bridgeStatus">'+bridgeStatusMarkup()+'</div></section>'+
 '<section class="set-group"><div class="set-group-head"><h2>上下文压缩模型设置</h2><button class="switch'+(compressOn?" on":"")+'" type="button" role="switch" aria-checked="'+(compressOn?"true":"false")+'" data-set="compressOn" aria-label="上下文压缩模型设置"></button></div>'+
-      '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己设了压缩规则 → 用组里的；否则用下面勾选的模型，按可用量从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
+      '<div class="set-group-body'+(compressOn?"":" is-off")+'"><p class="setting-note">magpie 判断为「压缩上下文」的请求（<code>/compact</code>、自动压缩）按这个顺序选模型：路由组自己为压缩直接指定了具体模型 → 用组里的；只命中意图规则、或压缩规则只指向另一个路由组 → 仍用下面勾选的模型，按可用量从多到少依次尝试；都没设置 → 保持 magpie 原本的模型。勾选优先于其它路由规则，但不会改动别的路由组。</p>'+
       '<div class="compress-list">'+(compressRows||'<span class="setting-note">还没有可选的模型。</span>')+'</div>'+compressNote+
       '<div class="set-row"><div class="lbl"><b>思考档位</b><span>压缩模型的推理强度，默认 low；点击保存生效</span></div><select data-compress-effort aria-label="上下文压缩模型思考档位">'+REASONING_LEVELS.map(level=>'<option value="'+level+'"'+(normalizeCompressEffort(state.compressEffort)===level?" selected":"")+'>'+level+'</option>').join("")+'</select></div>'+
       '<div class="set-actions"><span class="dim" id="compressSummary">'+esc(compressSummaryText())+'</span><button class="btn" type="button" data-compress-apply'+(compressBusy?" disabled":"")+(compressDirtyNow||compressBusy?"":" hidden")+'>'+(compressBusy?"保存中…":"保存")+'</button></div>'+
@@ -5760,7 +5760,7 @@
       const ok = await confirmAction({
         title: on ? "保存压缩模型" : "关闭压缩模型",
         body: on
-          ? "保存后，压缩请求会按可用量从多到少依次尝试这 " + models.length + " 个模型；路由组自己的压缩规则仍然优先。只会更新插件创建的压缩模型组，不会改动其它路由组。"
+          ? "保存后，压缩请求会按可用量从多到少依次尝试这 " + models.length + " 个模型；路由组自己为压缩指定的具体模型规则仍然优先。只会更新插件创建的压缩模型组，不会改动其它路由组。"
           : "关闭后不再接管压缩请求；已勾选的模型会保留，下次打开可以直接再启用。",
         confirmLabel: "保存",
         focus: "cancel",

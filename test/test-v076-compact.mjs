@@ -1,6 +1,6 @@
 // 0.7.6 压缩模型接管回归（全部离线）：
 //   * 识别真正的压缩请求（系统提示词 / 最后用户消息 / Codex trigger / 路径）；
-//   * 原路由组有 compact 规则时不接管，没有时才改到插件压缩组；
+//   * 原路由组为压缩指定具体模型时不接管；只有意图规则或只指向路由组的规则时改到插件压缩组；
 //   * ircompact 按续航排序，免费/不限量优先；旧键 IRCompact 只作非枚举别名；
 //   * 保存只维护插件自己的压缩组，撤掉 0.7.5 写过的旧规则，不碰用户规则。
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync
 import { join, dirname, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isCompaction, compactTarget, restoreAskedModel } from "../lib/compact-route.mjs";
+import { isCompaction, compactTarget, hasCompactModelRule, restoreAskedModel } from "../lib/compact-route.mjs";
 import { make } from "../routing-core.mjs";
 
 const SRC = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -27,6 +27,13 @@ assert.equal(isCompaction({ model: "p/m", messages: [{ role: "user", content: [{
 assert.equal(isCompaction({ model: "p/m", messages: [{ role: "user", content: [{ type: "tool_result", content: SYS }] }] }, {}), false, "工具结果里的提示词不算");
 
 // ---------- 2. 接管优先级 ----------
+const intentOnly = { classifier: "x/decision", rules: [{ use: "group/ir-code", intent: "编程" }, { use: "group/ir-easy", intent: "问答" }] };
+assert.equal(hasCompactModelRule(intentOnly), false, "意图规则不阻止压缩组接管");
+assert.equal(hasCompactModelRule({ rules: [{ use: "group/ir-easy", compact: true }] }), false, "只指向路由组的压缩规则不算优先具体模型");
+assert.equal(hasCompactModelRule({ rules: [{ use: "p/m", compact: true }] }), true, "优先具体模型的压缩规则保留");
+assert.equal(hasCompactModelRule({ rules: [{ use: "p/m", compact: true, intent: "编程" }] }), false, "带意图条件的规则压缩时不会命中");
+assert.equal(hasCompactModelRule({ rules: [{ use: "p/m", compact: true, pause: true }] }), false, "暂停规则不会命中");
+assert.equal(hasCompactModelRule({ rules: [{ use: "group/ir-easy", more: ["p/m"], compact: true }] }), true, "规则还列出具体模型时保留");
 const cfg = { enabled: true, group: "ir-compress", groupRules: ["g-user"], groups: { "g-user": "g-user", "用户组": "g-user" } };
 const body = { model: "group/g-user", system: SYS, messages: [{ role: "user", content: "x" }] };
 assert.equal(compactTarget(body, {}, cfg), "", "组级规则优先");
@@ -77,9 +84,14 @@ write("providers.json", {
   providers: [{ id: "p" }],
   groups: [
     { id: "g-user", name: "用户组", routing: "order", placed: ["p/m"], members: ["p/m"], rules: [{ compact: true, use: "p/m", more: ["p/m2"] }] },
+    { id: "g-intent", name: "意图组", routing: "order", placed: ["p/m"], members: ["p/m"], classifier: "x/decision", rules: [
+      { intent: "编程", use: "group/ir-code" },
+      { intent: "问答", use: "group/ir-easy" },
+      { compact: true, use: "group/ir-easy" },
+    ] },
     { id: "g-old", name: "旧插件组", routing: "order", placed: ["p/m"], members: ["p/m"], rules: [{ compact: true, use: "p/m", more: ["p/m2"] }] },
   ],
-  groupOrder: ["g-user", "g-old"],
+  groupOrder: ["g-user", "g-intent", "g-old"],
 });
 write("plugin-providers.json", [{ id: "p", name: "Provider", accounts: [{ accountId: "a" }], models: [
   { id: "m", name: "M", rate: 1 }, { id: "m2", name: "M2", rate: 2 },
@@ -148,5 +160,8 @@ assert.equal(userGroup.model, "group/g-user", "组级规则优先");
 const oldGroup = { model: "group/g-old", system: SYS };
 generated.onRequest(oldGroup, { state: {} });
 assert.equal(oldGroup.model, "group/ir-compress", "旧规则撤掉后由插件接管");
+const intentGroup = { model: "group/g-intent", system: SYS };
+generated.onRequest(intentGroup, { state: {} });
+assert.equal(intentGroup.model, "group/ir-compress", "意图规则与指向路由组的压缩规则都不阻止接管");
 
 console.log("v0.7.6 compact regressions ok");
