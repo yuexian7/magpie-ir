@@ -61,7 +61,9 @@ try {
  };
  const original=await send(issued.headers);assert.equal(original.status,502);assert.equal(original.text.includes('__irBridgeReceipt'),false);
  const env=await client.receipt(issued.requestId);assert.equal(validateReceipt(env,{requestId:issued.requestId,sessionId:'s-1'},Date.now()).ok,true);
- await failTurn(h,{a});await Promise.allSettled([...h.engine.pending]);assert.equal(h.sent.length,1,h.engine.sessions.get('s-1').state.lastDecision.code);
+  await h.engine.connect();
+  assert.equal(h.engine.actualModel('s-1')?.provider,'p');assert.equal(h.engine.actualModel('s-1')?.model,'bad','must show real leaf, not requested group/g');
+  await failTurn(h,{a});await Promise.allSettled([...h.engine.pending]);assert.equal(h.sent.length,1,h.engine.sessions.get('s-1').state.lastDecision.code);
  assert.equal(h.sent[0].message.content[0].text,'继续');assert.equal(await readFile(join(cfg,'providers.json'),'utf8'),before);
  const ack=(await client.receipt(issued.requestId)).deferred;assert.equal(validateAck({ok:true,...ack},env.receipt,Date.now()).ok,true);assert.deepEqual(ack.ordered,['p/good','p/bad']);
  const message=h.sent[0].message;
@@ -69,6 +71,7 @@ try {
  h.emit('agent/inbox/claimed',{agent:a,message,turn:2});h.emit('agent/assistant-stream',{agent:a,frame:{type:'start',attemptId:'a2',turn:2,step:1,revision:2}});
  const retry=await dispatch(h,{model:'group/g',baseURL:conn.providerBaseURL});assert.equal(retry.headers.get('x-ir-bridge-resume-id'),issued.requestId);
  const recovered=await send(retry.headers);assert.equal(recovered.status,200,recovered.text);assert.equal(seen.at(-1).model,'p/good');assert.equal(seen.at(-1).privateHeader,undefined);assert.equal(seen.at(-1).auth,'Bearer fixture-magpie');
+  await h.engine.connect();assert.equal(h.engine.actualModel('s-1')?.model,'good','actual model follows the latest real attempt');
  const duplicate=new Headers(retry.headers);duplicate.set('x-ir-bridge-request-id','b'.repeat(32));assert.equal((await send(duplicate)).status,409);
  await h.engine.dispose();
  // A changed provider snapshot makes a previously acknowledged sequence unusable.

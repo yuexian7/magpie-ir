@@ -31,7 +31,8 @@ const upstream = createServer(async (req, res) => {
   if (req.url.includes("plain")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] })); return; }
   const reply = { choices: [{ message: { content: "partial" }, finish_reason: "stop" }] };
   if (marker) reply.__irBridgeReceipt = encode({ requestId: marker.requestId, sessionId: marker.sessionId, terminal: true,
-    provider: "prov", model: "bad-model", source: "message", reason: "status:502", status: 502, eligible: true });
+    provider: "prov", providerName: "Prov Display", model: body?.model === "group/ir-smart" ? "ir-smart" : "bad-model",
+    source: "message", reason: "status:502", status: 502, eligible: true });
   res.writeHead(marker ? 502 : 200, { "content-type": "application/json" });
   res.end(JSON.stringify(reply));
 });
@@ -80,6 +81,9 @@ ok("reply still valid JSON", (() => { try { return JSON.parse(text).choices.leng
 const rec = await get("/v1/receipt?requestId=" + id, auth);
 ok("receipt captured with real target", rec.body?.receipt?.provider === "prov" && rec.body?.receipt?.model === "bad-model");
 ok("receipt keeps source", rec.body?.receipt?.source === "message" && rec.body?.receipt?.eligible === true);
+const healthAfterReceipt = (await get("/v1/health", auth)).body;
+const actualSid = healthAfterReceipt?.actualModels?.find((x) => x.sessionId === sid);
+ok("health exposes actual model per session", actualSid && actualSid.provider === "prov" && actualSid.providerName === "Prov Display" && actualSid.model === "bad-model" && actualSid.requestId === id);
 await new Promise((r) => setTimeout(r, 30));
 const liveFile = readFileSync(join(dir, "page", "live-observations.js"), "utf8");
 ok("upstream error appears in live observations before host refresh", liveFile.includes("bad-model") && liveFile.includes('"kind":"message"'));
@@ -123,6 +127,15 @@ const sse = await streamed.text();
 ok("sse receipt stripped", !sse.includes("__irBridgeReceipt"), sse);
 ok("sse keeps events", sse.includes("data: [DONE]") && sse.includes('"hi"'));
 ok("sse receipt captured", (await get("/v1/receipt?requestId=" + id2, auth)).body?.receipt?.source === "content");
+const actualAll = (await get("/v1/health", auth)).body?.actualModels || [];
+ok("health exposes sse session actual model separately", actualAll.some((x) => x.sessionId === sid && x.model === "bad-model") && actualAll.some((x) => x.sessionId === sid2 && x.model === "bad-model"));
+// 子路由组名/请求组别名绝不能冒充实际模型。
+const groupId = nonce(), groupSid = "session-3";
+const groupReply = await fetch(base + "/magpie/v1/chat/completions", { method: "POST",
+  headers: { "content-type": "application/json", "x-ir-bridge-token": token, "x-ir-bridge-request-id": groupId, "x-ir-bridge-session-id": groupSid },
+  body: JSON.stringify({ model: "group/ir-smart", messages: [] }) });
+await groupReply.text();
+ok("group alias is not recorded as actual model", !((await get("/v1/health", auth)).body?.actualModels || []).some((x) => x.sessionId === groupSid));
 
 ok("path traversal blocked", (await fetch(base + "/magpie//evil.example/v1/chat/completions", { headers: { "x-ir-bridge-token": token } })).status === 404);
 ok("foreign origin denied", (await get("/v1/health", { origin: "https://evil.example" })).status === 403);

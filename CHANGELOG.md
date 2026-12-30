@@ -1,6 +1,14 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.11：桥接按会话提供实际回复模型
+
+ Magpie 的中间件 `onProvider` 在每次真实尝试某个供应商前给出 `id`、`name` 与该供应商下的实际叶模型；IR 原回执已经携带这些信息，但桥接服务没有按会话保存。
+
+ - **回执补供应商显示名**：`__irBridgeReceipt` 增加 `providerName`（来自 `ctx.provider.name`），协议仍为 1，旧 DIC 不受影响。
+ - **按会话记录实际模型**：`acceptReceipt` 只取真实回执里的 `provider` / `model`，排除请求里的 `group/` 别名，避免把路由组名（含子路由组）当成实际模型；供应商显示名优先用回执的 `providerName`，否则从 Magpie 自己的 `plugin-providers.json` / `providers.json` 推导，不写死 ID 映射。
+ - **桥接健康状态暴露**：`/v1/health` 增加 `actualModels`（按时间倒序、有上限），供 DIC 读取并显示在会话底部。
+ - **验证**：新增 `test-provider-names`，扩充 `test-bridge-service` 与跨插件 `test-bridge-cross` 断言（实际叶模型随每次真实尝试更新，请求组别名不进记录）；全量 152/153，唯一未通过的 `test-rules` 仍是本机实时额度样本基线偏差。
 ## 0.22.10：插件更新不再重置路由组配置
 
 - **根因**：Magpie 更新 npm/git 插件时会替换整个 `plugins/node_modules/magpie-intelligent-routing` 目录，而 0.22.9 及以前把 `.ir-state.json`、`backups/` 和模型库等运行数据放在包目录里。更新后状态文件被重建，路由组选择、过滤、能力来源和备份一起丢失；`providers.json` 里的组本身没有丢。
