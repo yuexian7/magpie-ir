@@ -98,6 +98,24 @@ export function make(DATA) {
   // 每个路由组的直接成员布局：模型或子路由组。子路由组只有一个
   // 供应商级座位（Magpie 用它的第一个候选当代表），IR 必须把它排到队尾。
   var groupLayout = (DATA && DATA.groupLayout) || {};
+  // 逐模型信息：宿主按 Magpie 的额度行写出，键为 "provider|model"。运行时
+  // Magpie 给策略的 seat 只有供应商/账号 rest key；组池又是供应商级，同一
+  // 供应商的多个模型会拿到同一份代表信息。这里按组布局把 seat 还原回成员
+  // 模型，再用逐模型信息排序，避让也能按真实模型名匹配。
+  var modelInfoTable = (DATA && DATA.modelInfo) || {};
+  var modelInfoIndex = {};
+  var modelInfoProviders = {};
+  for (var miKey in modelInfoTable) {
+    if (!Object.prototype.hasOwnProperty.call(modelInfoTable, miKey)) continue;
+    var miVal = modelInfoTable[miKey], miSep = miKey.indexOf("|");
+    if (miSep < 0) continue;
+    var miPid = miKey.slice(0, miSep), miMid = miKey.slice(miSep + 1);
+    modelInfoProviders[miPid] = true;
+    modelInfoIndex[miPid + "|" + miMid] = miVal;
+    if (miVal && miVal.model) modelInfoIndex[miPid + "|" + miVal.model] = miVal;
+    if (miVal && miVal.apiId) modelInfoIndex[miPid + "|" + miVal.apiId] = miVal;
+    if (miVal && miVal.id) modelInfoIndex[miPid + "|" + miVal.id] = miVal;
+  }
   // 宿主算出的「最近一直在报错的供应商」：一段时间内排到最后。
   var avoidTable = (DATA && DATA.avoid) || {};
 
@@ -109,18 +127,59 @@ export function make(DATA) {
     return groupLayout != null && Object.prototype.hasOwnProperty.call(groupLayout, p);
   }
 
-  function infoOf(pool, seat) {
+  function infoOf(pool, seat, model) {
     // magpie 的组预览用 "\x00peek\x00" + 池名干跑策略（internal/routes/peek.go）。
     // 页面预览自己建池，不会带这个前缀；但兼容它，策略即使被干跑也按同一份池算。
     pool = poolName(pool);
     var raw = seat && seat.key;
     var key = stripKey(raw);
+    // 已还原出成员模型时优先用逐模型信息。宿主有该供应商的逐模型数据但
+    // 没有这个模型的数据时，按「未知」处理，不能借供应商代表模型的指标。
+    if (model) {
+      var mpid = providerOf(seat);
+      if (has(modelInfoIndex, mpid + "|" + model)) return modelInfoIndex[mpid + "|" + model];
+      if (modelInfoProviders[mpid]) return null;
+    }
     var bag = has(pools, pool) ? pools[pool] : null;
     if (bag && has(bag, raw)) return bag[raw];
     if (bag && has(bag, key)) return bag[key];
     if (has(provs, raw)) return provs[raw];
     if (has(provs, key)) return provs[key];
     return null;
+  }
+  // 组池 seat → 成员模型。Magpie 的组策略按成员表顺序（带 match 的组是
+  // placedIn(members + matched, placed) 之后）逐个成员、再逐个别名/账号展开；
+  // groupLayout 与它同序，直接模型条目里的 n 就是这个成员会占的 seat 数。
+  // 只在没有子路由组、且同一供应商的 seat 数与预期席位总数一致时还原；
+  // 不一致（有成员不可用/被停用）就整供应商退回旧逻辑，宁可不排也不能把
+  // 指标安到另一个模型头上。
+  function groupSeatModels(pool, seats) {
+    var p = poolName(pool), n = seats.length, i;
+    if (!hasLayout(p) || !n) return null;
+    var layout = groupLayout[p] || [];
+    if (!layout.length) return null;
+    var expectedBy = {}, actualBy = {};
+    for (i = 0; i < layout.length; i++) {
+      var entry = layout[i] || {};
+      if (entry.t !== "m" || !entry.m) return null;
+      var expected = entry.n > 0 ? entry.n : 1;
+      expectedBy[entry.p] = (expectedBy[entry.p] || 0) + expected;
+    }
+    for (i = 0; i < n; i++) {
+      var k = stripKey(seats[i] && seats[i].key);
+      actualBy[k] = (actualBy[k] || 0) + 1;
+    }
+    var pos = 0, models = [];
+    for (i = 0; i < layout.length && pos < n; i++) {
+      var en = layout[i] || {}, exp = en.n > 0 ? en.n : 1, got = 0;
+      var safe = expectedBy[en.p] === actualBy[en.p];
+      while (got < exp && pos < n && stripKey(seats[pos] && seats[pos].key) === en.p) {
+        if (safe) models[pos] = en.m;
+        pos++;
+        got++;
+      }
+    }
+    return pos === n ? models : null;
   }
   function hasExpiry(x) {
     // 免费模型没有套餐额度，即使上游给了 expireAt 也不参与“最快过期”；
@@ -419,7 +478,8 @@ export function make(DATA) {
     var p = String(pool || "").replace(/^\x00peek\x00/, "").replace(/^\/+/, "");
     var abilitySource = normalizeAbilitySource(DATA && DATA.groupAbilitySources && DATA.groupAbilitySources[p]);
     var n = seats.length, all = [], infos = [], used = [], unknown = [], out = [], i, j;
-    for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i])); used.push(false); }
+    var seatModels = groupSeatModels(pool, seats);
+    for (i = 0; i < n; i++) { all.push(i); infos.push(infoOf(pool, seats[i], seatModels ? seatModels[i] : "")); used.push(false); }
     if (!n) return [];
     var steps = scheme && scheme.steps && scheme.steps.length ? scheme.steps : [{ billing: "any", account: "any", filter: "any", sort: "order" }];
     for (j = 0; j < steps.length; j++) {
@@ -464,9 +524,9 @@ export function make(DATA) {
     for (i = 0; i < out.length; i++) {
       var seat = seats[out[i]];
       var pid = providerOf(seat);
-      // magpie 传给策略的是供应商级 seat，seat 本身常常没有模型名；
-      // 池子里带了模型信息，回退用它，模型级避让才不会失效。
-      var seatModel = String((seat && seat.model) || (infos[out[i]] && infos[out[i]].model) || "");
+      // magpie 传给策略的 seat 只有 rest key，没有模型名；优先用按组布局
+      // 还原出的成员模型，回退到池子里的代表模型，模型级避让才不会失效。
+      var seatModel = String((seat && seat.model) || (seatModels && seatModels[out[i]]) || (infos[out[i]] && infos[out[i]].model) || "");
       var skip = !!(seat && seat.resting) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
         !!(seatModel && avoidTable[pid + "|" + seatModel] > now) ||
         !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);

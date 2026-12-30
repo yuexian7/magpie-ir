@@ -1,6 +1,14 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.12：smart 按成员模型排序，修复 hy4.1-flash 抢跑
+
+- **问题**：意图规则选中 `group/ir-all`（smart）后，实际派发到 `workbuddy-ai/hy4.1-flash`，而 IR 页面预览里它排在末尾附近、前面还有多个可用模型。
+- **根因**：Magpie 的组策略按「成员模型 × 账号」传入 seat，但 seat 只有供应商/账号 rest key、没有模型名；IR 运行时 `pools[group/*]` 又是供应商级（每供应商只留一个代表模型），同供应商的多个模型拿到同一份指标后并列，只能退回成员表顺序。`workbuddy-ai` 的代表模型 `kimi-k3.2-flash`（约 6300 万额度）把整个供应商抬到前排，而 Magpie 按 `members` 顺序先发 `hy4.1-flash`；模型级避让 `provider|model` 也因只拿代表模型名而匹配不上。预览用的是逐模型 `modelInfo`，所以两处顺序不同。
+- **修复**：运行时按 `groupLayout`（Magpie 的成员顺序 + 每成员账号展开数 n）把 seat 还原回成员模型，用 `modelInfo[provider|model]` 逐模型排序；同一供应商 seat 数与预期不符（成员暂不可用等）时整供应商退回旧逻辑，宁可不排也不错配。避让检查改用还原后的真实模型名。
+- **组布局顺序**：`groupLayout` 照 Magpie 的成员顺序：无 `match` 的组用 `members`（`placed` 不参与路由）；有 `match` 的组才按 `placedIn(members+matched, placed)` 重排。
+- **预览与运行时一致**：预览把座位也按 Magpie 的运行顺序交给策略，再把结果映射回原模型下标；模型列表显示顺序不变。修复并列时预览与真实下发顺序不同的问题。
+- **验证**：新增 `test/test-runtime-model-seats.mjs`，覆盖逐模型排序、模型级避让、账号展开与预览一致；补上 `host.js` 与 `package.json` 版本号一致（0.22.11 发布时漏改）。
 ## 0.22.11：桥接按会话提供实际回复模型
 
  Magpie 的中间件 `onProvider` 在每次真实尝试某个供应商前给出 `id`、`name` 与该供应商下的实际叶模型；IR 原回执已经携带这些信息，但桥接服务没有按会话保存。

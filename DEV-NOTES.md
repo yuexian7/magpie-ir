@@ -13,6 +13,34 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-30：运行时按成员模型排序（0.22.12）
+
+用户反馈：
+
+> 意图规则路由到「全部模型」（group/ir-all）后，为什么实际路由到的是 workbuddy-ai/hy4.1-flash？IR 页面预览里它排在很后面，前面有多个模型可用，核实是否真的按规则路由。
+> 我更新了 IR 到 0.22.11 了。
+
+### 根因
+
+- 更新到 0.22.11 后问题仍在。Magpie 的组策略按「成员模型 × 账号」把 seat 交给策略（`weighRouted`），seat 只有 rest key（供应商，或带 #key/@account 的账号），没有模型名；运行时 trace 的 `order` 也是每个候选模型一条，证明模型级座位存在。
+- IR 运行时的 `DATA.pools["group/ir-all"]` 只有 37 个供应商键，每个供应商只保留一个代表模型（组内剩余额度最大的）；`infoOf()` 用 `stripKey(seat.key)` 查池，于是同一供应商的 4 个 workbuddy-ai 模型拿到同一份 `kimi-k3.2-flash`（约 6300 万额度）指标，`sortedCandidates` 并列后只能按 seat 原顺序（成员的 `members` 顺序）排。`workbuddy-ai/hy4.1-flash` 是该供应商第一个成员，所以被先发。
+- 预览用的是逐模型 `modelInfo`，所以同一个 `hy4.1-flash` 在预览里排在末尾（约 42～46 位），与实际派发不同。
+- 另一个后果：`DATA.avoid` 是模型级键（如 `workbuddy-ai|hy4.1-flash`），但运行时 `seatModel` 只能取到代表模型 `kimi-k3.2-flash`，非代表模型的避让永远匹配不上。
+- 座位顺序也是证据：trace 中同一供应商内的顺序与该组 `members` 的顺序一致（如 lobster 的 MiniMax-M4 在 kimi 前、workbuddy 的 minimax-m4→hy4.1-flash→kimi），与另一个字段 `placed` 的顺序不同；Magpie 的 `withMatches` 只在 `match` 非空时才用 `placedIn(members+matched, placed)` 重排，纯 members 的组不用 `placed`。
+
+### 代码修复
+
+- `routing-core.mjs`：新增 `modelInfoIndex`，`infoOf(pool, seat, model)` 在还原出模型后优先取 `modelInfo[provider|model]`；新增 `groupSeatModels()`，按 `groupLayout` 的直接模型顺序和每个成员的 `n`（账号数）逐段消费 seat，同一供应商实际 seat 数与预期不符时整供应商不还原（退回旧供应商池逻辑），避免把指标安错模型；避让改用还原后的 seat 模型名。
+- `lib/route-preview.mjs`：`groupRoutingLayout` 的成员顺序按 Magpie：无 `match` 用 `members`，有 `match` 才按 `placedIn`（新增 `ignorePlaced` 选项）；`computeRoutePreview` 交给策略的 seat 顺序也按同一运行顺序排列，输出时再映射回原来的模型下标，显示顺序不变，并列时的稳定顺序与真实请求一致。
+- 新增 `test/test-runtime-model-seats.mjs`：覆盖逐模型排序（非代表模型更弱时不再按成员表抢跑）、模型级避让、账号展开 n 与预览结果一致；断言无 match 组按 members 顺序、有 match 组按 placedIn 顺序。
+- 补上 0.22.11 发布时漏改的 `host.js` VERSION（0.22.12），恢复 `test-v075-ui` 的版本一致性断言。
+
+### 验证
+
+- 用本机真实 `DATA` 按 ir-all 的 51 个成员（52 个账号 seat）模拟：修复前 smart 顺序从 workbuddy-ai 开始；修复后前 15 位为 ddesign、modelscope-ai、opencode-zen 两模型、opencode-zen-free 两模型、google、workbuddy-ai/deepseek-v4.1-flash、kimi-k3.2-flash、minimax-m4…，`workbuddy-ai/hy4.1-flash` 在倒数附近（第 46 位），模型级避让生效。
+- 预览与新运行时逐位比较：主排序一致；并列项在预览改用运行顺序后也对齐。
+- 全量离线测试：见 0.22.12 发布记录（`test-rules` 仍为本机实时额度基线偏差）。
+
 ## 2026-12-30：插件更新不再重置路由组配置（0.22.10）
 
 用户反馈：
