@@ -1,6 +1,14 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.10：插件更新不再重置路由组配置
+
+- **根因**：Magpie 更新 npm/git 插件时会替换整个 `plugins/node_modules/magpie-intelligent-routing` 目录，而 0.22.9 及以前把 `.ir-state.json`、`backups/` 和模型库等运行数据放在包目录里。更新后状态文件被重建，路由组选择、过滤、能力来源和备份一起丢失；`providers.json` 里的组本身没有丢。
+- **修复**：包安装在 `plugins/node_modules` 下时，用户状态、缓存和 `providers.json` 备份统一保存到 `<configDir>/ir/`，与插件包分离。0.22.10 首次启动会把旧包目录里的 `.ir-state.json`、缓存与 `backups/` 自动迁移过去，并优先保留持久状态、只补入新版本新增键。
+- **恢复**：从更新前状态快照恢复了丢失的 `groupModelSelections`、`groupModelProviders`、`groupModelOwnership`、`groupModelFilters`、`groupModelSelectAll`、`groupModelChatOff`、`groupAbilitySources`；恢复前已备份当前状态与 `providers.json`。
+- **不迁后台任务**：只迁移状态、缓存、避让记录与备份，不迁移可能已经失效的 `.ir-jobs.json` / library job，避免新宿主误以为旧任务还在跑。
+- **插件简介更新**：改为「magpie 的智能路由、自定义路由方式、续航估算、模型指纹测试插件……路由组自动添加新模型、模型指纹测试、上下文压缩路由组与上游异常保护」。
+- **验证**：新增 `test-state-persist`，模拟“旧包目录有状态 → 更新后只剩新包 → 再启动 → 新包带来新默认键”的完整链路；`test-boot-skip`、状态备份、桥接缓存、额度记录、刷新与模型库回归通过。
 ## 0.22.9：smart 并列优先强模型；路由组模型列表列全
 
 - **smart 并列不再按名单排队**：到期、续航、价格、速度等排序主指标并列时，先选能力排名更强的模型，强弱也并列再比最快到期/重置，最后才保留原顺序；`smartest` 的原有并列行为不变。这修复了父组意图规则选中 smart 子组时，同周期免费模型看起来仍按成员表顺序逐项尝试的问题。

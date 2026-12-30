@@ -13,6 +13,36 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-30：插件更新不再重置路由组配置（0.22.10）
+
+用户反馈：
+
+> 更新完为什么路由组的配置又全部重置了？？？？这个配置不允许重置啊，每次更新除非是整个代码都变了，不然数据基本都应该可以沿用的
+
+### 根因
+
+- Magpie 更新 npm/git 插件时替换整个 `plugins/node_modules/magpie-intelligent-routing` 目录。IR 0.22.9 及更早把 `.ir-state.json`、`backups/`、模型库缓存、避让记录都放在这个包目录里；目录被替换后，这些文件一起消失。
+- 更新后实测：`.ir-state.json` 的 `firstSeen` 变成新时间，`backups/` 直接 `ENOENT`，状态从 51KB 级别重建；与路由组有关的 7 个键全部缺失：`groupModelSelections`、`groupModelProviders`、`groupModelOwnership`、`groupModelFilters`、`groupModelSelectAll`、`groupModelChatOff`、`groupAbilitySources`。`providers.json` 里的 11 个组和成员仍在，所以这是 IR 状态重置，不是 Magpie 把组配置改掉了。
+- 这也解释了为什么以前小版本更新偶尔“没事”：只有替换包目录的安装方式才会触发；文件夹安装 / git pull 不会清掉目录内状态，问题被掩盖了。
+
+### 数据恢复
+
+- 从更新前的完整状态快照恢复上述 7 个键，先备份更新后的当前 `.ir-state.json` 与 `providers.json`，再原子写回；恢复后的状态同时保存到新的持久目录 `<configDir>/ir/`。
+- 恢复内容包含 6 个路由组的选择、过滤（仅聊天 / 仅图片 / 月数）、能力来源、模型归属与全选标记；`providers.json` 未改动。页面数据随后重新生成，路由组页已能读回这些设置。
+- 没有恢复后台任务文件，避免旧任务被误认为仍在运行。
+
+### 代码修复
+
+- 包安装（宿主目录父级是 `node_modules`）时，状态与缓存改存 `<configDir>/ir/`：`.ir-state.json`、用量索引、活动游标、模型库、估算、指纹、参考库、避让记录与 `backups/`。页面文件、`routing.mjs`、`data.js` 等生成物仍留在包目录，Magpie 要按原路径读取。
+- 首次启动自动迁移旧包目录数据：没有持久状态时复制旧状态与备份；已有持久状态时以持久状态为准，只合并新包带来的新增默认键，绝不让新包的空状态覆盖用户配置。
+- 迁移只覆盖状态、缓存、避让与备份，不迁移 `.ir-jobs.json` / `.ir-library-job.json` 等可能过期的后台任务。迁移失败会退回旧目录并记录警告，宿主仍能启动。
+- 文件夹安装（DIR 不在 `node_modules` 下）保持原行为，避免改变用户自己 clone 的目录结构和测试夹具。
+
+### 验证
+
+- 新增 `test/test-state-persist.mjs`：模拟包安装在 `node_modules` 下、旧状态存在、更新后包状态消失、再次启动、新包带入新默认键；断言选择/过滤/能力来源/旧备份保留，新增键合并，用户配置不被覆盖。
+- 定向回归：`node --check host.js`、`test-state-persist`、`test-boot-skip`、`test-group-persistence-safety`、`test-bridge-cache`、`test-library-refresh`、`test-provider-enabled`、`test-quota-record-host`、`test-refresh` 全部通过。
+- 全量 `node test/run.mjs`：150/151 通过；唯一未通过的是 `test-rules` 的本机实时额度样本基线偏差（既有问题，与本次改动无关）。
 ## 2026-12-30：smart 并列优先强模型；路由组模型列表列全（0.22.9）
 
 用户要求：

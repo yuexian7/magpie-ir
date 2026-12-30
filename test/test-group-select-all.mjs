@@ -56,7 +56,7 @@ let stored={},job;
 const ctx={num:Number,loadState:async()=>stored,updateJob:async(_k,p)=>job={...job,...p},join:(...p)=>p.join("/"),
   readFile:async path=>path==="data"?"window.__IR_DATA__ = "+JSON.stringify({rows})+";":text,
   writeAtomic:async(_f,v)=>text=v,mkdir:async()=>{},writeFile:async()=>{},mutateState:async fn=>fn(stored),clearFileCache:()=>{},
-  DIR:"fixture",DATA_JS:"data",MODEL_LIBRARY:"library",readModelLibrary:async()=>({models:entries}),
+  DIR:"fixture",DATA_DIR:"fixture",DATA_JS:"data",MODEL_LIBRARY:"library",readModelLibrary:async()=>({models:entries}),
   assertIRGroupIds,assertGroupSettingsPatch,isIRGroupId,deleteIRGroups,reconcileSelectedModels,renameIRGroup,GROUP_EDIT_FIELDS:[],groupModelsBusy:false,compressBusy:false,groupEditBusy:false};
 vm.runInNewContext(host.slice(host.indexOf("async function manageGroupEdit("),host.indexOf("// ---------------------------------------------------------------- 模型指纹"))+";this.manage=manageGroupEdit",ctx);
 // 宿主按 token 单调递增判重，测试也必须逐次递增，否则第二次调用会被当成重放直接返回。

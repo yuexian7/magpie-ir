@@ -10,7 +10,7 @@ const rows = [{ providerId: "p", models: [{ id: "m", apiId: "m" }] }];
 function fixture(state = {}, groups = []) {
   const box = { state: structuredClone(state), text: JSON.stringify({ providers: [{ id: "keep" }], groups }), writes: 0, runs: 0, mutations: 0, failWrite: false, job: {} };
   const ctx = {
-    num: Number, isIRGroupId, renameIRGroup, ROUTING_PREFIX: "plugin", DIR: "owned",
+    num: Number, isIRGroupId, renameIRGroup, ROUTING_PREFIX: "plugin", DIR: "owned", DATA_DIR: "owned",
     groupEditBusy: false, groupModelsBusy: false, join: (...parts) => parts.join("/"),
     loadState: async () => structuredClone(box.state),
     updateJob: async (_key, job) => { box.job = { ...box.job, ...job }; },

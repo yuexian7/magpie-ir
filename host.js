@@ -24,6 +24,7 @@
 //   「每次宿主 boot 都会执行这段吗？」会的话，放到 token 触发或懒加载之后。
 import { readFile, writeFile, rename, unlink, stat, readdir, mkdir, open } from "node:fs/promises";
 import { existsSync, readFileSync, statSync, readdirSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs";
+import { copyFileSync, renameSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -69,28 +70,99 @@ const PAGE = join(DIR, "page");
 const DATA_JS = join(PAGE, "data.js");
 const VERSION_JS = join(PAGE, "data-version.js");
 const ROUTING_MJS = join(DIR, "routing.mjs");
-const USAGE_INDEX = join(DIR, ".ir-usage-index.json");
-const STATE = join(DIR, ".ir-state.json");
+// 用户状态和缓存不能放在插件安装目录：Magpie 更新插件时会整目录替换，
+// .ir-state.json / backups 会一起消失，路由组选择、过滤和能力来源全部回到默认。
+// npm/git 安装时把运行数据放到 <configDir>/ir；测试里的临时宿主仍留在自身目录。
+let DATA_DIR = DIR;
+let USAGE_INDEX = join(DATA_DIR, ".ir-usage-index.json");
+let STATE = join(DATA_DIR, ".ir-state.json");
 const LOG_FILE = join(DIR, ".ir-log.txt");
 // 归档扫描游标：只记录「已经看完哪个归档」，不缓存任何事件内容。
-const ACTIVITY_FILE = join(DIR, ".ir-activity.json");
-const MODEL_LIBRARY = join(DIR, ".ir-model-library.json");
-const LIBRARY_JOB = join(DIR, ".ir-library-job.json");
-const LIBRARY_CANCEL = join(DIR, ".ir-library-cancel.json");
-const LIBRARY_LOCK = join(DIR, ".ir-library-job.lock");
+let ACTIVITY_FILE = join(DATA_DIR, ".ir-activity.json");
+let MODEL_LIBRARY = join(DATA_DIR, ".ir-model-library.json");
+let LIBRARY_JOB = join(DATA_DIR, ".ir-library-job.json");
+let LIBRARY_CANCEL = join(DATA_DIR, ".ir-library-cancel.json");
+let LIBRARY_LOCK = join(DATA_DIR, ".ir-library-job.lock");
 const LIBRARY_PROGRESS = join(PAGE, "library-progress.js");
-const JOBS = join(DIR, ".ir-jobs.json");
+let JOBS = join(DATA_DIR, ".ir-jobs.json");
 const JOBS_JS = join(PAGE, "jobs.js");
-const ESTIMATES = join(DIR, ".ir-estimates.json");
-const FINGERPRINTS = join(DIR, ".ir-fingerprints.json");
+let ESTIMATES = join(DATA_DIR, ".ir-estimates.json");
+let FINGERPRINTS = join(DATA_DIR, ".ir-fingerprints.json");
 const FINGERPRINTS_JS = join(PAGE, "fingerprints.js");
-const FP_BANK = join(DIR, ".ir-fp-data.bin");
+let FP_BANK = join(DATA_DIR, ".ir-fp-data.bin");
+
+// 这些文件随用户配置/历史一起保留；routing.mjs、page/data.js 等生成物仍写安装
+// 目录，不能搬走：Magpie 要从插件包里读页面与中间件。
+const DATA_FILE_NAMES = [
+  ".ir-usage-index.json", ".ir-activity.json", ".ir-model-library.json",
+  ".ir-estimates.json", ".ir-fingerprints.json", ".ir-fp-data.bin", ".ir-avoid.jsonl",
+];
+
+function bindDataPaths(dir) {
+  DATA_DIR = dir;
+  USAGE_INDEX = join(dir, ".ir-usage-index.json");
+  STATE = join(dir, ".ir-state.json");
+  ACTIVITY_FILE = join(dir, ".ir-activity.json");
+  MODEL_LIBRARY = join(dir, ".ir-model-library.json");
+  LIBRARY_JOB = join(dir, ".ir-library-job.json");
+  LIBRARY_CANCEL = join(dir, ".ir-library-cancel.json");
+  LIBRARY_LOCK = join(dir, ".ir-library-job.lock");
+  JOBS = join(dir, ".ir-jobs.json");
+  ESTIMATES = join(dir, ".ir-estimates.json");
+  FINGERPRINTS = join(dir, ".ir-fingerprints.json");
+  FP_BANK = join(dir, ".ir-fp-data.bin");
+}
+
+// npm/git 包安装在 plugins/node_modules/<包名> 下，Magpie 更新时会替换整个包目录；
+// 文件夹安装（用户自己 clone）不走 node_modules，保持原目录，git pull 不会删状态。
+function durableDataDir(cfg) {
+  if (!cfg || basename(dirname(DIR)) !== "node_modules") return DIR;
+  return join(cfg, "ir");
+}
+
+function copyIfMissing(from, to) {
+  if (existsSync(to) || !existsSync(from)) return false;
+  copyFileSync(from, to);
+  return true;
+}
+
+// 0.22.9 及更早把状态放在包目录里：升级到 0.22.10 时先把旧状态/备份搬到
+// <configDir>/ir。以后包目录被替换也不会再碰这份数据。持久状态优先于包内旧
+// 默认值；包内新增的键仍合并进来，避免新版本初始化键缺失。
+function migrateDataDir(from, to) {
+  if (from === to) return false;
+  mkdirSync(to, { recursive: true });
+  const oldState = join(from, ".ir-state.json"), newState = join(to, ".ir-state.json");
+  try {
+    const packageState = existsSync(oldState) ? JSON.parse(readFileSync(oldState, "utf8")) : null;
+    const durableState = existsSync(newState) ? JSON.parse(readFileSync(newState, "utf8")) : null;
+    if (packageState && !durableState) { copyFileSync(oldState, newState); }
+    else if (packageState && durableState) {
+      const merged = { ...packageState, ...durableState };
+      if (JSON.stringify(merged) !== JSON.stringify(durableState)) {
+        const tmp = newState + ".tmp-" + process.pid;
+        writeFileSync(tmp, JSON.stringify(merged, null, 1));
+        renameSync(tmp, newState);
+      }
+    }
+  } catch {
+    // 状态解析失败不能覆盖已有持久状态；先保持原样，让宿主记录错误。
+    copyIfMissing(oldState, newState);
+  }
+  for (const name of DATA_FILE_NAMES) copyIfMissing(join(from, name), join(to, name));
+  const fromBackups = join(from, "backups"), toBackups = join(to, "backups");
+  if (existsSync(fromBackups)) {
+    mkdirSync(toBackups, { recursive: true });
+    for (const name of readdirSync(fromBackups)) copyIfMissing(join(fromBackups, name), join(toBackups, name));
+  }
+  return true;
+}
 
 const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.9";
+const VERSION = "0.22.10";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -242,7 +314,7 @@ async function saveState(s) {
       const onDisk = num(cur && cur[key]);
       if (onDisk != null && (num(merged[key]) == null || onDisk > num(merged[key]))) merged[key] = onDisk;
     }
-    await backupGroupState(DIR,cur,merged,writeAtomic);
+    await backupGroupState(DATA_DIR,cur,merged,writeAtomic);
     await writeAtomic(STATE, JSON.stringify(merged, null, 1));
   }).catch((err) => {log.warn("state write failed", { msg: err?.message });throw err;});
   return stateWrite;
@@ -678,7 +750,7 @@ async function refresh(options, reason, readOpts = {}) {
     const file=join(cfg,"providers.json"),original=await readFile(file,"utf8");
     if(migration.configChanged){
       if(JSON.stringify(JSON.parse(original))!==JSON.stringify(providersJson))throw new Error("路由组迁移时配置已变化，请刷新后重试");
-      const backup=join(DIR,"backups");await mkdir(backup,{recursive:true});await writeFile(join(backup,"providers-lowercase-"+Date.now()+".json"),original,"utf8");
+      const backup=join(DATA_DIR,"backups");await mkdir(backup,{recursive:true});await writeFile(join(backup,"providers-lowercase-"+Date.now()+".json"),original,"utf8");
       await writeAtomic(file,JSON.stringify(migration.config,null,2)+"\n");clearFileCache(file);
     }
     await mutateState(s=>{for(const key of ["groupModelSelections","groupModelOwnership","groupModelFilters","groupModelProviders","groupModelSelectAll","groupAbilitySources","groupModelAbilitySources","compressGroup"])if(Object.hasOwn(migration.state,key))s[key]=migration.state[key];});
@@ -888,7 +960,7 @@ async function refresh(options, reason, readOpts = {}) {
     for (const [key, value] of Object.entries(avoidInfo)) value.source = "magpie";
     // 插件自己判定的上游异常也并进避让表：magpie 的 usage.jsonl 只记网关
     // 看到的失败，插件从回复正文/错误包装里认出来的异常不在其中。
-    const guardAvoid = await readAvoidInfo(join(DIR, AVOID_FILE), t0);
+    const guardAvoid = await readAvoidInfo(join(DATA_DIR, AVOID_FILE), t0);
     for (const [key, value] of Object.entries(guardAvoid)) {
       avoidInfo[key] = { until: value.until, source: "plugin", status: 0, count: 0, hard: false, reason: value.reason || "插件判定上游异常" };
     }
@@ -1556,8 +1628,8 @@ async function syncGroupModels(options, run, explicit=false, allowGroupEdit=fals
     const changed=JSON.stringify(result.config)!==JSON.stringify(before);
     if(changed) {
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
-      await mkdir(join(DIR,"backups"),{recursive:true});
-      await writeFile(join(DIR,"backups","group-models-"+Date.now()+".json"),text);
+      await mkdir(join(DATA_DIR,"backups"),{recursive:true});
+      await writeFile(join(DATA_DIR,"backups","group-models-"+Date.now()+".json"),text);
       if(await readFile(file,"utf8")!==text)throw new Error("magpie 配置刚变化，请重试");
       await writeAtomic(file,JSON.stringify(result.config,null,2)+"\n");clearFileCache();
     }
@@ -1751,8 +1823,8 @@ async function manageGroupEdit(options, run) {
     }
     const latest = await readFile(file, "utf8");
     if (latest !== beforeText) throw new Error("路由组刚在 magpie 中变化，请重试");
-    await mkdir(join(DIR, "backups"), { recursive: true });
-    await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
+    await mkdir(join(DATA_DIR, "backups"), { recursive: true });
+    await writeFile(join(DATA_DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), beforeText, "utf8");
     if(await readFile(file,"utf8")!==beforeText)throw new Error("路由组刚在 magpie 中变化，请重试");
     await writeAtomic(file, JSON.stringify(before, null, 2) + "\n");
     st.lastGroupEdit = token;
@@ -2848,8 +2920,8 @@ async function manageCompressRule(options, run) {
     // 顺序反过来的话，状态会先说「已经保存好」，而文件其实还没写进去；
     // 中途失败时宿主重启就会跳过这一轮，被删掉的模型继续留在组里。
     if (changed) {
-      await mkdir(join(DIR, "backups"), { recursive: true });
-      await writeFile(join(DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), freshBefore, "utf8");
+      await mkdir(join(DATA_DIR, "backups"), { recursive: true });
+      await writeFile(join(DATA_DIR, "backups", "providers-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json"), freshBefore, "utf8");
       await writeAtomic(file, nextText);
       clearFileCache();
     }
@@ -2889,6 +2961,13 @@ export default function IntelligentRoutingPlugin(input, options) {
   const hostAbort = new AbortController();
   const cfg = input?.directory || input?.dir || defaultConfigDir();
   const opts = { ...(options || {}), configDir: cfg };
+  // 包安装在 node_modules 下，更新会替换包目录；先把旧状态迁到 configDir/ir，
+  // 之后所有读写都走持久目录。迁移失败则退回旧目录，不能让整个宿主起不来。
+  const dataDir = durableDataDir(cfg);
+  if (dataDir !== DIR) {
+    try { migrateDataDir(DIR, dataDir); bindDataPaths(dataDir); }
+    catch (err) { bindDataPaths(DIR); log.warn("state migration failed", { msg: err?.message }); }
+  }
   // 自动化测试会给一个假参考库：真库要联网下载 6.7MB，测试不能碰网络。
   // 挂成不可枚举属性，applyOwnOptions 同步 plugins.json 时不会把它删掉；
   // 页面和 plugins.json 也放不进函数，正常用户碰不到这条路径。

@@ -79,7 +79,7 @@ const sandbox = {
   groupEditBusy: false, compressBusy: false, previewGroups, modelCatalog, resolveGroupEntries, normalizeModelRefs, planGroupModelSync,
   pruneChatOnlyMembers, restoreChatOnlyAutoOff, isIRGroupId: id => /^ir-[a-z0-9]/.test(id),
   loadState: async () => stored, mutateState: async fn => fn(stored),
-  join: (...parts) => parts.join("/"), DIR: "plugin", DATA_JS: "data", MODEL_LIBRARY: "library",
+  join: (...parts) => parts.join("/"), DIR: "plugin", DATA_DIR: "plugin", DATA_JS: "data", MODEL_LIBRARY: "library",
   readFile: async path => path === "data" ? "window.__IR_DATA__ = " + JSON.stringify(hostRows) + ";" : configText,
   readModelLibrary: async () => ({ models: [{ id: "lib/chat", providerId: "lib" }, { id: "lib/plain", providerId: "lib" }] }),
   mkdir: async () => {}, writeFile: async () => { backups++; },
