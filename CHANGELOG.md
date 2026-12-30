@@ -1,6 +1,12 @@
 # 更新日志
 
 IR 每个版本改了什么。当前版本的功能说明见 [README.md](README.md)，历次问题根因与技术细节见 [DEV-NOTES.md](DEV-NOTES.md)。
+## 0.22.13：桥接提供供应商显示名查询
+
+ DSH 直连本机 Magpie 时请求不经 IR 桥，DIC 改为读取 Magpie 响应头 `X-Magpie-Provider` / `X-Magpie-Model` 显示实际回复模型，其中供应商只有 ID，需要显示名。
+
+ - **新增 `GET /v1/provider-name?provider=<id>`**（需桥接令牌）：用与回执相同的 `provider-names` 缓存，从 Magpie 自己的 `plugin-providers.json` / `providers.json` 推导显示名，不写死 ID 映射。
+ - **验证**：`test-bridge-service` 增加鉴权与 Magpie 配置解析断言（54 项通过）。
 ## 0.22.12：smart 按成员模型排序，修复 hy4.1-flash 抢跑
 
 - **问题**：意图规则选中 `group/ir-all`（smart）后，实际派发到 `workbuddy-ai/hy4.1-flash`，而 IR 页面预览里它排在末尾附近、前面还有多个可用模型。

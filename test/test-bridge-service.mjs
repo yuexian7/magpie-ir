@@ -41,6 +41,11 @@ const upstreamUrl = "http://127.0.0.1:" + upstream.address().port;
 
 const dir = mkdtempSync(join(tmpdir(), "ir-bridge-"));
 mkdirSync(join(dir, "page"), { recursive: true });
+const magpieCfg = join(dir, "magpie-config");
+mkdirSync(magpieCfg, { recursive: true });
+writeFileSync(join(magpieCfg, "plugin-providers.json"), JSON.stringify([{ id: "prov", name: "Prov Name" }]));
+writeFileSync(join(magpieCfg, "providers.json"), JSON.stringify({ providers: [] }));
+writeFileSync(join(dir, ".ir-bridge-state.json"), JSON.stringify({ configDir: magpieCfg }));
 const missing = await ensureBridge({pluginDir:dir, version:"0.9.0", magpieUrl:upstreamUrl, nodePath:"not-an-executable"});
 ok("incomplete install refuses to dispatch a missing runner", !missing.running && !missing.started && missing.reason === "missing_runner");
 const calls = [];
@@ -63,6 +68,9 @@ ok("health identity", (await get("/v1/health", auth)).body?.name === "magpie-ir-
 ok("config requires token", (await get("/v1/config")).status === 401);
 const configReply = (await get("/v1/config", auth)).body;
 ok("config with token", configReply?.ok === true && /^[a-f0-9]{24}$/.test(configReply?.revision || ""));
+ok("provider-name requires token", (await get("/v1/provider-name?provider=prov")).status === 401);
+const pn = await get("/v1/provider-name?provider=prov", auth);
+ok("provider-name resolves from Magpie plugin providers", pn.status === 200 && pn.body?.ok === true && pn.body?.provider === "prov" && pn.body?.name === "Prov Name", pn.body);
 
 // A normal request without the bridge token must still be forwarded (DSH discovery
 // and sub-agents use it), but must never create a tracked nonce.
