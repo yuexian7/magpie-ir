@@ -272,6 +272,12 @@ export function make(DATA) {
   function sortedCandidates(rule, cand, seats, infos, abilitySource) {
     if (rule === "order" || rule === "random") return cand.slice();
     var tieMetrics = rule === "pricey" || rule === "cheap" || rule === "smartest" || rule === "speed" || rule === "durable";
+    // 到期、续航、价格、速度等排序主指标并列时，先选更强的模型；不能退回
+    // 成员表顺序，否则同周期免费的 smart 子组看起来就是按名单逐项排队。
+    var tieRank = function (idx) {
+      var r = abilityRankValue(infos[idx], abilitySource);
+      return finite(r) ? r : Infinity;
+    };
     var known = [], missing = [], i, idx, v;
     for (i = 0; i < cand.length; i++) {
       idx = cand[i]; v = metric(rule, seats[idx], infos[idx], abilitySource);
@@ -290,8 +296,13 @@ export function make(DATA) {
     known.sort(function (a, b) {
       if (a.value < b.value) return -1;
       if (a.value > b.value) return 1;
-      // 五个指标并列时，先比最快到期/重置；免费和没有到期的模型垫底。
-      return tieMetrics ? tail(a, b) : a.pos - b.pos;
+      if (rule !== "smartest") {
+        var ra = tieRank(a.idx), rb = tieRank(b.idx);
+        if (ra < rb) return -1;
+        if (ra > rb) return 1;
+      }
+      // 强弱也并列时，再比最快到期/重置；免费和没有到期的模型垫底。
+      return tieMetrics || rule !== "smartest" ? tail(a, b) : a.pos - b.pos;
     });
     // 缺少主指标时不借其它指标重排：升序/降序都稳定留在本规则末尾。
     var out = [];

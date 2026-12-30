@@ -13,6 +13,34 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-30：smart 并列优先强模型；路由组模型列表列全（0.22.9）
+
+用户要求：
+
+> 1、通用路由组（order）通过意图规则选中子组 ir-all（smart）后，看起来仍按成员名单顺序路由。
+> 2、路由组页面总模型数 56，但模型列表只有 55；要求全部列出，选中蓝边、过滤红边。
+
+### 问题 1：意图规则选中的 smart 子组看起来按成员顺序
+
+- 现场配置：`general` 的 routing 是 `order`，成员是 `group/ir-all` 等子组；`ir-all` 的 routing 是 `magpie-intelligent-routing/smart`；`general` 第 7 条意图规则指向 `group/ir-all`。
+- 先用直调 `group/ir-all`、`group/ir-easy` 与经 `group/general` 命中第 7 条规则的最小真实请求（`max_tokens:2`）核对：子组策略确实被 Magpie 调用，`general` 经意图规则进入 `ir-all` 后返回的每个候选都标着 `magpie-intelligent-routing/smart`，顺序与直调 `ir-all` 一致；Magpie 的规则处理会保留子组策略给出的顺序。因此根因不在 Magpie 覆盖，而在 IR 自己的 smart 排序。
+- 根因在 `routing-core.mjs` 的 `sortedCandidates`：主指标并列时原实现为 `return tieMetrics ? tail(a, b) : a.pos - b.pos;`，而 `soonest`、`expiringEnduranceMost`、`expiringEnduranceLeast`、`totalEnduranceMost/Least` 等到期/续航排序的 `tieMetrics` 为 false，直接退回候选原位置。大量同周期免费模型到期时间、临期额度、总续航相同，于是 smart 的前段几乎原样返回成员表顺序；按故障请求成员顺序模拟旧代码，输出与实际历史序列精确一致。
+- 修复：除 `smartest` 外，主指标并列时先比较 `abilityRankValue`（能力排名，未知垫底）决定先后；强弱也并列时再走原有最快到期/重置比较；仍相同才保留原位置。`smartest` 的既有并列契约不变（仍按到期再按原位置），预览和真实下发共用同一个比较器。
+- 回归：新增 `test/test-smart-tie-break.mjs`，覆盖同周期/同临期额度下按强弱重排、换任意成员顺序结果一致、单条 `totalEnduranceMost` 并列与能力也并列时保持稳定，以及 `explain().seq` 与真实输出一致。
+
+### 问题 2：路由组总模型 56 条，列表只显示 55 条
+
+- 实时 `page/data.js` 有 56 条启用的账号×模型记录，但唯一 `provider/model` ref 只有 55 条：`mclaw` 两个账号都暴露 `mclaw/huoshan_deepseek_v4_1_flash`。`groupDraftView` 的 `list` 用 `seen`（按 ref 的 Set）去重，导致列表少一条。
+- 修复：`list` 改为按每条有效模型记录推入、不再按 ref 去重；`refs`/`chips` 仍按 ref 去重，组员写入与实际路由语义不变。
+- 状态色：`.group-chip.picked` 与 `.group-chip.external` 加蓝色 `inset 0 0 0 1px` 外框，`.group-chip.filtered` 保留红色外框。
+- 回归：扩展 `test-group-models-ui.mjs`，覆盖 56 条有效记录全部列出、两个账号同一 ref 保留两条展示且 `refs` 仍 55 条、一个账号仅聊天时该记录红框而另一账号仍蓝框、以及蓝/红外框样式。
+
+### 验证与发布
+
+- 定向：`node test/run.mjs group-`（25/25）、路由/规则/能力/嵌套组与新增 smart 并列回归 9/9 通过；`node --check page/app.js` 通过。
+- 全量：`node test/run.mjs` 149/150 通过，唯一未通过是 `test-rules` 的本机实时额度样本基线偏差（已在本文件 0.22.2 等既有记录中注明），与本次改动无关。
+- 用本机已安装数据在内存中模拟最新 `routing-core` 的 smart：真实 `ir-all` 前段从成员表顺序变为 `dddesign(gpt-6.1-sol)` 等更强模型优先，且全量预览 `explain().seq` 与真实输出一致；未替换本机已安装插件，留给用户手动更新。
+- 发布：版本号 0.22.8 → 0.22.9，更新 package.json、host.js、README.md、CHANGELOG.md、DEV-NOTES.md 与 releases/v0.22.9.md，按仓库惯例创建 Git 提交/标签与 GitHub Release。
 ## 2026-12-30：异常避让统一 1 小时，DIC 自动继续打通（0.22.8）
 
 用户要求：

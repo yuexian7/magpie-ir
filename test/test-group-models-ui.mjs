@@ -44,4 +44,37 @@ assert.ok(app.includes("class=\"group-chip '+c.state+'\""), "胶囊按状态带�
 for (const sel of [".group-chip.picked, .group-chip.external", ".group-chip.filtered", ".group-chip.idle", ".existing-group .group-head { flex-direction:column", ".dialog.rp-locked .rp-list { display: none; }"]) assert.ok(css.includes(sel), sel + " 样式缺失");
 assert.ok(css.includes(".group-preview { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; max-height: 180px; overflow: auto; }"), "模型列表高度保持 180px");
 assert.ok(app.includes("function openGroupRoutePreview(id)") && app.includes("openRoutePreview(scheme, { group: id, draft: {") && app.includes("previewState.locked = o.group != null"), "路由组页预览锁定当前组");
+// 选中的胶囊必须有蓝色外框；被过滤的保留红色外框。
+assert.ok(css.includes(".group-chip.picked, .group-chip.external { background:var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); color:var(--accent); }"), "选中模型蓝色外框缺失");
+assert.ok(css.includes(".group-chip.filtered { background:none; box-shadow:inset 0 0 0 1px var(--bad); color:var(--muted); }"), "过滤模型红色外框缺失");
+// 同一供应商的双账号暴露同一个 provider/model 时，56 条启用记录不能去重成 55 条。
+const many = Array.from({ length: 55 }, (_, i) => ({ id: "M" + i, name: "M" + i, realModel: { id: "L" + i }, magpieSupportsImage: true }));
+const allMany = many.map((m) => m.realModel.id);
+const duplicateRows = [
+  { providerId: "mclaw", account: "one", providerName: "Mclaw", models: many },
+  { providerId: "mclaw", account: "two", providerName: "Mclaw", models: [{ ...many[0] }] },
+];
+const duplicateState = { data: { rows: duplicateRows, groupModelOwnership: {}, groupModelFilters: {}, groupModelSelections: { "ir-all": allMany }, modelLibraryEntries: [] } };
+const duplicateCtx = {
+  state: duplicateState, groupModelDrafts: new Map([["ir-all", allMany]]),
+  groupFilterDrafts: new Map([["ir-all", {}]]),
+  groupMemberRefsDrafts: new Map(), groupBaseSelection: () => allMany,
+  providerModelLabel: (m) => m.name, groupPickerModels: () => [],
+  groupCanonicalRef: (x) => String(x),
+  groupResolvedView: () => ({ models: [], staleMembers: [] }),
+};
+vm.runInNewContext(block("  function groupDraftView(g) {", "  // 路由组页的「预览路由顺序」：组和路由方式都已确定，只画这个组的详情。") + ";this.view=groupDraftView;", duplicateCtx);
+const duplicateGroup = { id: "ir-all", name: "All", off: [] };
+const allView = duplicateCtx.view(duplicateGroup);
+assert.equal(allView.list.length, 56, "56 条启用模型记录全部列出");
+assert.equal(allView.list.filter((c) => c.ref === "mclaw/M0").length, 2, "共用 ref 的双账号模型保留两条展示记录");
+assert.ok(allView.list.every((c) => c.state === "picked"), "全部选中的模型都显示蓝色态");
+assert.equal(allView.refs.length, 55, "展示记录展开不影响组员 refs 去重");
+// 两个账号能力不同：过滤只标红受限账号的记录，另一账号仍蓝。
+duplicateRows[1].models[0].callLimit = "chat";
+duplicateCtx.groupFilterDrafts.set("ir-all", { noChat: true });
+const mixedView = duplicateCtx.view(duplicateGroup);
+assert.equal(mixedView.list.length, 56, "过滤后仍列出全部模型");
+assert.equal(JSON.stringify(mixedView.list.filter((c) => c.ref === "mclaw/M0").map((c) => c.state).sort()), JSON.stringify(["filtered", "picked"]), "同一 ref 的账号记录分别显示红色过滤与蓝色选中");
+assert.equal(mixedView.list.filter((c) => c.state === "picked").length, 55, "未过滤记录保持蓝色选中");
 console.log("group models UI: all enabled models listed, colored order, two-row header, locked preview entry PASS");

@@ -4013,8 +4013,10 @@
     const externalRefs=new Set(chips.filter(c=>c.source==="external").map(c=>c.ref));
     const pickedRefs=new Set(chips.filter(c=>c.source==="picked").map(c=>c.ref));
     const filteredOut=m=>(filters.noChat&&m.callLimit==="chat")||(filters.imageOnly&&m.magpieSupportsImage!==true);
-    const list=[],seen=new Set();
-    const add=(ref,state)=>{if(seen.has(ref))return;seen.add(ref);list.push({ref,state});};
+    // 同一供应商的多个账号可暴露同一个 provider/model；展示按每条有效模型记录列出，
+    // 不能按 ref 合并成一条。refs/chips 仍去重，组员写入和实际路由语义不变。
+    const list=[];
+    const add=(ref,state)=>list.push({ref,state});
     for(const x of models){
       if(filteredOut(x.m))add(x.ref,"filtered");
       else if(externalRefs.has(x.ref))add(x.ref,"external");
