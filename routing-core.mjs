@@ -527,9 +527,9 @@ export function make(DATA) {
       // magpie 传给策略的 seat 只有 rest key，没有模型名；优先用按组布局
       // 还原出的成员模型，回退到池子里的代表模型，模型级避让才不会失效。
       var seatModel = String((seat && seat.model) || (seatModels && seatModels[out[i]]) || (infos[out[i]] && infos[out[i]].model) || "");
-      var skip = !!(seat && seat.resting) || !!(avoidTable[pid] > now) || !!(AVOID[pid] > now) ||
-        !!(seatModel && avoidTable[pid + "|" + seatModel] > now) ||
-        !!(seatModel && MODEL_AVOID[pid + "|" + seatModel] > now);
+      var skip = !!((seat && seat.resting) || avoidTable[pid] > now || AVOID[pid] > now ||
+        (seatModel && avoidTable[pid + "|" + seatModel] > now) ||
+        (seatModel && MODEL_AVOID[pid + "|" + seatModel] > now));
       if (skip) deferred.push(out[i]); else kept.push(out[i]);
     }
     // 子路由组永远排在直接模型（包括正在避让/休息的直接模型）之后。

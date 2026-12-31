@@ -13,6 +13,26 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-31：避让反转、嵌套组顺序与桥接重连循环（0.22.14）
+
+用户反馈：
+
+> 路由组里面的子路由组还是按供应商/成员顺序路由，没按 IR 策略顺序；请求 403 后没异常避让，DIC 也不自动发「继续」。
+
+### 现场与根因
+
+- 事故本地时间 03:09–03:11；Magpie 日志里 `lobster/MiniMax-M4` 与 `hiyo-free/gpt-6.2-sol` 连续 403，usage 写入 `DATA.avoid` 后下一次请求仍先撞同一模型。
+- `routing-core.mjs` 的 `order()` 末尾避让判断原本把 `!seat.resting`、`!avoidTable[...] > now` 等反向条件用 OR 连起来再 `if (skip) deferred`。结果正常座位全部进入 deferred，真正休息或避让的座位反而进入 kept，被 `kept.concat(deferred)` 放到队首。真实 `group/ir-design` 的 14 个座位中 ddesign/raccoon/codearts/hiyo/quwork/intern-inkstone 等避让模型被提前，`group/ir-code` 也反复先撞刚 403 的 8 个模型。
+- 修复用正向 OR，仅在座位休息、供应商持久避让、模型持久避让、运行时模型/供应商避让任一成立时后置；普通座位保留 IR 指标排序，`deferNested` 再把子路由组整体置尾。用现场安装的 `routing.mjs` 数据核对：`group/ir-design` 14 个座位、`group/ir-code` 43 个座位、排列完整，避让座位全部位于队尾。
+- 桥接：`bridge-host.mjs` 的 `health()` 在连接异常时返回 `{unreachable:true, refused:false}`。`ensureBridge` 把任何 truthy 返回都视为 `current`，于是网络瞬断被误判为“旧版本桥接正在运行”，返回 `needsRestart`。`stopBridgeProcess` 对已死旧 pid 返回 false，`restartBridge` 报 `restart_failed`；宿主每秒重试，形成数小时掉线循环。另：启动轮询把 `refused` 对象也当成成功；守护把非本桥接的 200 当作存活且可能杀未验证 pid；宿主只试固定端口。
+- 修复：`ensureBridge` 先排除 `unreachable`，仅把健康体当可用服务；无版本但认证/owner/protocol 对上的桥接保留；启动轮询用 `bridgeReady`；`stopBridgeProcess` 幂等处理已死 pid、在发送信号前再核对最新 info pid；`restartBridge` 支持端口；宿主和守护用 `pickBridgePort`；守护将 200 非本桥接标 `foreign`，只对已证实的本服务拒绝响应执行卡死重启。
+
+### 验证
+
+- 新增 `test/test-avoid-order.mjs`：普通指标排序、休息座位后置、模型/供应商持久避让、`noteUsage` 403 写入模型避让、以及嵌套子组存在避让直接模型时仍排在子组前。
+- 新增 `test/test-bridge-403.mjs`：失联加 dead pid 进入拉起、重启已死旧 pid 启动新进程、无版本兼容服务不中断、旧版本仍请求升级、幂等停止不碰宿主、foreign 监听不误杀、占用首选端口时迁移成功。
+- 回归：`test-routing`、`test-nested-group-routing`、`test-avoid-order`、桥接守护/自愈/跨重启恢复专项通过；全量 154/155 通过，唯一未通过 `test-rules` 仍是本机实时额度样本基线偏差。
+
 ## 2026-12-30：运行时按成员模型排序（0.22.12）
 
 用户反馈：
