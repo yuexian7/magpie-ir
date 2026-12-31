@@ -37,12 +37,16 @@ assert.equal(big.height,360);
 assert.equal(big.scrollTop,1000-(360-64),"选中项停在倒数第二行");
 const top=layout({maxHeight:360,rowHeight:32,before:40,after:900});
 assert.equal(top.scrollTop,0,"靠近顶部时不塞空白");
-assert.equal(top.height,104,"菜单按已选项收缩，选中项仍是倒数第二行");
+assert.equal(top.height,360,"选中前几个模型时下拉框仍固定 360 高，不变扁");
+assert.equal(top.height,big.height,"高度不随选中项位置变化");
+assert.equal(layout({maxHeight:240,rowHeight:32,before:0,after:0}).height,240,"视口不够时按可用高度收缩");
 const last=layout({maxHeight:360,rowHeight:32,before:900,after:0});
 assert.equal(last.bottomPad,32,"最后一项留出一行，仍可停在倒数第二行");
 const menu=section("  function openFpModelMenu(", "  document.addEventListener(\"click\", (e) => {");
 assert.ok(!menu.includes("scrollIntoView") && !menu.includes("keydown"),"只靠滚轮，不自动拉列表");
 assert.ok(menu.includes("options.scrollTop = layout.scrollTop"));
+assert.ok(menu.includes("positionFpMenuBelow(anchor, el)") && !menu.includes("positionMenu(anchor, el)"),"下拉框始终在按钮下方展开，不再上下翻转");
+assert.ok(section("  function positionFpMenuBelow(", "  function fpModelLabel(").includes("r.bottom + 4"),"下方定位固定 top = 按钮底部 + 4");
 assert.ok(css.includes(".fp-model-options") && css.includes("overscroll-behavior:contain"),"滚动限制在列表内");
 
 // 2) 最快过期选择框：空值透明、可点；模型级黄实线、继承账号黄虚线。

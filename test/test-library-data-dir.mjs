@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+const root = await mkdtemp(join(tmpdir(), "ir-worker-datadir-"));
+const plugin = join(root, "plugin"), data = join(root, "data");
+await mkdir(join(plugin, "page"), { recursive: true });
+await mkdir(data, { recursive: true });
+await cp("lib", join(plugin, "lib"), { recursive: true });
+const payload = JSON.stringify({ dataDate: "2026-12-20", models: [{ id: "dm", name: "DM" }] });
+const server = createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end(payload); });
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = "http://127.0.0.1:" + server.address().port;
+try {
+  await writeFile(join(data, ".ir-library-job.json"), JSON.stringify({ phase: "downloading", token: 777, automatic: false, attempt: 1, maxAttempts: 3, updatedAt: Date.now() - 1000 }));
+  const child = spawn(process.execPath, [join(plugin, "lib", "library-worker.mjs"), "777", "manual", data], { cwd: plugin, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, IR_MODEL_LIBRARY_URL: url } });
+  let stderr = ""; child.stderr.on("data", (c) => { stderr += c; });
+  const result = await new Promise((resolve, reject) => { const t = setTimeout(() => { child.kill(); reject(new Error("worker data dir test timed out")); }, 30000); child.once("error", reject); child.once("exit", (code, signal) => { clearTimeout(t); resolve({ code, signal }); }); });
+  assert.equal(result.code, 0, stderr);
+  const job = JSON.parse(await readFile(join(data, ".ir-library-job.json"), "utf8"));
+  assert.equal(job.token, 777); assert.equal(job.phase, "ready"); assert.equal(job.count, 1);
+  const cache = JSON.parse(await readFile(join(data, ".ir-model-library.json"), "utf8"));
+  assert.equal(cache.dataDate, "2026-12-20");
+  const progress = await readFile(join(plugin, "page", "library-progress.js"), "utf8");
+  assert.match(progress, /"phase":"ready"/, "进度脚本仍写在插件 page 目录供宿主同步");
+  await assert.rejects(readFile(join(data, ".ir-library-job.lock"), "utf8"), (e) => e.code === "ENOENT");
+  await assert.rejects(readFile(join(plugin, ".ir-library-job.json"), "utf8"), (e) => e.code === "ENOENT", "job 不能写回插件安装目录");
+  await assert.rejects(readFile(join(plugin, ".ir-model-library.json"), "utf8"), (e) => e.code === "ENOENT", "缓存不能写回插件安装目录");
+  const host = await readFile("host.js", "utf8");
+  assert.ok(host.includes('String(token),automatic?"automatic":"manual",dataDir'), "宿主必须把实际数据目录传给 worker");
+} finally { server.close(); await rm(root, { recursive: true, force: true }); }
+console.log("library worker data dir: job/lock/cache in host data dir, progress in plugin page PASS");

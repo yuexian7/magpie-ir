@@ -50,13 +50,14 @@ import {backupGroupState} from "./lib/group-state-backup.mjs";
 import { normalizeGroupPlans, commitGroupPlans, externallyModified, previewGroupPlan } from "./lib/group-plans.mjs";
 import { readAvoidInfo, AVOID_FILE } from "./lib/avoid-journal.mjs";
 import { auditTree } from "./lib/middleware-audit.mjs";
-import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout, modelCatalog, resolveGroupEntries } from "./lib/route-preview.mjs";
+import { previewGroups, buildChatOnlyByGroup, groupRoutingLayout, modelCatalog, resolveGroupEntries, ruleTargetShadowing, ruleShadowNotices } from "./lib/route-preview.mjs";
 import { routingPrefixFromName } from "./lib/routing-id.mjs";
 import { providerCatalog, liveModelRows, normalizeModelRefs, isProviderEnabled, registeredProviderCatalog } from "./lib/model-refs.mjs";
 import { routingSource } from "./lib/routing-source.mjs";
 import { buildPools } from "./lib/host-pools.mjs";
 import { recentProviderAvoidInfo, recentProviderAvoid, latestMessageFailureAt } from "./lib/usage-avoid.mjs";
 import { fingerprintStartupReady } from "./lib/fingerprint-startup.mjs";
+import { fpBankAutoPlan, FP_BANK_TTL_MS, FP_BANK_AUTO_RETRY_MS } from "./lib/fp-bank-schedule.mjs";
 import { hasCompactModelRule } from "./lib/compact-route.mjs";
 
 import { normalizeAbilityScores, syncAbilityScores, scoreOf } from "./lib/ability.mjs";
@@ -162,7 +163,7 @@ const FP_GATEWAY = "http://127.0.0.1:3425";
 const FP_HISTORY = 100;
 const ESTIMATE_TTL_MS = 30 * 86400_000;
 
-const VERSION = "0.22.14";
+const VERSION = "0.22.15";
 const MANUAL_POLL_MS = 10_000;    // 等右上角手动刷新的信号（只读一个小文件）
 const CONFIG_POLL_MS = 1000;      // options.set 不重启宿主时，尽快发现路由配置变化
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -170,6 +171,7 @@ const BOOT_MAX_AGE_MS = 5 * 60_000; // 缓存还新鲜时 boot 直接跳过（�
 const QUOTA_POLL_MS = 15_000;     // 只 stat quotas.json；变了才重算，保证路由看到的额度不过期
 const PROVIDERS_POLL_MS = 8_000;  // 只 stat providers.json：用户在 magpie 里停用供应商/模型后尽快从页面消失
 const FP_BANK_TRIES = 4;          // 「更新参考库」被宿主重启打断后，最多试几次
+const FP_BANK_TTL = FP_BANK_TTL_MS; // 参考库每 7 天自动更新一次
 
 
 const log = makeLogger(LOG_FILE);
@@ -1040,6 +1042,15 @@ async function refresh(options, reason, readOpts = {}) {
   // 本地模型列表缓存（.ir-fp-catalog.json）：内容很小，直接读一次放进 payload。
   const { readFpCatalog: readFpCatalogCache } = await fpCatalogLib();
   const fpCatalog = await readFpCatalogCache(DIR);
+  // 规则目标子组与更早兄弟组共享模型时，Magpie 不会调用子组的 IR 路由（见
+  // lib/route-preview.mjs 的 ruleTargetShadowing）。这里算好页面要显示的提示文本；
+  // 只做提示，不改变路由行为。
+  const ruleShadowing = ruleTargetShadowing(providersJson.groups || [], data.rows);
+  const shadowGroupName = (id) => {
+    const hit = (providersJson.groups || []).find((g) => g && String(g.id) === String(id));
+    return (hit && hit.name) || String(id || "");
+  };
+  const shadowNotices = ruleShadowNotices(ruleShadowing, shadowGroupName);
   const payload = {
     v: VERSION,
     providerSig,
@@ -1078,7 +1089,7 @@ async function refresh(options, reason, readOpts = {}) {
     fpBank: st.fpBank || null,
     // DIC 上报的模型列表：本地缓存里有什么就报什么，页面启动不必等 DIC 在线。
     fpCatalog,
-    currentGroups: publicGroups,
+    currentGroups: publicGroups.map((g) => ({ ...g, ruleShadowNotices: shadowNotices[g.id] || [] })),
     groupSettingsSchema: [...GROUP_SETTINGS.filter(s=>s.key==="id"||!GROUP_MEMBER_FIELDS.has(s.key)), {
       key: "abilitySource", label: "模型强弱采用维度", type: "segments",
       choices: Object.entries(ABILITY_SOURCES).map(([value, source]) => ({ value, label: source.name })),
@@ -1096,7 +1107,12 @@ async function refresh(options, reason, readOpts = {}) {
     },
     routingData,
     // 轻量组清单：保留同一供应商的多个模型及嵌套成员，页面按需再算顺序。
-    previewGroups: resolvedPreview,
+    previewGroups: resolvedPreview.map((g) => ({ ...g, ruleShadowNotices: shadowNotices[g.id] || [] })),
+    // 父组规则指向的子组若与更早的兄弟组共享模型，Magpie 不会调用子组自己的 IR
+    // 路由方式（按子组成员列表顺序）。ruleShadowing 是结构化结果，
+    // ruleShadowNotices 是按组 id 归拢的提示文本，都只用于页面提示。
+    ruleShadowing,
+    ruleShadowNotices: shadowNotices,
     groupModelSelections: st.groupModelSelections || {},
     groupModelOwnership: st.groupModelOwnership || {},
     groupModelFilters: st.groupModelFilters || {},
@@ -1410,10 +1426,13 @@ async function manageModelLibrary(options, force, run) {
       const deathText="模型库下载进程已中断："+lockNote+"，已 "+ageSec+" 秒没有进度";
       const terminal=terminalLibraryJob(job,"error",{error:deathText+(workerNote?"；worker 记录："+workerNote:"")+"；旧缓存保留，可手动刷新或等待自动重试",downloaded:false,failure:"worker-dead",maxAttempts:MAX_ATTEMPTS,workerNote:workerNote||null});
       // Worker 文件是跨宿主的权威状态，不能只更新展示文件，否则下次仍卡在旧 running。
-      if(!await writeLibraryJobIfAllowed(terminal).catch(()=>false))return;
+      // 死锁必须无条件释放：即使终态这次没写成（文件被占用），留着旧锁会让后续
+      // 自动重试的 worker 直接判成「另一个下载进程还在」而瞬间退出。
+      const wrote=await writeLibraryJobIfAllowed(terminal).catch(()=>false);
       await syncLibraryProgress(terminal);
       await updateJob("library",terminal);
       await releaseLibraryLock(LIBRARY_LOCK,job.token).catch(()=>{});
+      if(!wrote)return;
       await mutateState(s=>{s.lastLibraryAttemptAt=now;});
       op("library.dead",{token:job.token,pid:pid||null,ageMs:jobAge,lock:lockNote});
       note("warn","library worker interrupted",{token:job.token,error:terminal.error});
@@ -1486,7 +1505,8 @@ async function manageModelLibrary(options, force, run) {
     const runner=process.versions.bun?"node":process.execPath;
     const stderrFile=join(DIR,".ir-library-worker-"+token+".log"),stderrHandle=await open(stderrFile,"a");
     let child;
-    try{child=spawn(runner,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual"],{cwd:DIR,detached:true,windowsHide:true,stdio:["ignore","ignore",stderrHandle.fd]});}finally{await stderrHandle.close();}
+    const dataDir=typeof DATA_DIR==="string"?DATA_DIR:DIR;
+    try{child=spawn(runner,[join(DIR,"lib","library-worker.mjs"),String(token),automatic?"automatic":"manual",dataDir],{cwd:DIR,detached:true,windowsHide:true,stdio:["ignore","ignore",stderrHandle.fd]});}finally{await stderrHandle.close();}
     log.info("library.spawn",{token,pid:child.pid||null,runner,attempt:initial.attempt,retryOf:initial.retryOf||null});
     // op 级：用户反馈「刷新没反应」时，日志能证明到底有没有拉起 worker。
     op(retryNow?"library.retry":"library.spawn",{token,pid:child.pid||null,runner,attempt:initial.attempt,retryOf:initial.retryOf||null,automatic});
@@ -2666,15 +2686,32 @@ async function runFpRetryJob({ request, seq, hostEpoch, hostSignal }) {
   log.op("fingerprint.retry", { token, round, slot, decision: job.merged?.decision || "" });
 }
 
-// 「更新参考库」：只在用户点按钮时跑，下载到临时文件再原子替换，
-// 失败不动旧缓存，所以断网只是更新不成功，测试照样能用。
+// 「更新参考库」：用户点按钮时立即跑；另外参考数据每 7 天自动更新一次
+// （从未下载过也会自动下载）。下载到临时文件再原子替换，失败不动旧缓存，
+// 所以断网只是更新不成功，测试照样能用。
 // 宿主要是中途被杀，token 不会被记成已处理，下一次 boot 会自动再试一次；
 // 连续 FP_BANK_TRIES 次都没成才停下来报错。
 async function manageFpBank(options, run) {
-  const token = num(options?.irFpBankRefreshAt) || 0;
-  if (!token || fpBankTask) return;
+  if (fpBankTask) return;
   const st = await loadState();
+  const now = Date.now();
   const last = num(st.lastFpBankToken) || 0;
+  const manualToken = num(options?.irFpBankRefreshAt) || 0;
+  // 手动按钮优先；没手动时按 7 天周期自动更新（见 lib/fp-bank-schedule.mjs）。
+  const plan = fpBankAutoPlan({ state: st, manualToken, now, ttl: FP_BANK_TTL, retryMs: FP_BANK_AUTO_RETRY_MS });
+  const token = plan ? plan.token : 0;
+  const automatic = !!(plan && plan.automatic);
+  if (!token) {
+    // 手动刷新如果比已处理 token 旧，仍保留原来的「被重启打断」提示逻辑。
+    if (manualToken && manualToken <= last) {
+      const job0 = (readJSON(JOBS) || {}).fpbank || {};
+      if (job0.token === manualToken && job0.phase === "running") {
+        await updateJob("fpbank", { phase: "error", token: manualToken, stage: "", error: "更新被插件后台重启打断，状态未知；再点一次「更新参考数据」即可。" });
+      }
+    }
+    return;
+  }
+  if (automatic) await mutateState((s) => { s.fpBankAutoAt = now; s.fpBankAutoToken = token; });
   const job = (readJSON(JOBS) || {}).fpbank || {};
   const consume = (patch) => Promise.all([
     mutateState((s) => { s.lastFpBankToken = token; }),

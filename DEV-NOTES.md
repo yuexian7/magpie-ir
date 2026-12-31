@@ -13,6 +13,51 @@
 - magpie 的插件宿主是共用 Bun 进程，任何 `options.set` 都可能重启宿主；长任务必须可续跑、可取消。
 - Magpie 的插件加载器 `servers(mod)` 会遍历入口模块（`package.json` 的 `main`）并调用其中**每一个导出的函数**；`host.js` 只能有默认导出，辅助函数必须放在 lib 模块里，不能再从 `host.js` 具名导出。
 
+## 2026-12-31：模型库刷新、参考库自动更新、下拉框与规则子组诊断（0.22.15）
+
+用户要求：
+
+> 1、指纹页模型选择下拉框：高度固定、位置固定（始终在下方展开）。
+> 2、彻底排查修复「模型库数据手动刷新永远失败」。
+> 3、参考库改为每 7 天自动更新；刷新模型列表改为每次加载 IR 页面自动刷新一次。
+> 4、彻底修复「路由组内子路由组的模型没按 IR 路由顺序」（请求「通用」→意图分配给「小任务」(cheap)→应先走免费模型，实际从第一个供应商 100milionseek 开始）。
+
+### 1. 模型库手动刷新永远失败
+
+- 现场：安装目录 `.ir-log.txt` 里 `library.dead {"lock":"锁心跳已停止 94 秒（pid=未记录）"}`，随后两次 `library.worker.skip {"reason":"another library worker is active"}`。
+- 根因：宿主 `host.js` 把 job / lock / 取消标记 / 模型库缓存放在 `DATA_DIR`（`<configDir>/magpie/ir`），独立子进程 `lib/library-worker.mjs` 却用 `root`（插件安装目录）拼这些路径。宿主永远等不到终态，90 秒后判「worker 已死」；worker 的旧锁还留在安装目录，自动重试的新 worker 立即判「另一个下载进程还在」秒退。手动刷新因此永远失败，自动重试也被挡住。
+- 修复：worker 增加第 4 个参数 dataDir（`process.argv[4]`，缺省回退 root），job / cancel / lock / `.ir-model-library.json` 改用 dataDir；进度脚本仍写 `root/page/library-progress.js`。宿主 spawn 时传 `typeof DATA_DIR==="string"?DATA_DIR:DIR`（vm 测试环境没有 DATA_DIR）。worker 判死分支无条件释放死锁，终态文件这次没写成功也不留锁。
+- 测试：新增 `test/test-library-data-dir.mjs`（真实子进程），验证 job / lock / 缓存落在数据目录、进度在页面目录、安装目录不残留 job/缓存。
+
+### 2. 参考库 7 天自动更新 / 模型列表每次加载自动刷新
+
+- `lib/fp-bank-schedule.mjs`：`fpBankAutoPlan({state, manualToken, now, ttl, retryMs})` 纯函数——手动优先；从未下载过自动下载；上次成功满 7 天自动更新；失败/被中断 6 小时后再试；上一个自动 token 未处理完用同一 token 续跑（计入 FP_BANK_TRIES）；宿主把 `fpBankAutoAt`/`fpBankAutoToken` 存进状态。
+- `host.js` 的 `manageFpBank` 改用该 helper；`test/test-fp-bank-auto.mjs` 覆盖 7 天 TTL、手动优先、续跑与 6 小时退避。
+- 模型列表：页面 boot 本来每次加载都会写一次 `irFpCatalogAt` 触发宿主向 DIC 取列表；加固为只有 `state.optsLoaded` 时才写，避免 `options.get` 失败时用半份快照覆盖配置。参考库按钮提示改为「参考数据每 7 天自动更新」。
+
+### 3. 指纹页模型下拉框
+
+- `fpModelMenuLayout`：`height = Math.min(360, cap)`，不随选中项位置变矮；`bottomPad` 固定一行。新增 `positionFpMenuBelow(anchor, el)`：`top = r.bottom + 4`，水平夹在视口内，始终在下方展开。`openFpModelMenu` 按按钮下方可用空间收缩。
+- 更新 `test/test-expiry-controls-ui.mjs` 断言。
+
+### 4. 路由组内子路由组没按 IR 路由顺序
+
+- 现场 trace：`routing/2026-12-31.jsonl` `15:04:54.2055815+08:00`，model=group/general，rule.n=6 use=group/ir-easy：最终 order 前 14 条与 ir-easy 的 `members` 顺序逐项一致；每个 order 行 routing 都是 `magpie-intelligent-routing/smart`（ir-all 的），没有 cheap。
+- 根因（Magpie 上游，不是 IR 策略）：
+  1. `provider/group.go` 的 `membersFound` 展开父组时按先遇到的组去重，共享模型只保留在先遇到组的 Path/At，后面的组记入 `m.Also`；
+  2. `gateway/fallback.go` 的 `planLevel`（父 order）只对 `Path[depth]==group/ir-easy` 的成员递归，共享模型不在其中 → ir-easy 的 routing 不被规划、策略不被调用；
+  3. `gateway/rules.go` 的 `ruleFirst`：`homeAt` 只把 `m.ID==use` 的模型标 home；共享候选的 m.ID 是 ir-all，rank 退回 `at`（目标组成员列表序号）→ 共享模型顺序 = ir-easy 的 members 顺序。
+- 用真实 Magpie 0.1.8107 二进制在隔离 portable 实例复现（独立 data、端口 3431、假上游 45999，只动沙箱进程）：first=[pa/m1] order、second=[pb/m2,pc/m3,pa/m1] rotate、parent order + rule use second：非共享 pb/m2、pc/m3 正常 rotate 交替，共享 pa/m1 routing 为空、永远最后。详见 `research/magpie-rule-shared-subgroup-repro.md`。
+- 用户配置扫描：general 的规则目标全部被前面的 ir-all 遮蔽——ir-code 42/42、ir-design 14/14、ir-office 40/40、ir-easy 32/32；规则 7/8 指向 ir-all（首成员）不受影响。
+- IR 侧改动：`lib/route-preview.mjs` 新增只读 `ruleTargetShadowing(groups, rows)`；`host.js` 在 payload 下发 `ruleShadowing`；页面在路由预览、原生组预览与 IR 组卡片显示提示；`routing-core.mjs` 不改（它本身正确，改它解决不了这条路径）。新增 `test/test-rule-subgroup-shadow.mjs`、`test/test-rule-subgroup-shadow-ui.mjs`。
+- 结论与规避：IR 插件无法修复此顺序；需 Magpie 侧修 `ruleFirst/ruleOver`（规则 `use` 子组时让子组按自身 routing 单独规划再排序）或 `planLevel`（不对 routing 不同的兄弟组去重共享模型）；或用户调整：让规则目标子组之间不共享模型，或直接请求子组。由于 general 的多个规则目标互相重叠，任何成员顺序都无法让多个子组同时生效。
+
+### 验证
+
+- 定向：`node test/run.mjs ui` 21/21、`node test/run.mjs library fp-` 25/25、`node test/run.mjs rule-subgroup` 2/2 通过。
+- 全量：`node test/run.mjs` 158/159 通过（用时 149.2s），唯一未通过仍是 `test-rules` 的本机实时额度样本基线偏差。
+- 发布：0.22.14 → 0.22.15；更新 `package.json`、`host.js`、`README.md`、`CHANGELOG.md`、`DEV-NOTES.md` 与 `releases/v0.22.15.md`，提交、标签 `v0.22.15`、推送并创建 GitHub Release。
+
 ## 2026-12-31：避让反转、嵌套组顺序与桥接重连循环（0.22.14）
 
 用户反馈：

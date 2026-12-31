@@ -3683,6 +3683,7 @@
     }).join("");
     if (previewState.native) {
       det.innerHTML = '<div class="rp-instruction"><h3>' + esc(s.name) + '</h3><p>这个路由组现在用的是 magpie 自带路由方式，插件的路由规则不参与排序，所以没有可预览的顺序。</p>' +
+        (((groups.find((x)=>String(x.id)===String(previewState.group))||{}).ruleShadowNotices||[]).map(t=>'<div class="rp-warn" role="note">⚠ '+esc(t)+'</div>').join("")) +
         '<p class="rp-note">把路由方式改成 IR 方案后，这里会按每条规则列出完整顺序。</p></div>';
       return;
     }
@@ -3762,6 +3763,7 @@
       : '<p class="rp-note">这个组现在用的是「' + esc(now) + '」。下面是换成「' + esc(s.name) + '」之后按规则排列的完整模型顺序。</p>';
     det.innerHTML = '<div class="rp-head"><h3>' + esc(raw.name || raw.id) + "</h3>" +
       '<span class="dim">' + esc(now) + " · 会话保持 " + esc(raw.affinity || "自动") + " · 上下文 " + esc(raw.context || "自动") + " · 共 " + preview.order.length + " 个模型</span></div>" +
+      (raw.ruleShadowNotices||[]).map(t=>'<div class="rp-warn" role="note">⚠ '+esc(t)+'</div>').join("") +
       note +
       ruleSections + fallbackSection + deferredSection +
       '<p class="rp-note">依次连接各规则默认展开的子规则 4、「剩余顺序」与「暂时暂停使用」，就是整个路由组的最终顺序。前三条子规则依次缩小候选，没有数据的稳定放在本规则末尾；已知数据并列时按规则比较到期时间。预览包含页面上没保存的改动，不代表插件后台最后保存的状态。</p>' +
@@ -4059,7 +4061,8 @@
       const clearModels=(v.chips.some(c=>c.source==="external")||groupMemberRefsDrafts.has(v.id))?'<button type="button" class="btn danger-text" data-group-clear-models="'+esc(v.id)+'">删除所有模型</button>':"";
       const head='<div class="card-head group-head"><div class="group-head-row"><h3>'+esc(groupSettingValue(g,"name")||g.id)+'</h3><span class="dim" title="在全部设置中修改 ID 后缀；ir- 前缀固定">'+esc(g.id)+'</span><span class="dim">'+v.refs.length+' 个模型</span><span class="spacer"></span><button class="btn" data-group-add="'+esc(v.id)+'">添加模型</button><button class="btn primary" data-group-model-save="'+esc(v.id)+'"'+(groupChanged(g)?"":" hidden")+'>保存</button>'+clearModels+'<button type="button" class="btn danger-text" data-group-delete="'+esc(v.id)+'"'+(pendingJobs.has("groupsEdit")?" disabled":"")+'>删除路由组</button><button type="button" class="switch'+(!disabled?" on":"")+'" aria-label="启用路由组 '+esc(g.name||g.id)+'" aria-checked="'+(!disabled)+'" data-group-enable="'+esc(v.id)+'"></button></div>'+
         '<div class="group-head-row group-head-tools"><label class="group-filter" title="勾选后不添加 调用限制为仅聊天的模型"><input type="checkbox" data-group-filter="noChat" data-group-id="'+esc(v.id)+'"'+(v.filters.noChat?" checked":"")+'>禁止添加仅聊天模型</label><label class="group-filter"><input type="checkbox" data-group-filter="imageOnly" data-group-id="'+esc(v.id)+'"'+(v.filters.imageOnly?" checked":"")+'>仅添加支持图片输入的模型</label><button type="button" class="btn" data-group-preview="'+esc(v.id)+'">预览路由顺序</button></div></div>';
-      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'">'+head+'<div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
+      const shadowHtml=(g.ruleShadowNotices||[]).map(t=>'<div class="rp-warn" role="note">⚠ '+esc(t)+'</div>').join("");
+      return '<section class="card existing-group" data-existing-group="'+esc(v.id)+'">'+head+shadowHtml+'<div class="plan-body"><div class="group-preview">'+chips+'</div><details class="native-settings-panel" data-group-settings="'+esc(v.id)+'"'+(groupSettingsOpen.has(v.id)?" open":"")+'><summary><span class="settings-gear">⚙</span>全部设置<span class="dim">名称、备注、路由与推理档位</span><span class="settings-chevron">⌄</span></summary><div class="group-settings">'+groupSchema().map(x=>groupSettingField(g,x.key)).join("")+'</div></details></div></section>';
     }).join("")||'<div class="empty-card">还没有可见的 ir- 路由组</div>';
   }
   function groupModelReleasedAt(model) {
@@ -4608,15 +4611,25 @@
     }
     return out;
   }
-  // 打开时把选中项放在可见区倒数第二行（下面至少留一行），
-  // 没有足够的上文时用更矮的菜单，而不是在顶部塞空白。
+  // 下拉框高度固定：不随选中项位置或前几个模型变矮；打开时把选中项滚到可见区
+  // 倒数第二行（下面至少留一行）。只有视口本身放不下时才按可用高度收缩。
   function fpModelMenuLayout({ maxHeight = 360, rowHeight = 32, before = 0, after = 0 } = {}) {
     const row = Math.max(20, Number(rowHeight) || 32);
     const cap = Math.max(2 * row, Number(maxHeight) || 360);
-    const height = Math.min(cap, Math.max(2 * row, Math.max(0, before) + 2 * row));
-    const bottomPad = Math.max(0, row - Math.max(0, after));
+    const height = Math.min(360, cap);
     const scrollTop = Math.max(0, before - (height - 2 * row));
-    return { height, bottomPad, scrollTop };
+    return { height, bottomPad: row, scrollTop };
+  }
+  // 指纹页模型下拉框始终在按钮下方展开（不再翻到上面），左侧对齐并夹在视口内。
+  function positionFpMenuBelow(anchor, el) {
+    const r = anchor.getBoundingClientRect();
+    const w = el.offsetWidth;
+    let left = r.left;
+    if (left + w > innerWidth - 8) left = Math.max(8, innerWidth - w - 8);
+    el.style.left = left + "px";
+    el.style.top = (r.bottom + 4) + "px";
+    el.style.right = "auto";
+    el.style.bottom = "auto";
   }
   function fpModelLabel(row) {
     return row && row.name && row.name !== row.model ? row.name + " · " + row.model : row?.model || "选择模型";
@@ -4947,7 +4960,7 @@
     const records = state.fingerprints || [];
     const bankHead = '<span class="fp-bank">参考数据 ' + (fpBankLabel() ? '<b>' + esc(fpBankLabel()) + '</b>' : "尚未下载") + (fpBankCount() ? ' · <b>' + esc(fpBankCount()) + '</b> 个模型' : "") + '</span>' +
       '<button class="btn" type="button" data-fp-catalog-refresh title="重新向 DIC 获取模型列表并保存到本机">刷新模型列表</button>' +
-      '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "下载最新的参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button>';
+      '<button class="btn" type="button" data-fp-bank' + (bankBusy ? " disabled" : "") + ' title="' + esc(bankBusy ? "正在下载参考数据" : "参考数据每 7 天自动更新；点此立即下载最新参考数据并缓存到插件目录") + '">' + (bankBusy ? (bankJob.stage === "download" ? "下载中…" : "更新中…") : "更新参考数据") + '</button>';
     const openRecord = fpState.open == null ? (records[0] || null) : (records.find((r) => r.at === fpState.open) || null);
     if (!models.length) {
       const emptyText = state.jobs?.bridge?.connected === true
@@ -5125,13 +5138,16 @@
     el.appendChild(options);
     el.hidden = false;
     const selected = content.querySelector('[aria-selected="true"]') || content.querySelector(".fp-model-option");
-    const rowHeight = selected ? Math.max(1, selected.offsetHeight) : 32;
+    const rowHeight = selected && selected.offsetHeight > 0 ? Math.max(20, selected.offsetHeight) : 32;
     const before = selected ? selected.offsetTop : 0;
     const after = selected ? Math.max(0, content.offsetHeight - before - selected.offsetHeight) : 0;
-    const layout = fpModelMenuLayout({ maxHeight: Math.min(360, Math.max(2 * rowHeight, innerHeight - 32)), rowHeight, before, after });
+    // 固定 360 高；只有按钮下方视口空间不足时才收缩，永远在下方展开。
+    const rect = anchor.getBoundingClientRect();
+    const roomBelow = Math.max(2 * rowHeight, innerHeight - rect.bottom - 16);
+    const layout = fpModelMenuLayout({ maxHeight: Math.min(360, roomBelow), rowHeight, before, after });
     options.style.height = layout.height + "px";
     bottom.style.height = layout.bottomPad + "px";
-    positionMenu(anchor, el);
+    positionFpMenuBelow(anchor, el);
     options.scrollTop = layout.scrollTop;
     menu.el = el;
     menu.owner = anchor;
@@ -5961,7 +5977,9 @@
         state.irConfigChangedAt = Math.max(Number(opts.irConfigChangedAt) || 0, state.irConfigChangedAt);
       }
     } catch (err) { note(err); }
-    if (!window.__IR_FP_CATALOG_ASKED__) { window.__IR_FP_CATALOG_ASKED__ = true; state.options = { ...state.options, irFpCatalogAt: Date.now() }; void flushSave(false); }
+    // 每次加载 IR 页面都自动让宿主刷新一次模型列表；只有完整读到 options 才写，
+    // 避免 options.get 失败时用半份快照覆盖用户配置。
+    if (!window.__IR_FP_CATALOG_ASKED__) { window.__IR_FP_CATALOG_ASKED__ = true; if (state.optsLoaded) { state.options = { ...state.options, irFpCatalogAt: Date.now() }; void flushSave(false); } }
     // 先显示上次缓存（index.html 里已经加载过 data.js），再试一次带缓存最新的数据。
     state.loaded = false;
     applyData();

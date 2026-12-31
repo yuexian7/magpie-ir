@@ -637,6 +637,7 @@ button.expiry-chip:hover { border-color: var(--line); background: var(--hover); 
 .rp-m { min-width: 140px; }
 .rp-p { overflow: hidden; }
 .rp-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.rp-warn, .group-rule-warn { margin: 10px 0 0; padding: 8px 10px; border: 1px solid var(--line); border-left: 3px solid #d97706; border-radius: 6px; color: var(--fg-2); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .rp-rule { margin-top: 16px; }
 .rp-stage { margin: 6px 0; border-bottom: 1px solid var(--line-2); }
 .rp-stage summary { padding: 8px 0; cursor: pointer; color: var(--muted); }
